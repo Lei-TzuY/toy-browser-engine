@@ -8,7 +8,7 @@ function Write-StepLog([string]$Text) {
     [System.IO.File]::AppendAllText($logFile, $Text + "`n", [System.Text.UTF8Encoding]::new($false))
 }
 
-function Invoke-Bounded([string]$Label, [scriptblock]$Script, [int]$TimeoutSec = 180) {
+function Invoke-Bounded([string]$Label, [scriptblock]$Script, [int]$TimeoutSec = 90) {
     Write-StepLog "=== $Label (timeout=${TimeoutSec}s) ==="
     $job = Start-Job -ScriptBlock $Script
     if (Wait-Job $job -Timeout $TimeoutSec) {
@@ -30,58 +30,24 @@ Write-StepLog ((Get-CimInstance Win32_OperatingSystem | Select-Object Caption, V
 Write-StepLog "=== BEFORE Get-WinUserLanguageList ==="
 Write-StepLog ((Get-WinUserLanguageList | Out-String).Trim())
 
-Write-StepLog "=== BEFORE Registry CTF TIP Bopomofo ==="
+Write-StepLog "=== BEFORE Registry CTF TIP & IME files ==="
 $tipReg = Test-Path 'HKLM:\SOFTWARE\Microsoft\CTF\TIP\{B115690A-EA02-48D5-A231-E3578D2FDF80}'
-Write-StepLog "TIP_REGISTRY_EXISTS=$tipReg"
-
 $imeBin = Join-Path $env:WINDIR 'System32\IME\IMETC\IMTCTIP.DLL'
+$imeDict = Join-Path $env:WINDIR 'IME\IMETC\DICTS'
+Write-StepLog "TIP_REGISTRY_EXISTS=$tipReg"
 Write-StepLog "IMTCTIP_DLL_EXISTS=$(Test-Path $imeBin) path=$imeBin"
-
-$cs = @'
-using System;
-using System.Runtime.InteropServices;
-public class TsfProbe {
-  [StructLayout(LayoutKind.Sequential)]
-  public struct TF_INPUTPROCESSORPROFILE {
-    public uint dwProfileType; public ushort langid; public Guid clsid; public Guid guidProfile;
-    public Guid catid; public IntPtr hklSubstitute; public uint dwCaps; public IntPtr hkl; public uint dwFlags;
-  }
-  [ComImport, Guid("71C6E74C-0F28-11D8-A82A-00065B84435C"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-  interface ITfInputProcessorProfileMgr {
-    int RegisterProfile(ref Guid rclsid, ushort langid, ref Guid guidProfile, string pchDesc, uint cchDesc, string pchIconFile, uint cchFile, uint uIconIndex, IntPtr hklsubstitute, uint dwPreferredLayout, bool bEnabledByDefault, uint dwFlags);
-    int UnregisterProfile(ref Guid rclsid, ushort langid, ref Guid guidProfile, uint dwFlags);
-    int ActivateProfile(uint dwProfileType, ushort langid, ref Guid clsid, ref Guid guidProfile, IntPtr hkl, uint dwFlags);
-    int DeactivateProfile(uint dwProfileType, ushort langid, ref Guid clsid, ref Guid guidProfile, IntPtr hkl, uint dwFlags);
-    int GetProfile(uint dwProfileType, ushort langid, ref Guid clsid, ref Guid guidProfile, IntPtr hkl, out TF_INPUTPROCESSORPROFILE pProfile);
-  }
-  public static string CheckBopomofo() {
-    var clsidMgr = new Guid("33C53A50-F456-4884-B049-85FD643ECFED");
-    var tip = new Guid("B115690A-EA02-48D5-A231-E3578D2FDF80");
-    var profile = new Guid("B2F9C502-1742-11D4-9790-0080C882687E");
-    var mgrType = Type.GetTypeFromCLSID(clsidMgr);
-    var mgr = (ITfInputProcessorProfileMgr)Activator.CreateInstance(mgrType);
-    TF_INPUTPROCESSORPROFILE p;
-    int hr = mgr.GetProfile(1, 0x0404, ref tip, ref profile, IntPtr.Zero, out p);
-    return string.Format("GetProfile HR=0x{0:X8} dwCaps=0x{1:X} dwFlags=0x{2:X}", hr, p.dwCaps, p.dwFlags);
-  }
-}
-'@
-try {
-    Add-Type -TypeDefinition $cs -ErrorAction Stop
-    Write-StepLog "=== BEFORE TSF GetProfile(0404, Bopomofo) ==="
-    Write-StepLog ([TsfProbe]::CheckBopomofo())
-} catch {
-    Write-StepLog "TsfProbe ERROR: $($_.Exception.Message)"
+Write-StepLog "IMETC_DICTS_EXISTS=$(Test-Path $imeDict)"
+if (Test-Path $imeDict) {
+    Write-StepLog ((Get-ChildItem $imeDict -ErrorAction SilentlyContinue | Select-Object Name, Length | Out-String).Trim())
 }
 
 Invoke-Bounded "Get-WindowsCapability zh-TW" {
     try {
         Get-WindowsCapability -Online -Name 'Language.*zh-TW*' -ErrorAction Stop | Select-Object Name, State | Out-String
-        Get-WindowsCapability -Online -Name 'Language.Fonts.Hant*' -ErrorAction Stop | Select-Object Name, State | Out-String
     } catch {
         "ERROR: $($_.Exception.Message)"
     }
-} 90
+} 60
 
 Invoke-Bounded "Add-WindowsCapability Language.Basic zh-TW" {
     try {
@@ -89,7 +55,7 @@ Invoke-Bounded "Add-WindowsCapability Language.Basic zh-TW" {
     } catch {
         "ERROR: $($_.Exception.Message)"
     }
-} 180
+} 120
 
 Invoke-Bounded "Install-Language zh-TW" {
     try {
@@ -97,7 +63,7 @@ Invoke-Bounded "Install-Language zh-TW" {
     } catch {
         "ERROR: $($_.Exception.Message)"
     }
-} 180
+} 120
 
 Write-StepLog "=== Try Set-WinUserLanguageList zh-Hant-TW + Microsoft Bopomofo ==="
 try {
@@ -114,12 +80,8 @@ try {
 
 Write-StepLog "=== AFTER Get-WinUserLanguageList ==="
 Write-StepLog ((Get-WinUserLanguageList | Out-String).Trim())
-Write-StepLog "=== AFTER Registry CTF TIP Bopomofo ==="
-Write-StepLog "TIP_REGISTRY_EXISTS=$(Test-Path 'HKLM:\SOFTWARE\Microsoft\CTF\TIP\{B115690A-EA02-48D5-A231-E3578D2FDF80}')"
-Write-StepLog "IMTCTIP_DLL_EXISTS=$(Test-Path $imeBin)"
-try {
-    Write-StepLog "=== AFTER TSF GetProfile(0404, Bopomofo) ==="
-    Write-StepLog ([TsfProbe]::CheckBopomofo())
-} catch {
-    Write-StepLog "TsfProbe AFTER ERROR: $($_.Exception.Message)"
+Write-StepLog "=== AFTER IMETC DICTS ==="
+if (Test-Path $imeDict) {
+    Write-StepLog ((Get-ChildItem $imeDict -ErrorAction SilentlyContinue | Select-Object Name, Length | Out-String).Trim())
 }
+exit 0
