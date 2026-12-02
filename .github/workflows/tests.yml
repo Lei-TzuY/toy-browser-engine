@@ -94,7 +94,7 @@ jobs:
   # These are trusted loopback fixtures, NOT live Windows Chinese IME tests.
   windows-native-input-research:
     name: Windows GUI native input research (hosted runner; no IME claim)
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'push' && github.repository == 'Lei-TzuY/toy-browser-engine')
     runs-on: windows-latest
     timeout-minutes: 25
     env:
@@ -103,7 +103,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
