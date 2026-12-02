@@ -70,6 +70,7 @@ pub mod reporting_request;
 pub mod reporting_retry;
 pub mod reporting_runtime;
 pub mod reporting_scheduler;
+pub mod sandbox_poc;
 pub mod script;
 pub mod select_state;
 pub mod session_network;
