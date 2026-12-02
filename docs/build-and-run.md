@@ -59,7 +59,11 @@ use fonts from a fixed list of common OS paths, loaded only when needed.
 `BROWSER_ENGINE_FONT` selects a primary font file;
 `BROWSER_ENGINE_FALLBACK_FONT` adds one explicit fallback file. Both measurement
 and rasterization use the selected glyph's font. No fonts are installed or
-redistributed. A Linux host with only DejaVu/Ubuntu fonts still needs an available
+redistributed. On Windows, ordered system fallbacks include Symbols/Emoji outline
+(`seguisym.ttf`, `seguiemj.ttf`), Traditional/Simplified Chinese (`msjh.ttc`,
+`msyh.ttc`), Japanese (`YuGothR.ttc`), Korean (`malgun.ttf`), and CJK Extension B
+(`mingliub.ttc`, `simsunb.ttf`), preferring non-empty rasterizable glyphs. A Linux
+host with only DejaVu/Ubuntu fonts still needs an available
 CJK font to display Chinese characters. Fallback coverage does not provide
 operating-system IME composition or complete color-emoji support.
 
