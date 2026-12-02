@@ -39,14 +39,20 @@ impl FontSet {
         }
         // Only a missing glyph reaches the bounded fallback list. Parsed
         // fonts and failed paths are cached, so ASCII pages load no CJK font.
+        // Prefer a fallback whose glyph has non-empty raster metrics so an
+        // outline-less cmap entry cannot shadow a covering fallback font.
+        let mut empty_match: Option<&Font> = None;
         for candidate in &self.fallbacks {
             if let Some(font) = candidate.get() {
                 if font.lookup_glyph_index(character) != 0 {
-                    return Some(font);
+                    if character.is_whitespace() || has_visible_glyph(font, character) {
+                        return Some(font);
+                    }
+                    empty_match.get_or_insert(font);
                 }
             }
         }
-        self.primary.as_ref().or_else(|| self.first_fallback())
+        empty_match.or_else(|| self.primary.as_ref().or_else(|| self.first_fallback()))
     }
 
     fn first_fallback(&self) -> Option<&Font> {
@@ -107,6 +113,11 @@ fn fonts() -> &'static FontSet {
     })
 }
 
+fn has_visible_glyph(font: &Font, character: char) -> bool {
+    let metrics = font.metrics(character, 16.0);
+    metrics.width > 0 && metrics.height > 0
+}
+
 fn load_font(path: &Path) -> Option<Font> {
     fs::read(path)
         .ok()
@@ -143,12 +154,21 @@ fn fallback_candidates() -> Vec<PathBuf> {
         [
             r"C:\Windows\Fonts\seguisym.ttf",
             r"C:\Windows\Fonts\seguiemj.ttf",
+            r"C:\Windows\Fonts\msjh.ttc",
             r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\YuGothR.ttc",
+            r"C:\Windows\Fonts\malgun.ttf",
             r"C:\Windows\Fonts\mingliu.ttc",
+            r"C:\Windows\Fonts\mingliub.ttc",
+            r"C:\Windows\Fonts\simsunb.ttf",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
         ]
         .into_iter()
         .map(PathBuf::from),
@@ -214,5 +234,60 @@ mod tests {
             fonts.for_character('Ω').unwrap(),
             fonts.primary.as_ref().unwrap()
         ));
+    }
+
+    #[test]
+    fn fallback_list_covers_windows_multiscript_fonts() {
+        let paths: Vec<String> = fallback_candidates()
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let expected = [
+            r"C:\Windows\Fonts\seguisym.ttf",
+            r"C:\Windows\Fonts\seguiemj.ttf",
+            r"C:\Windows\Fonts\msjh.ttc",
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\YuGothR.ttc",
+            r"C:\Windows\Fonts\malgun.ttf",
+            r"C:\Windows\Fonts\mingliu.ttc",
+            r"C:\Windows\Fonts\mingliub.ttc",
+            r"C:\Windows\Fonts\simsunb.ttf",
+        ];
+        let mut prev_idx = None;
+        for name in expected {
+            let idx = paths
+                .iter()
+                .position(|p| p == name)
+                .unwrap_or_else(|| panic!("missing fallback candidate {name}"));
+            if let Some(prev) = prev_idx {
+                assert!(idx > prev, "{name} should appear after previous candidate");
+            }
+            prev_idx = Some(idx);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_multiscript_glyphs_rasterize_non_empty() {
+        let font_set = fonts();
+        for ch in ['臺', '簡', '简', 'ㄓ', 'あ', 'カ', '한', '𠮷', '𠀀', '😀', 'Ω'] {
+            let font = font_set
+                .for_character(ch)
+                .unwrap_or_else(|| panic!("missing font for {ch:?}"));
+            assert_ne!(
+                font.lookup_glyph_index(ch),
+                0,
+                "expected real glyph index (not .notdef) for {ch:?}"
+            );
+            let (metrics, bitmap) = font.rasterize(ch, 16.0);
+            assert!(
+                metrics.width > 0 && metrics.height > 0,
+                "expected non-empty raster metrics for {ch:?}: {metrics:?}"
+            );
+            assert!(
+                bitmap.iter().any(|&v| v != 0),
+                "expected non-zero inked bitmap for {ch:?}"
+            );
+        }
     }
 }
