@@ -290,4 +290,34 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn whitespace_and_multi_fallback_chain_select_covering_font() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fonts");
+        let chain = FontSet {
+            primary: load_font(&root.join("primary.ttf")),
+            fallbacks: vec![
+                LazyFont {
+                    path: root.join("nonexistent-fallback.ttf"),
+                    loaded: OnceLock::new(),
+                },
+                LazyFont {
+                    path: root.join("primary.ttf"),
+                    loaded: OnceLock::new(),
+                },
+                LazyFont {
+                    path: root.join("fallback.ttf"),
+                    loaded: OnceLock::new(),
+                },
+            ],
+        };
+        assert!(chain.measure(" ", 16.0) >= 0.0);
+        assert!(chain.for_character(' ').is_some());
+        let chosen = chain
+            .for_character('中')
+            .expect("multi-fallback chain should resolve covering font");
+        assert!(has_visible_glyph(chosen, '中'));
+        assert!(chain.fallbacks[0].loaded.get().is_some());
+        assert_eq!(chain.rasterize('中', 20.0).unwrap().0.advance_width, 18.0);
+    }
 }
