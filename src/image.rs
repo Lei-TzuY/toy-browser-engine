@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
-use crate::net::{LoadError, ResourceLoader, Url};
+use crate::net::{LoadError, ResourceLoader, SubresourceRequest, Url};
 
 /// A decoded image: `width * height` RGBA8 pixels, top row first.
 #[derive(Clone, PartialEq, Eq)]
@@ -261,10 +261,32 @@ fn decode_ppm(bytes: &[u8]) -> Result<RasterImage, ImageError> {
 
 // ── Cache ─────────────────────────────────────────────────────────────────────
 
-/// Decoded images keyed by resolved URL, including failures.
+/// Decoded images keyed by URL and the request policy that authorized the
+/// bytes. A permissive no-CORS load must not satisfy a later CORS/SRI request.
 #[derive(Debug, Default, Clone)]
 pub struct ImageCache {
-    entries: HashMap<String, Result<Rc<RasterImage>, String>>,
+    entries: HashMap<ImageCacheKey, Result<Rc<RasterImage>, String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ImageCacheKey {
+    url: String,
+    destination: String,
+    mode: String,
+    integrity: Option<String>,
+    extra_headers: Vec<(String, String)>,
+}
+
+impl From<&SubresourceRequest> for ImageCacheKey {
+    fn from(request: &SubresourceRequest) -> Self {
+        Self {
+            url: request.url.without_fragment().to_string(),
+            destination: request.destination.clone(),
+            mode: request.mode.clone(),
+            integrity: request.integrity.clone(),
+            extra_headers: request.extra_headers.clone(),
+        }
+    }
 }
 
 impl ImageCache {
@@ -279,28 +301,57 @@ impl ImageCache {
         url: &Url,
         loader: &dyn ResourceLoader,
     ) -> Result<Rc<RasterImage>, String> {
-        let key = url.without_fragment().to_string();
+        let request = SubresourceRequest::new(url.clone(), "image", "no-cors", None);
+        self.fetch_subresource(&request, loader)
+    }
+
+    pub fn fetch_subresource(
+        &mut self,
+        request: &SubresourceRequest,
+        loader: &dyn ResourceLoader,
+    ) -> Result<Rc<RasterImage>, String> {
+        let key = ImageCacheKey::from(request);
         if let Some(entry) = self.entries.get(&key) {
             return entry.clone();
         }
-        let outcome = load_and_decode(url, loader);
+        let outcome = load_and_decode_subresource(request, loader);
         self.entries.insert(key, outcome.clone());
         outcome
     }
 
-    /// Look up an already-fetched image.
-    pub fn get(&self, url: &Url) -> Option<Rc<RasterImage>> {
+    /// Exact-policy lookup used by document painting.
+    pub fn get_subresource(&self, request: &SubresourceRequest) -> Option<Rc<RasterImage>> {
         self.entries
-            .get(&url.without_fragment().to_string())
+            .get(&ImageCacheKey::from(request))
             .and_then(|entry| entry.as_ref().ok().cloned())
     }
 
-    /// The failure recorded for `url`, if the fetch or decode failed.
-    pub fn error(&self, url: &Url) -> Option<&str> {
-        match self.entries.get(&url.without_fragment().to_string()) {
+    pub fn error_subresource(&self, request: &SubresourceRequest) -> Option<&str> {
+        match self.entries.get(&ImageCacheKey::from(request)) {
             Some(Err(message)) => Some(message),
             _ => None,
         }
+    }
+
+    /// Compatibility URL-only lookup for existing callers and tests.
+    pub fn get(&self, url: &Url) -> Option<Rc<RasterImage>> {
+        let key = url.without_fragment().to_string();
+        self.entries.iter().find_map(|(cache_key, entry)| {
+            (cache_key.url == key)
+                .then(|| entry.as_ref().ok().cloned())
+                .flatten()
+        })
+    }
+
+    pub fn error(&self, url: &Url) -> Option<&str> {
+        let key = url.without_fragment().to_string();
+        self.entries.iter().find_map(|(cache_key, entry)| {
+            if cache_key.url == key {
+                entry.as_ref().err().map(String::as_str)
+            } else {
+                None
+            }
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -313,8 +364,9 @@ impl ImageCache {
 
     /// Insert a decoded image directly (used by tests and embedders).
     pub fn insert(&mut self, url: &Url, image: RasterImage) {
+        let request = SubresourceRequest::new(url.clone(), "image", "no-cors", None);
         self.entries
-            .insert(url.without_fragment().to_string(), Ok(Rc::new(image)));
+            .insert(ImageCacheKey::from(&request), Ok(Rc::new(image)));
     }
 
     /// Record a failed policy fetch or decode without bypassing the cache.
@@ -324,16 +376,22 @@ impl ImageCache {
     /// legacy `fetch()` path so layout/paint and future refreshes do not retry
     /// a known failure forever.
     pub fn insert_error(&mut self, url: &Url, message: impl Into<String>) {
+        let request = SubresourceRequest::new(url.clone(), "image", "no-cors", None);
         self.entries
-            .insert(url.without_fragment().to_string(), Err(message.into()));
+            .insert(ImageCacheKey::from(&request), Err(message.into()));
     }
 }
 
-fn load_and_decode(url: &Url, loader: &dyn ResourceLoader) -> Result<Rc<RasterImage>, String> {
-    let resource = loader.load(url).map_err(|e: LoadError| e.to_string())?;
+fn load_and_decode_subresource(
+    request: &SubresourceRequest,
+    loader: &dyn ResourceLoader,
+) -> Result<Rc<RasterImage>, String> {
+    let resource = loader
+        .load_subresource(request)
+        .map_err(|e: LoadError| e.to_string())?;
     decode(&resource.bytes)
         .map(Rc::new)
-        .map_err(|e| format!("{url}: {e}"))
+        .map_err(|e| format!("{}: {e}", request.url))
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
@@ -449,5 +507,31 @@ mod tests {
         let missing = Url::parse("demo:///nope.png").unwrap();
         assert!(cache.fetch(&missing, &loader).is_err());
         assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
+    fn cache_does_not_alias_distinct_subresource_security_modes() {
+        let url = Url::parse("demo:///pixel.ppm").unwrap();
+        let mut cache = ImageCache::new();
+        cache.insert(&url, RasterImage::new(1, 1, vec![255, 0, 0, 255]));
+
+        let no_cors = SubresourceRequest::new(url.clone(), "image", "no-cors", None);
+        let cors = SubresourceRequest::new(url.clone(), "image", "cors", None);
+        let sri = SubresourceRequest::new(
+            url,
+            "image",
+            "no-cors",
+            Some("sha256-different".into()),
+        );
+
+        assert!(cache.get_subresource(&no_cors).is_some());
+        assert!(
+            cache.get_subresource(&cors).is_none(),
+            "a no-CORS cache entry must not satisfy a CORS request"
+        );
+        assert!(
+            cache.get_subresource(&sri).is_none(),
+            "a request with a different integrity policy must not reuse cached bytes"
+        );
     }
 }

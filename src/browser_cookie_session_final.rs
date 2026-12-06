@@ -95,12 +95,34 @@ pub struct Browser {
     site: Url,
     /// Origin-scoped persistent localStorage pools shared across navigation.
     pub local_storage_pool: Rc<RefCell<HashMap<String, StorageRef>>>,
+    /// Original top-level bytes for the confined headless renderer path.
+    renderer_source_html: Option<String>,
 }
 
 impl Browser {
     /// Load `url` and start a session at it, driven by the real clock.
     pub fn open(loader: Box<dyn ResourceLoader>, url: &Url) -> Result<Browser, LoadError> {
         Browser::open_with_clock(loader, url, Rc::new(RealClock::new()))
+    }
+
+    /// Fetch only the top-level response in the Broker. The returned Browser
+    /// keeps an empty shadow Document; untrusted HTML is parsed and executed
+    /// exclusively by the confined Renderer. This path is headless until
+    /// page-input IPC is implemented.
+    pub fn open_sandboxed(
+        loader: Box<dyn ResourceLoader>,
+        url: &Url,
+    ) -> Result<Browser, LoadError> {
+        let loader: Arc<dyn ResourceLoader> = Arc::from(loader);
+        let transport = Rc::new(DefaultNetwork::new_single_hop(loader.clone()));
+        Browser::open_with_session(
+            loader,
+            transport,
+            url,
+            Rc::new(RealClock::new()),
+            true,
+            true,
+        )
     }
 
     /// Load `url` with a caller-supplied clock.
@@ -163,7 +185,7 @@ impl Browser {
         url: &Url,
         clock: Rc<dyn Clock>,
     ) -> Result<Browser, LoadError> {
-        Browser::open_with_session(loader, transport, url, clock, false)
+        Browser::open_with_session(loader, transport, url, clock, false, false)
     }
 
     fn open_with_single_hop(
@@ -172,7 +194,7 @@ impl Browser {
         url: &Url,
         clock: Rc<dyn Clock>,
     ) -> Result<Browser, LoadError> {
-        Browser::open_with_session(loader, transport, url, clock, true)
+        Browser::open_with_session(loader, transport, url, clock, true, false)
     }
 
     fn open_with_session(
@@ -181,6 +203,7 @@ impl Browser {
         url: &Url,
         clock: Rc<dyn Clock>,
         redirecting_fetch: bool,
+        renderer_only: bool,
     ) -> Result<Browser, LoadError> {
         let pool: Rc<RefCell<HashMap<String, StorageRef>>> =
             Rc::new(RefCell::new(HashMap::new()));
@@ -211,13 +234,28 @@ impl Browser {
             .clone();
 
         let network: Rc<dyn NetworkBackend> = Rc::new(session_network);
-        let mut document = Document::from_response_with_session_subresources_in_site(
-            &initial,
-            &navigation,
-            Some(storage),
-            Some(cookie_jar.clone()),
-            Some(url),
-        );
+        let renderer_source_html = renderer_only
+            .then(|| String::from_utf8_lossy(&initial.body).into_owned());
+        let mut document = if renderer_only {
+            let mut empty = Document::from_html_in_site(
+                "",
+                &final_url,
+                loader.as_ref(),
+                Some(storage),
+                Some(url),
+            );
+            // The Broker retains the session jar; the Renderer never receives it.
+            empty.runtime.cookie_jar = cookie_jar.clone();
+            empty
+        } else {
+            Document::from_response_with_session_subresources_in_site(
+                &initial,
+                &navigation,
+                Some(storage),
+                Some(cookie_jar.clone()),
+                Some(url),
+            )
+        };
         document.set_network(network.clone());
         let epoch = clock.now_ms();
         Ok(Browser {
@@ -233,6 +271,7 @@ impl Browser {
             document_epoch_ms: epoch,
             site: url.clone(),
             local_storage_pool: pool,
+            renderer_source_html,
         })
     }
 
@@ -246,6 +285,22 @@ impl Browser {
 
     pub fn loader(&self) -> &dyn ResourceLoader {
         self.loader.as_ref()
+    }
+
+    pub fn loader_arc(&self) -> Arc<dyn ResourceLoader> {
+        self.loader.clone()
+    }
+
+    pub fn hsts_cache(&self) -> crate::hsts_network::HstsCacheRef {
+        self.navigation.hsts_cache()
+    }
+
+    pub fn renderer_source_html(&self) -> Option<&str> {
+        self.renderer_source_html.as_deref()
+    }
+
+    pub fn site(&self) -> &Url {
+        &self.site
     }
 
     /// Shared cookie storage for this browser session.

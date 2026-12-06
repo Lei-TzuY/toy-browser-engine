@@ -34,7 +34,7 @@ use crate::net::scope::Requester;
 use crate::net::{FetchRequest, FetchResponse, HeaderMap, Method, Origin, ResourceLoader, Url};
 use crate::redirect_policy::RedirectPlanner;
 use crate::sandbox::{ConfinementConfig, ConfinementReport, ConfinedChild};
-use crate::subresource_cors::validate_subresource_cors_response;
+use crate::subresource_cors::validate_subresource_cors_response_with_origin;
 use crate::subresource_integrity_policy::enforce_subresource_integrity;
 
 /// Render result validated by the Broker from an isolated Renderer worker.
@@ -286,15 +286,16 @@ impl BrokerResourceMediator {
                 req.initiator = Some(ctx.committed_origin.clone());
             }
             apply_fetch_metadata_headers(&mut req, site_rel, fetch_mode, dest, false);
+            let current_request_origin: Option<&Origin> = if tainted_origin {
+                None
+            } else {
+                Some(&ctx.committed_origin)
+            };
             if matches!(mode.as_str(), "cors" | "cors-credentials") {
-                if let Origin::Tuple { .. } = &ctx.committed_origin {
-                    let origin_val = if tainted_origin {
-                        "null".to_string()
-                    } else {
-                        ctx.committed_origin.header_value()
-                    };
-                    req.headers.insert_raw("origin", &origin_val);
-                }
+                let origin_val = current_request_origin
+                    .map(Origin::header_value)
+                    .unwrap_or_else(|| "null".to_string());
+                req.headers.insert_raw("origin", &origin_val);
             }
             if include_creds && matches!(effective_url.scheme(), "http" | "https") {
                 let ss_ctx = SameSiteRequestContext::new(chain_same_site, false, Method::Get);
@@ -361,8 +362,8 @@ impl BrokerResourceMediator {
                 }
                 Ok(Some(next_req)) => {
                     if crossorigin_attr.is_some() {
-                        if let Err(err) = validate_subresource_cors_response(
-                            Some(&ctx.committed_url),
+                        if let Err(err) = validate_subresource_cors_response_with_origin(
+                            current_request_origin,
                             crossorigin_attr,
                             &resp,
                         ) {
@@ -379,9 +380,16 @@ impl BrokerResourceMediator {
         };
 
         // 4. Enforce CORS for cors modes on final response.
-        if let Err(err) =
-            validate_subresource_cors_response(Some(&ctx.committed_url), crossorigin_attr, &response)
-        {
+        let final_request_origin: Option<&Origin> = if tainted_origin {
+            None
+        } else {
+            Some(&ctx.committed_origin)
+        };
+        if let Err(err) = validate_subresource_cors_response_with_origin(
+            final_request_origin,
+            crossorigin_attr,
+            &response,
+        ) {
             return BrokerToRenderer::SubresourceDenied {
                 request_id: *request_id,
                 reason: err.to_string(),
@@ -424,7 +432,8 @@ impl BrokerResourceMediator {
         // 6. Enforce Subresource Integrity + document Integrity-Policy.
         let sri_dest = match destination.as_str() {
             "script" => IntegrityPolicyDestination::Script,
-            _ => IntegrityPolicyDestination::Style,
+            "style" => IntegrityPolicyDestination::Style,
+            _ => IntegrityPolicyDestination::Other,
         };
         let sri_mode = if crossorigin_attr.is_some() {
             IntegrityPolicyRequestMode::Cors

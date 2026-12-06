@@ -1,9 +1,10 @@
 # M3 Secure Multi-Process Renderer Architecture & Threat Model
 
-> **Governance & Safety Scope:** This document describes the M3 multi-process Browser (Broker) / confined Renderer architecture implemented on branch `m3/secure-renderer` (tracked in [Issue #293](https://github.com/Lei-TzuY/toy-browser-engine/issues/293)).
+> **Governance & Safety Scope:** This document covers M3 R1 (`m3/secure-renderer`, PR #295) and the stacked M3-R2 headless full-document pipeline (`m3/r2-full-renderer-isolation-20261206`, draft PR #296), tracked by [Issue #293](https://github.com/Lei-TzuY/toy-browser-engine/issues/293).
 >
 > - **M2 `main` Positioning:** Trusted-Content Research Preview (`v0.1.0` untouched at `a065c9d3`).
-> - **Explicit Active HOLDs:** Even with the M3 OS confinement implemented here, **Untrusted-Web HOLD** and **Production HOLD** remain in force until full JavaScript DOM/script execution inside every tab (`Browser::open` / `--window`) is moved out of the Broker process cleanly and end-to-end site isolation + fuzzing + UI/IME (`U24` [#292](https://github.com/Lei-TzuY/toy-browser-engine/issues/292)) pass release gates.
+> - **M3-R2 Progress:** The explicit headless `--sandboxed-renderer` path now sends original HTML to the confined worker, which owns parsing, DOM construction, inline/external script execution, linked stylesheets, `img src` fetch/decode, layout and paint. Subresources are Broker-mediated.
+> - **Explicit Active HOLDs:** The default interactive `Browser::open` / `--window` path remains in-process; `--sandboxed-renderer --window` fails closed. JavaScript Fetch, cookie/storage bridges, dynamic page-input/event IPC, cross-origin iframe Site Isolation, fuzzing and real Windows IME (`U24` [#292](https://github.com/Lei-TzuY/toy-browser-engine/issues/292)) remain incomplete. **Untrusted-Web HOLD** and **Production HOLD** are not lifted.
 
 ---
 
@@ -28,7 +29,7 @@ flowchart TB
     end
 
     subgraph Tab1["Tab 1 Renderer Worker (src/bin/renderer_worker)"]
-        W1["renderer_worker (parse_html -> style -> layout -> paint)"]
+        W1["renderer_worker (HTML -> DOM -> JS -> CSS/images -> layout -> paint)"]
         C1["OS Sandbox: Windows AppContainer+Win32k+Job | Linux NNP+seccomp-bpf+RLIMIT"]
         W1 --- C1
     end
@@ -85,7 +86,7 @@ sequenceDiagram
 | **Windowing, Input, Clipboard** | Owns OS HWND, keyboard/pointer events, `SystemClipboard` (`CF_UNICODETEXT`), and user gestures | Zero window handles; **zero** static `user32.dll`, `gdi32.dll`, `imm32.dll`, or `win32u.dll` PE imports |
 | **Credentials & Origin Policy** | Owns `CookieJarRef`, `HstsCacheRef`, `DocumentPolicyContainer`, `IntegrityPolicyContainer`, `TabSecurityContext` | Never reads or writes cookies/HSTS directly; `Set-Cookie` is stripped before responses reach IPC |
 | **Network & Filesystem I/O** | Executes TCP/TLS (`rustls`), HTTP/1.1 redirects, and `local_root` scoped `FileLoader::load_within` | Zero ambient socket creation, zero arbitrary disk R/W outside read-only font preload (`preload_primary_font`) |
-| **Parsing, Style, Layout, Paint** | Composites validated RGBA pixels and draws toolbar/tab strip chrome | Executes `html::parse_html`, `css::parse_css`, `style_tree`, `layout_tree`, `paint` over bounded IPC |
+| **Parsing, Style, Layout, Paint** | In the M3-R2 headless path, fetches top-level bytes, mediates subresources and composites validated RGBA pixels; the default interactive path still owns its in-process Document | In the M3-R2 headless path, executes `html::parse_html`, DOM construction, inline/external scripts, linked CSS, `img src` decoding, `style_tree`, `layout_tree`, `paint`; no HWND or page-input ownership |
 
 ---
 
@@ -129,14 +130,53 @@ Security invariants enforced prior to and during decoding:
 
 ## 6. Confused-Deputy Prevention & Non-Blocking Async Navigation
 
-- **Broker Resource Mediation (`src/broker.rs`):** `BrokerResourceMediator` binds every IPC stream to its Broker-owned `expected_tab_id` and `TabSecurityContext` (`committed_url`, `committed_origin`, `local_root`). Forged headers (`Cookie`, `Authorization`, `Origin`, `Referer`, `Sec-*`, `Proxy-*`) sent by a compromised Renderer are stripped, cross-tab `tab_id` mismatches are rejected, `file://` access from `http:`/`https:` origins or outside `local_root` is denied via `Requester` + `load_within`, and CORS (`validate_subresource_cors_response`), CORP/COEP (`check_no_cors_response`), and SRI (`enforce_subresource_integrity`) are validated in the Broker.
+- **Broker Resource Mediation (`src/broker.rs`):** `BrokerResourceMediator` binds every IPC stream to its Broker-owned `expected_tab_id` and `TabSecurityContext` (`committed_url`, `committed_origin`, `local_root`). Renderer-supplied credential/policy headers are discarded, cross-tab `tab_id` mismatches are rejected, and `file://` access is checked against the Broker's `local_root`. CORS (`validate_subresource_cors_response_with_origin`), CORP/COEP and SRI are enforced in the Broker. After a cross-origin redirect taints the request origin, subsequent hops send `Origin: null` and the final CORS response must authorize `null`; local opaque origins also serialize as `null`.
+- **Request Metadata & Image Cache:** Stylesheet, script and image requests carry destination, CORS mode and integrity metadata over IPC. Image cache keys include URL plus request policy (destination/mode/integrity/headers), preventing a cached no-CORS image from satisfying a later CORS/SRI request.
 - **Non-Blocking Top-Level Navigation (`src/async_nav.rs`):** `Browser::begin_async_navigate`, `Browser::begin_async_reload`, and `Browser::poll_async_navigate` move blocking `ResourceLoader::fetch_once` hops off the 60 Hz `--window` loop in `src/tabs.rs` & `src/main.rs`. Redirect planning (`RedirectPlanner`), HSTS upgrades, `Set-Cookie` absorption, and SameSite classification stay on the Broker thread between hops, while `drop` cleanly cancels superseded slow navigations without touching active history or U22/U23 error recovery.
 
 ---
 
 ## 7. Residual Risks & Explicit Non-Claims
 
-1. **Trusted Content Boundary Remains Until Full DOM/JS Migration:** While `renderer_worker` (`--sandboxed-renderer`) runs confined out-of-process HTML/CSS/layout/paint rendering and `TabRendererPool` + `BrokerResourceMediator` enforce full OS and Broker boundaries in tests and CLI/window sandboxed mode, default `--window` session scripts/DOM mutations (`Tab::browser`) still run in-process for interactive event compatibility (forms/JS event listeners/selection). Full out-of-process DOM + JS execution inside the confined Renderer is M3+ continuation work.
-2. **Site-Per-Process vs Tab-Per-Process:** M3 spawns one isolated AppContainer/sandboxed process per `tab_id` (`TabRendererPool`). Full same-tab cross-origin iframe process splitting is out of scope for M3.
-3. **Host Kernel Namespace Policies:** Unprivileged Linux user/net namespaces may be disabled by host AppArmor (`apparmor_restrict_unprivileged_userns=1`), in which case `seccomp-bpf` + `NO_NEW_PRIVS` + `RLIMIT_*` still block sockets/files while telemetry honestly logs the limitation.
-4. **No Untrusted Web / Production Release Authorization:** Neither M2 (`main`) nor M3 (`m3/secure-renderer`) lifts **Untrusted-Web HOLD** or **Production HOLD**.
+1. **Interactive Path Is Not Yet Migrated:** The headless `--sandboxed-renderer` path now runs initial HTML parsing, DOM construction, inline and external script execution, linked stylesheet fetch, `img src` fetch/decode, layout and paint inside the confined worker. The Broker retains only the top-level response bytes and an empty shadow Document. The default `Browser::open` / `--window` path still constructs and mutates its Document in-process for interactive forms, events, selection and IME. The CLI rejects `--sandboxed-renderer --window` rather than silently falling back.
+2. **Fetch and Stateful Web APIs Remain Incomplete:** JavaScript `fetch()` / XHR, dynamic resource requests, CSS `url()` / `@import`, page-input/event IPC, document.cookie and localStorage bridges are not yet mediated end-to-end. The Renderer receives no Broker cookie jar or storage object.
+3. **Site-Per-Process vs Tab-Per-Process:** M3 spawns one isolated AppContainer/sandboxed process per `tab_id` (`TabRendererPool`). Full same-tab cross-origin iframe process splitting is out of scope for this increment.
+4. **Host Kernel Namespace Policies:** Unprivileged Linux user/net namespaces may be disabled by host AppArmor (`apparmor_restrict_unprivileged_userns=1`), in which case `seccomp-bpf` + `NO_NEW_PRIVS` + `RLIMIT_*` still block sockets/files while telemetry honestly logs the limitation.
+5. **No Untrusted Web / Production Release Authorization:** Neither M2 (`main`) nor the M3 draft branches lift **Untrusted-Web HOLD** or **Production HOLD**.
+
+---
+
+## 8. M3-R2 Headless Full-Document Pipeline
+
+### Implemented
+
+- `Browser::open_sandboxed` fetches the top-level response in the Broker, stores the original HTML bytes and constructs an empty Broker shadow Document. Page HTML is not parsed in the Broker on this path.
+- `renderer_worker` constructs the real Document in the confined process and executes HTML parsing, inline/external JavaScript, linked stylesheet collection, `img src` fetch/decode, style, layout and paint.
+- CSS, script and image requests pass destination, CORS mode and integrity metadata over `RequestSubresource`. The Broker uses the committed tab context, CookieJar/HSTS and `BrokerResourceMediator`; the Renderer never receives those state objects.
+- Worker JavaScript console output is suppressed from stdout so framed TBIP messages cannot be corrupted.
+- CORS validation now tracks the effective origin per redirect hop. After a cross-origin redirect, subsequent requests carry `Origin: null`; the final response must authorize `null`. Credentialed CORS still requires `Access-Control-Allow-Credentials: true`.
+- Image cache entries are keyed by URL and request policy, not URL alone.
+
+### Evidence collected on Windows 11
+
+| Check | Result |
+|---|---|
+| `cargo test --locked` | PASS on Windows 11; full unit/integration suite |
+| `cargo test --locked renderer_worker::tests --lib` | 2 passed |
+| `cargo test --locked --test m3_r2_cors_origin_taint` | 2 passed |
+| `cargo test --locked --test m3_r2_renderer_pipeline` | 2 passed; confined worker parity + fail-closed window guard |
+| `cargo check --locked --all-targets` | PASS |
+| Built-in demo, normal vs confined headless PPM | 800×600; 1,440,015 bytes each; SHA-256 identical |
+
+The screenshot digest from both paths was:
+
+`CEAE9BDF0CAC8C2EE2A2C1D0BD15E993F8F7147B3D54549511D195DB87F7B9DD`
+
+This establishes initial-document rendering parity for the tested fixture; it is not a general web-compatibility or security proof.
+
+### Remaining R2/R3 Work
+
+- Migrate the interactive `--window` path and page input/events through stateful Renderer IPC; until then the CLI rejects `--sandboxed-renderer --window`.
+- Mediate JavaScript Fetch/XHR, dynamic resource requests, CSS `url()`/`@import`, response headers/final URLs, and cookie/localStorage APIs.
+- Add cross-origin iframe Site Isolation, adversarial parser/JS fuzzing, and independent Windows/Linux review.
+- Keep PR #295 and the R2 stack in Draft/HOLD until the full integration candidate and Reviewer C pass their gates.

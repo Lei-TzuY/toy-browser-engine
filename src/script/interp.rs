@@ -454,6 +454,12 @@ impl JsRuntime {
         }
     }
 
+    /// Suppress human-facing console output while retaining the console buffer.
+    /// IPC workers must keep stdout exclusively for framed protocol messages.
+    pub fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+    }
+
     /// The document's own URL, as loaded.
     pub fn url(&self) -> &crate::net::url::Url {
         &self.url
