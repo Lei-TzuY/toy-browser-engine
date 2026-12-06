@@ -32,6 +32,7 @@ use crate::ipc::{
 };
 use crate::net::scope::Requester;
 use crate::net::{FetchRequest, FetchResponse, HeaderMap, Method, Origin, ResourceLoader, Url};
+use crate::redirect_policy::RedirectPlanner;
 use crate::sandbox::{ConfinementConfig, ConfinementReport, ConfinedChild};
 use crate::subresource_cors::validate_subresource_cors_response;
 use crate::subresource_integrity_policy::enforce_subresource_integrity;
@@ -152,91 +153,151 @@ impl BrokerResourceMediator {
             };
         }
 
-        // 2. Parse & authorize URL scheme and mixed-content / local_root boundaries.
+        // 2. Validate & sanitize Renderer-supplied headers (reject CRLF/NUL/invalid
+        // names with SubresourceDenied; NEVER use insert_raw on untrusted headers).
+        let mut base_sanitized = HeaderMap::new();
+        for (k, v) in extra_headers {
+            let norm_name = match HeaderMap::normalize_name(k) {
+                Ok(n) => n,
+                Err(err) => {
+                    return BrokerToRenderer::SubresourceDenied {
+                        request_id: *request_id,
+                        reason: format!("invalid renderer header name: {err}"),
+                    };
+                }
+            };
+            let norm_val = match HeaderMap::normalize_value(v) {
+                Ok(val) => val,
+                Err(err) => {
+                    return BrokerToRenderer::SubresourceDenied {
+                        request_id: *request_id,
+                        reason: format!("invalid renderer header value: {err}"),
+                    };
+                }
+            };
+            if !is_forbidden_renderer_header(&norm_name) {
+                if let Err(err) = base_sanitized.set(&norm_name, &norm_val) {
+                    return BrokerToRenderer::SubresourceDenied {
+                        request_id: *request_id,
+                        reason: format!("invalid renderer header: {err}"),
+                    };
+                }
+            }
+        }
+
+        // 3. Parse URL & execute single-hop Broker-mediated policy loop across redirects.
         let Ok(parsed_url) = Url::parse(url) else {
             return BrokerToRenderer::SubresourceDenied {
                 request_id: *request_id,
                 reason: format!("invalid URL rejected by Broker: {url}"),
             };
         };
-        if !matches!(parsed_url.scheme(), "http" | "https" | "file" | "demo") {
-            return BrokerToRenderer::SubresourceDenied {
-                request_id: *request_id,
-                reason: format!("unsupported subresource scheme: {}", parsed_url.scheme()),
-            };
-        }
 
         let requester = Requester::new(&ctx.committed_url, ctx.local_root.as_ref());
-        if let Err(err) = requester.authorize(&parsed_url) {
-            return BrokerToRenderer::SubresourceDenied {
-                request_id: *request_id,
-                reason: format!("broker authorization denied: {err}"),
-            };
-        }
-
-        // Apply Broker-owned HSTS upgrade for HTTP targets.
-        let effective_url = if parsed_url.scheme() == "http" {
-            ctx.hsts_cache.borrow().upgrade_url(&parsed_url, ctx.now_ms)
-        } else {
-            parsed_url
+        let dest = parse_fetch_destination(destination);
+        let fetch_mode = parse_fetch_mode(mode);
+        let crossorigin_attr = match mode.as_str() {
+            "cors" => Some("anonymous"),
+            "cors-credentials" => Some("use-credentials"),
+            _ => None,
         };
+        let include_creds = matches!(mode.as_str(), "same-origin" | "cors-credentials" | "no-cors");
 
-        // 3. Dispatch cleanly depending on file:// confinement vs network fetch.
-        let response: FetchResponse = if effective_url.scheme() == "file" {
-            let Some(root) = ctx.local_root.as_ref() else {
-                return BrokerToRenderer::SubresourceDenied {
-                    request_id: *request_id,
-                    reason: "non-file document cannot read file:// resources".into(),
-                };
-            };
-            match self.loader.load_within(&effective_url, root) {
-                Ok(res) => {
-                    let mime = res.effective_mime().to_string();
-                    FetchResponse::synthetic(res.url, 200, Some(&mime), res.bytes)
-                }
-                Err(err) => {
+        let mut planner = RedirectPlanner::default();
+        let mut hop_url = parsed_url;
+        let mut tainted_origin = false;
+        let mut chain_same_site = true;
+
+        let response: FetchResponse = loop {
+            if planner.followed() == 0 {
+                if !matches!(hop_url.scheme(), "http" | "https" | "file" | "demo") {
                     return BrokerToRenderer::SubresourceDenied {
                         request_id: *request_id,
-                        reason: format!("confined file load denied: {err}"),
+                        reason: format!("unsupported subresource scheme: {}", hop_url.scheme()),
                     };
                 }
+            } else if !matches!(hop_url.scheme(), "http" | "https") {
+                return BrokerToRenderer::SubresourceDenied {
+                    request_id: *request_id,
+                    reason: format!("unsupported redirect subresource scheme: {}", hop_url.scheme()),
+                };
             }
-        } else {
-            // Strip forbidden / Broker-owned headers BEFORE attaching authoritative ones.
-            let mut sanitized = HeaderMap::new();
-            for (k, v) in extra_headers {
-                if !is_forbidden_renderer_header(k) {
-                    sanitized.insert_raw(k, v);
-                }
+
+            // Apply Broker-owned HSTS upgrade for HTTP targets BEFORE authorization.
+            let effective_url = if hop_url.scheme() == "http" {
+                ctx.hsts_cache.borrow().upgrade_url(&hop_url, ctx.now_ms)
+            } else {
+                hop_url
+            };
+
+            if let Err(err) = requester.authorize(&effective_url) {
+                return BrokerToRenderer::SubresourceDenied {
+                    request_id: *request_id,
+                    reason: format!("broker authorization denied: {err}"),
+                };
             }
 
             let target_origin = Origin::of(&effective_url);
-            let same_origin = ctx.committed_origin == target_origin;
-            let same_site = effective_url.scheme() == ctx.committed_url.scheme()
+            if mode == "same-origin" && target_origin != ctx.committed_origin {
+                return BrokerToRenderer::SubresourceDenied {
+                    request_id: *request_id,
+                    reason: "same-origin subresource policy denied cross-origin target".into(),
+                };
+            }
+
+            if effective_url.scheme() == "file" {
+                let Some(root) = ctx.local_root.as_ref() else {
+                    return BrokerToRenderer::SubresourceDenied {
+                        request_id: *request_id,
+                        reason: "non-file document cannot read file:// resources".into(),
+                    };
+                };
+                match self.loader.load_within(&effective_url, root) {
+                    Ok(res) => {
+                        let mime = res.effective_mime().to_string();
+                        break FetchResponse::synthetic(res.url, 200, Some(&mime), res.bytes);
+                    }
+                    Err(err) => {
+                        return BrokerToRenderer::SubresourceDenied {
+                            request_id: *request_id,
+                            reason: format!("confined file load denied: {err}"),
+                        };
+                    }
+                }
+            }
+
+            let hop_same_origin = ctx.committed_origin == target_origin;
+            let hop_same_site = effective_url.scheme() == ctx.committed_url.scheme()
                 && effective_url
                     .host()
                     .eq_ignore_ascii_case(ctx.committed_url.host());
+            chain_same_site = chain_same_site && hop_same_site;
 
-            let dest = parse_fetch_destination(destination);
-            let fetch_mode = parse_fetch_mode(mode);
-            let site_rel = if same_origin {
+            let site_rel = if !tainted_origin && hop_same_origin {
                 FetchMetadataSite::SameOrigin
-            } else if same_site {
+            } else if chain_same_site {
                 FetchMetadataSite::SameSite
             } else {
                 FetchMetadataSite::CrossSite
             };
-            let include_creds = matches!(mode.as_str(), "same-origin" | "cors-credentials" | "no-cors");
-            let mut req = FetchRequest::new(effective_url.clone(), Method::Get, sanitized, None);
+
+            let mut req = FetchRequest::new(effective_url.clone(), Method::Get, base_sanitized.clone(), None);
+            if mode == "same-origin" {
+                req.initiator = Some(ctx.committed_origin.clone());
+            }
             apply_fetch_metadata_headers(&mut req, site_rel, fetch_mode, dest, false);
             if matches!(mode.as_str(), "cors" | "cors-credentials") {
                 if let Origin::Tuple { .. } = &ctx.committed_origin {
-                    req.headers
-                        .insert_raw("origin", &ctx.committed_origin.header_value());
+                    let origin_val = if tainted_origin {
+                        "null".to_string()
+                    } else {
+                        ctx.committed_origin.header_value()
+                    };
+                    req.headers.insert_raw("origin", &origin_val);
                 }
             }
             if include_creds && matches!(effective_url.scheme(), "http" | "https") {
-                let ss_ctx = SameSiteRequestContext::new(same_site, false, Method::Get);
+                let ss_ctx = SameSiteRequestContext::new(chain_same_site, false, Method::Get);
                 if let Some(cookie_hdr) = ctx
                     .cookie_jar
                     .borrow()
@@ -246,23 +307,78 @@ impl BrokerResourceMediator {
                 }
             }
 
-            match self.loader.fetch(&req) {
-                Ok(resp) => resp,
+            let mut resp = match self.loader.fetch_once(&req) {
+                Ok(r) => r,
                 Err(err) => {
                     return BrokerToRenderer::SubresourceDenied {
                         request_id: *request_id,
                         reason: format!("broker network fetch failed: {err}"),
                     };
                 }
+            };
+
+            // Absorb Set-Cookie and STS strictly inside Broker; NEVER return cookies to Renderer.
+            if matches!(resp.url.scheme(), "http" | "https") {
+                if include_creds {
+                    let set_cookies: Vec<String> = resp
+                        .headers
+                        .iter()
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+                        .map(|(_, value)| value.to_string())
+                        .collect();
+                    if !set_cookies.is_empty() {
+                        let mut jar = ctx.cookie_jar.borrow_mut();
+                        for value in set_cookies {
+                            jar.store_set_cookie(&value, &resp.url, ctx.now_ms);
+                        }
+                    }
+                }
+                let first_sts = resp
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("strict-transport-security"))
+                    .map(|(_, value)| value.to_string());
+                if let Some(value) = first_sts {
+                    ctx.hsts_cache
+                        .borrow_mut()
+                        .observe_response(&resp.url, &value, ctx.now_ms);
+                }
+            }
+            resp.headers.delete("set-cookie");
+
+            match planner.next_request(&req, &resp) {
+                Ok(None) => {
+                    if planner.followed() > 0 {
+                        resp.redirected = true;
+                    }
+                    break resp;
+                }
+                Err(err) => {
+                    return BrokerToRenderer::SubresourceDenied {
+                        request_id: *request_id,
+                        reason: format!("broker redirect denied: {err}"),
+                    };
+                }
+                Ok(Some(next_req)) => {
+                    if crossorigin_attr.is_some() {
+                        if let Err(err) = validate_subresource_cors_response(
+                            Some(&ctx.committed_url),
+                            crossorigin_attr,
+                            &resp,
+                        ) {
+                            return BrokerToRenderer::SubresourceDenied {
+                                request_id: *request_id,
+                                reason: format!("redirect CORS check denied: {err}"),
+                            };
+                        }
+                    }
+                    tainted_origin |= Origin::of(&req.url) != Origin::of(&next_req.url);
+                    hop_url = next_req.url;
+                }
             }
         };
 
-        // 4. Enforce CORS for cors modes.
-        let crossorigin_attr = match mode.as_str() {
-            "cors" => Some("anonymous"),
-            "cors-credentials" => Some("use-credentials"),
-            _ => None,
-        };
+        // 4. Enforce CORS for cors modes on final response.
         if let Err(err) =
             validate_subresource_cors_response(Some(&ctx.committed_url), crossorigin_attr, &response)
         {
@@ -322,7 +438,7 @@ impl BrokerResourceMediator {
             sri_dest,
             integrity.as_deref().unwrap_or(""),
             sri_mode,
-            effective_url.scheme() == "file" || effective_url.scheme() == "demo",
+            response.url.scheme() == "file" || response.url.scheme() == "demo",
             &response.body,
         ) {
             return BrokerToRenderer::SubresourceDenied {
@@ -341,7 +457,6 @@ impl BrokerResourceMediator {
             };
         }
 
-        // Absorb Set-Cookie strictly inside Broker if applicable; NEVER return cookies to Renderer.
         let mime = response
             .headers
             .get("content-type")
@@ -356,22 +471,24 @@ impl BrokerResourceMediator {
 }
 
 fn is_forbidden_renderer_header(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "cookie"
-            | "cookie2"
-            | "set-cookie"
-            | "authorization"
-            | "proxy-authorization"
-            | "host"
-            | "origin"
-            | "referer"
-            | "connection"
-            | "content-length"
-            | "transfer-encoding"
-            | "user-agent"
-    ) || lower.starts_with("sec-")
+    let lower = name.trim().to_ascii_lowercase();
+    HeaderMap::is_forbidden(&lower)
+        || matches!(
+            lower.as_str(),
+            "cookie"
+                | "cookie2"
+                | "set-cookie"
+                | "authorization"
+                | "proxy-authorization"
+                | "host"
+                | "origin"
+                | "referer"
+                | "connection"
+                | "content-length"
+                | "transfer-encoding"
+                | "user-agent"
+        )
+        || lower.starts_with("sec-")
         || lower.starts_with("proxy-")
         || lower.starts_with("x-forwarded-")
 }

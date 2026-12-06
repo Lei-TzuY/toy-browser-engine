@@ -267,7 +267,7 @@ fn run_benchmark(
             browser_engine::hsts::HstsCache::new(),
         ));
         let ctx = TabSecurityContext::from_document_url(
-            1,
+            BENCH_TAB_ID,
             browser.url().clone(),
             None,
             browser.cookie_jar(),

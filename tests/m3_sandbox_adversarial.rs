@@ -566,6 +566,7 @@ fn adversarial_09_cross_renderer_data_access() {
 #[derive(Default)]
 struct SpyNetworkLoader {
     seen_headers: std::sync::Mutex<Vec<(String, String)>>,
+    seen_urls: std::sync::Mutex<Vec<String>>,
     responses: std::sync::Mutex<Vec<(String, FetchResponse)>>,
 }
 
@@ -575,6 +576,15 @@ impl SpyNetworkLoader {
     }
     fn headers(&self) -> Vec<(String, String)> {
         self.seen_headers.lock().unwrap().clone()
+    }
+    fn clear_headers(&self) {
+        self.seen_headers.lock().unwrap().clear();
+    }
+    fn urls(&self) -> Vec<String> {
+        self.seen_urls.lock().unwrap().clone()
+    }
+    fn clear_urls(&self) {
+        self.seen_urls.lock().unwrap().clear();
     }
 }
 
@@ -599,12 +609,17 @@ impl ResourceLoader for SpyNetworkLoader {
             }
         }
         let target = request.url.to_string();
+        self.seen_urls.lock().unwrap().push(target.clone());
         for (k, v) in self.responses.lock().unwrap().iter() {
             if k == &target {
                 return Ok(v.clone());
             }
         }
         Err(FetchError::Io("mock not found".into()))
+    }
+
+    fn fetch_once(&self, request: &FetchRequest) -> Result<FetchResponse, FetchError> {
+        self.fetch(request)
     }
 }
 
@@ -794,6 +809,211 @@ fn adversarial_10_broker_confused_deputy_prevention() {
     assert!(matches!(
         mediator.handle_subresource_request(3, &file_ctx, &traversal_req),
         BrokerToRenderer::SubresourceDenied { .. }
+    ));
+
+    // P1-1A: Whitespace-padded forbidden headers must be stripped after trimming.
+    spy.clear_headers();
+    spy.clear_urls();
+    let ws_spoof_req = RendererToBroker::RequestSubresource {
+        tab_id: 1,
+        request_id: 17,
+        url: "https://app.example/widget.css".into(),
+        destination: "style".into(),
+        mode: "cors".into(),
+        integrity: None,
+        extra_headers: vec![
+            (" cookie".into(), "ws_admin=1".into()),
+            ("  authorization\t".into(), "Bearer ws".into()),
+            (" sec-fetch-site ".into(), "same-origin".into()),
+            (" origin ".into(), "https://evil.example".into()),
+        ],
+    };
+    let ws_reply = mediator.handle_subresource_request(1, &https_ctx, &ws_spoof_req);
+    assert!(matches!(ws_reply, BrokerToRenderer::SubresourceResponse { status: 200, .. }));
+    let ws_hdrs = spy.headers();
+    assert!(!ws_hdrs.iter().any(|(_, v)| v.contains("ws_admin") || v.contains("Bearer ws") || v.contains("https://evil.example")));
+
+    // P1-1B: CRLF header value / invalid header name injection must fail closed before transport.
+    spy.clear_urls();
+    let crlf_val_req = RendererToBroker::RequestSubresource {
+        tab_id: 1,
+        request_id: 18,
+        url: "https://app.example/widget.css".into(),
+        destination: "style".into(),
+        mode: "same-origin".into(),
+        integrity: None,
+        extra_headers: vec![("X-Custom".into(), "ok\r\nCookie: injected=1".into())],
+    };
+    assert!(matches!(
+        mediator.handle_subresource_request(1, &https_ctx, &crlf_val_req),
+        BrokerToRenderer::SubresourceDenied { .. }
+    ));
+    assert!(spy.urls().is_empty(), "CRLF header value must deny before hitting loader");
+
+    let crlf_name_req = RendererToBroker::RequestSubresource {
+        tab_id: 1,
+        request_id: 19,
+        url: "https://app.example/widget.css".into(),
+        destination: "style".into(),
+        mode: "same-origin".into(),
+        integrity: None,
+        extra_headers: vec![("X-Bad\r\nHeader".into(), "1".into())],
+    };
+    assert!(matches!(
+        mediator.handle_subresource_request(1, &https_ctx, &crlf_name_req),
+        BrokerToRenderer::SubresourceDenied { .. }
+    ));
+    assert!(spy.urls().is_empty(), "CRLF header name must deny before hitting loader");
+
+    // P1-2A: Mixed-content redirect (https -> http) must be denied before hop 2.
+    let mut mixed_redir = FetchResponse::synthetic(
+        Url::parse("https://app.example/redir-mixed").unwrap(),
+        302,
+        None,
+        Vec::new(),
+    );
+    mixed_redir
+        .headers
+        .insert_raw("location", "http://insecure.example/evil.js");
+    spy.add_response("https://app.example/redir-mixed", mixed_redir);
+    spy.clear_urls();
+    let mixed_redir_req = RendererToBroker::RequestSubresource {
+        tab_id: 1,
+        request_id: 20,
+        url: "https://app.example/redir-mixed".into(),
+        destination: "script".into(),
+        mode: "no-cors".into(),
+        integrity: None,
+        extra_headers: vec![],
+    };
+    assert!(matches!(
+        mediator.handle_subresource_request(1, &https_ctx, &mixed_redir_req),
+        BrokerToRenderer::SubresourceDenied { .. }
+    ));
+    assert!(!spy.urls().iter().any(|u| u.starts_with("http://insecure.example")));
+
+    // P1-2B: Cross-scheme redirect (https -> file://) must be denied.
+    let mut file_redir = FetchResponse::synthetic(
+        Url::parse("https://app.example/redir-file").unwrap(),
+        302,
+        None,
+        Vec::new(),
+    );
+    file_redir
+        .headers
+        .insert_raw("location", "file:///etc/passwd");
+    spy.add_response("https://app.example/redir-file", file_redir);
+    let file_redir_req = RendererToBroker::RequestSubresource {
+        tab_id: 1,
+        request_id: 21,
+        url: "https://app.example/redir-file".into(),
+        destination: "script".into(),
+        mode: "no-cors".into(),
+        integrity: None,
+        extra_headers: vec![],
+    };
+    assert!(matches!(
+        mediator.handle_subresource_request(1, &https_ctx, &file_redir_req),
+        BrokerToRenderer::SubresourceDenied { .. }
+    ));
+
+    // P1-2C: Cross-origin redirect in same-origin mode must be denied before hop 2.
+    let mut cross_redir = FetchResponse::synthetic(
+        Url::parse("https://app.example/redir-cross").unwrap(),
+        302,
+        None,
+        Vec::new(),
+    );
+    cross_redir
+        .headers
+        .insert_raw("location", "https://victim.example/private.js");
+    spy.add_response("https://app.example/redir-cross", cross_redir);
+    spy.clear_urls();
+    let cross_redir_req = RendererToBroker::RequestSubresource {
+        tab_id: 1,
+        request_id: 22,
+        url: "https://app.example/redir-cross".into(),
+        destination: "script".into(),
+        mode: "same-origin".into(),
+        integrity: None,
+        extra_headers: vec![],
+    };
+    assert!(matches!(
+        mediator.handle_subresource_request(1, &https_ctx, &cross_redir_req),
+        BrokerToRenderer::SubresourceDenied { .. }
+    ));
+    assert!(!spy.urls().iter().any(|u| u == "https://victim.example/private.js"));
+
+    // P1-2D: Legitimate same-origin HTTPS redirect absorbs Set-Cookie in Broker and forwards on hop 2,
+    // plus HSTS upgrade on redirect Location http -> https succeeds.
+    let mut ok_redir = FetchResponse::synthetic(
+        Url::parse("https://app.example/redir-ok").unwrap(),
+        302,
+        None,
+        Vec::new(),
+    );
+    ok_redir
+        .headers
+        .insert_raw("location", "https://app.example/widget.css");
+    ok_redir
+        .headers
+        .insert_raw("set-cookie", "hop_session=secret; Path=/; Secure");
+    spy.add_response("https://app.example/redir-ok", ok_redir);
+    spy.clear_headers();
+    let ok_redir_req = RendererToBroker::RequestSubresource {
+        tab_id: 1,
+        request_id: 23,
+        url: "https://app.example/redir-ok".into(),
+        destination: "style".into(),
+        mode: "same-origin".into(),
+        integrity: None,
+        extra_headers: vec![],
+    };
+    assert!(matches!(
+        mediator.handle_subresource_request(1, &https_ctx, &ok_redir_req),
+        BrokerToRenderer::SubresourceResponse { status: 200, .. }
+    ));
+    assert!(
+        spy.headers().iter().any(|(k, v)| k.eq_ignore_ascii_case("cookie") && v.contains("hop_session=secret")),
+        "Broker must absorb Set-Cookie on hop 1 and reattach on hop 2"
+    );
+
+    https_ctx.hsts_cache.borrow_mut().observe_response(
+        &Url::parse("https://hsts.example/").unwrap(),
+        "max-age=600",
+        0,
+    );
+    let mut hsts_redir = FetchResponse::synthetic(
+        Url::parse("https://app.example/redir-hsts").unwrap(),
+        302,
+        None,
+        Vec::new(),
+    );
+    hsts_redir
+        .headers
+        .insert_raw("location", "http://hsts.example/asset.css");
+    spy.add_response("https://app.example/redir-hsts", hsts_redir);
+    spy.add_response(
+        "https://hsts.example/asset.css",
+        FetchResponse::synthetic(
+            Url::parse("https://hsts.example/asset.css").unwrap(),
+            200,
+            Some("text/css"),
+            b"p{color:blue;}".to_vec(),
+        ),
+    );
+    let hsts_redir_req = RendererToBroker::RequestSubresource {
+        tab_id: 1,
+        request_id: 24,
+        url: "https://app.example/redir-hsts".into(),
+        destination: "style".into(),
+        mode: "no-cors".into(),
+        integrity: None,
+        extra_headers: vec![],
+    };
+    assert!(matches!(
+        mediator.handle_subresource_request(1, &https_ctx, &hsts_redir_req),
+        BrokerToRenderer::SubresourceResponse { status: 200, .. }
     ));
 
     let _ = fs::remove_dir_all(&dir);
