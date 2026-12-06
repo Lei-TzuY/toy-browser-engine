@@ -10,11 +10,14 @@
 use std::{env, fs, process};
 
 use browser_engine::{
+    broker::{rgba_to_u32_pixels, TabRendererPool, TabSecurityContext},
     browser::Browser,
+    css::parser::Color,
     document::PointerState,
     dom::NodeType,
     layout::{BoxType, LayoutBox},
     net::{url_from_argument, DefaultLoader, LoadError, Url},
+    paint::Canvas,
 };
 use minifb::{CursorStyle, Key, ScaleMode, Window, WindowOptions};
 
@@ -51,6 +54,8 @@ Options:
   --json-stats    output structured machine-readable JSON metrics
   --dump-html     serialize and print the DOM tree as HTML markup
   --dump-css      dump all active CSS stylesheet rules
+  --sandboxed-renderer
+                  render page viewports inside an OS-confined renderer worker process
   --quiet         skip the DOM and layout tree dumps
   --help          show this message";
 
@@ -66,6 +71,7 @@ struct Options {
     show_json_stats: bool,
     show_dump_html: bool,
     show_dump_css: bool,
+    sandboxed_renderer: bool,
     quiet: bool,
 }
 
@@ -100,12 +106,32 @@ fn main() {
         print_document(&browser, options.width);
     }
 
+    let mut sandbox_pool = if options.sandboxed_renderer {
+        let Some(worker) = TabRendererPool::resolve_default_worker_exe() else {
+            eprintln!("--sandboxed-renderer requested, but confined renderer_worker binary was not found beside executable");
+            process::exit(1);
+        };
+        Some(TabRendererPool::new(worker, 16))
+    } else {
+        None
+    };
+
     let output = options.output.clone().or_else(|| {
         // Only the default demo run writes a file without being asked to.
         options.target.is_none().then(|| "output.ppm".to_string())
     });
     if let Some(path) = output {
-        let canvas = browser.render(options.width, options.height, 0.0, &PointerState::default());
+        let canvas = if let Some(pool) = sandbox_pool.as_mut() {
+            match render_browser_sandboxed(pool, 1, &browser, options.width, options.height) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("Sandboxed renderer failed: {err}");
+                    process::exit(1);
+                }
+            }
+        } else {
+            browser.render(options.width, options.height, 0.0, &PointerState::default())
+        };
         let ppm = canvas.to_ppm();
         match fs::write(&path, &ppm) {
             Ok(()) => println!(
@@ -125,7 +151,13 @@ fn main() {
         let open_tab = move || Browser::open(Box::new(loader(demo_site)), &home);
         // The CLI output that follows describes the tab that was active when
         // the window closed.
-        browser = match run_window(browser, open_tab, options.width, options.height) {
+        browser = match run_window(
+            browser,
+            open_tab,
+            options.width,
+            options.height,
+            sandbox_pool.as_mut(),
+        ) {
             Ok(browser) => browser,
             Err(error) => {
                 eprintln!("\nFailed to open window: {error}");
@@ -143,7 +175,7 @@ fn main() {
     }
 
     if options.show_benchmark {
-        run_benchmark(&browser, options.width, options.height);
+        run_benchmark(&browser, options.width, options.height, sandbox_pool.as_mut());
     }
 
     if options.show_json_stats {
@@ -210,9 +242,79 @@ fn print_json_stats(browser: &Browser, width: usize, height: usize) {
     );
 }
 
-fn run_benchmark(browser: &Browser, width: usize, height: usize) {
+fn run_benchmark(
+    browser: &Browser,
+    width: usize,
+    height: usize,
+    sandbox_pool: Option<&mut TabRendererPool>,
+) {
     use std::time::Instant;
     println!("\n==================================================");
+    if let Some(pool) = sandbox_pool {
+        println!("    ENGINE SANDBOXED IPC BENCHMARK STRESS TEST    ");
+        println!("==================================================");
+        let cold_start = Instant::now();
+        // Use a dedicated tab ID so --benchmark always measures genuine cold
+        // OS-confined worker spawn + IPC handshake latency.
+        const BENCH_TAB_ID: u64 = 9999;
+        let rep_json = pool
+            .ensure_ready(BENCH_TAB_ID)
+            .expect("sandbox worker spawn")
+            .to_json_line();
+        let cold_ms = cold_start.elapsed();
+        let html = browser_engine::script::dom_api::outer_html(&browser.document().dom);
+        let hsts = std::rc::Rc::new(std::cell::RefCell::new(
+            browser_engine::hsts::HstsCache::new(),
+        ));
+        let ctx = TabSecurityContext::from_document_url(
+            1,
+            browser.url().clone(),
+            None,
+            browser.cookie_jar(),
+            hsts,
+        );
+        let start = Instant::now();
+        let iterations = 50u32;
+        for _ in 0..iterations {
+            let canvas = {
+                let out = pool
+                    .render_tab(
+                        BENCH_TAB_ID,
+                        &ctx,
+                        None,
+                        &html,
+                        "",
+                        width as u32,
+                        height as u32,
+                        true,
+                    )
+                    .expect("sandboxed render iteration");
+                let mut c = Canvas::new(width, height, Color::rgb(255, 255, 255));
+                for (dst, src) in c
+                    .pixels
+                    .chunks_exact_mut(3)
+                    .zip(out.rgba_pixels.chunks_exact(4))
+                {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                }
+                c
+            };
+            let _ppm = canvas.to_ppm();
+        }
+        let total = start.elapsed();
+        let avg = total / iterations;
+        println!("Confinement    : {}", rep_json);
+        println!("Cold Spawn     : {:.2?}", cold_ms);
+        println!("Iterations     : {}", iterations);
+        println!("Total Elapsed  : {:.2?}", total);
+        println!("Average Frame  : {:.2?}", avg);
+        println!("FPS Estimate   : {:.1}", 1.0 / avg.as_secs_f32());
+        println!("==================================================\n");
+        return;
+    }
+
     println!("          ENGINE BENCHMARK STRESS TEST            ");
     println!("==================================================");
     let start = Instant::now();
@@ -315,6 +417,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Options, String> 
         show_json_stats: false,
         show_dump_html: false,
         show_dump_css: false,
+        sandboxed_renderer: false,
         quiet: false,
     };
     let mut positional: Vec<String> = Vec::new();
@@ -329,6 +432,7 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Options, String> 
             "--json-stats" => options.show_json_stats = true,
             "--dump-html" => options.show_dump_html = true,
             "--dump-css" => options.show_dump_css = true,
+            "--sandboxed-renderer" => options.sandboxed_renderer = true,
             "--quiet" => options.quiet = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
@@ -464,6 +568,7 @@ const FRAME_RATE: usize = 60;
 
 /// Execute one frame's chronological keyboard and shortcut actions in exact
 /// arrival order. Returns `(keep_window_open, pending_toolbar_command)`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_frame_actions(
     actions: Vec<platform::FrameAction>,
@@ -477,16 +582,52 @@ fn dispatch_frame_actions(
     ime_activity: bool,
     press_on_page: &mut bool,
 ) -> (bool, Option<Command>) {
+    dispatch_frame_actions_with_mode(
+        actions,
+        tabs,
+        strip,
+        open_tab,
+        notice,
+        clipboard,
+        ime_composing,
+        had_ime_preedit,
+        ime_activity,
+        press_on_page,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_frame_actions_with_mode(
+    actions: Vec<platform::FrameAction>,
+    tabs: &mut Tabs,
+    strip: &mut TabStrip,
+    open_tab: &impl Fn() -> Result<Browser, LoadError>,
+    notice: &mut Option<String>,
+    clipboard: &mut dyn clipboard::Clipboard,
+    ime_composing: &mut bool,
+    had_ime_preedit: bool,
+    ime_activity: bool,
+    press_on_page: &mut bool,
+    async_nav: bool,
+) -> (bool, Option<Command>) {
     use platform::{ChromeShortcut, FrameAction, TabShortcut};
 
     let mut command: Option<Command> = None;
     let mut toolbar_exited = false;
+    let run_or_start = |tab: &mut tabs::Tab, cmd: Command| {
+        if async_nav {
+            tab.start_command_async(cmd);
+        } else {
+            tab.run_command(cmd);
+        }
+    };
 
     for action in actions {
         match action {
             FrameAction::Tab(shortcut) => {
                 if let Some(cmd) = command.take() {
-                    tabs.active_mut().run_command(cmd);
+                    run_or_start(tabs.active_mut(), cmd);
                 }
                 let tab_cmd = match shortcut {
                     TabShortcut::New => TabCommand::New,
@@ -508,7 +649,7 @@ fn dispatch_frame_actions(
             }
             FrameAction::Chrome(shortcut) => {
                 if let Some(cmd) = command.take() {
-                    tabs.active_mut().run_command(cmd);
+                    run_or_start(tabs.active_mut(), cmd);
                 }
                 let tab = tabs.active_mut();
                 match shortcut {
@@ -536,7 +677,7 @@ fn dispatch_frame_actions(
             }
             FrameAction::ImePreedit { text, cursor } => {
                 if let Some(cmd) = command.take() {
-                    tabs.active_mut().run_command(cmd);
+                    run_or_start(tabs.active_mut(), cmd);
                 }
                 *ime_composing = !text.is_empty();
                 tabs.active_mut().set_ime_preedit(&text, cursor);
@@ -560,14 +701,14 @@ fn dispatch_frame_actions(
                     continue;
                 }
                 if let Some(cmd) = command.take() {
-                    tabs.active_mut().run_command(cmd);
+                    run_or_start(tabs.active_mut(), cmd);
                 }
                 let tab = tabs.active_mut();
                 if let Some(cmd) =
                     tab.handle_keys_with_clipboard(vec![event], false, clipboard)
                 {
                     if was_editing {
-                        tab.run_command(cmd);
+                        run_or_start(tab, cmd);
                         toolbar_exited = true;
                     } else {
                         command = Some(cmd);
@@ -607,6 +748,42 @@ fn sync_window_size(
     chrome_height + *height
 }
 
+/// Render `browser`'s serialized document inside an OS-confined `renderer_worker`.
+fn render_browser_sandboxed(
+    pool: &mut TabRendererPool,
+    tab_id: u64,
+    browser: &Browser,
+    width: usize,
+    height: usize,
+) -> Result<Canvas, String> {
+    let html = browser_engine::script::dom_api::outer_html(&browser.document().dom);
+    let hsts = std::rc::Rc::new(std::cell::RefCell::new(browser_engine::hsts::HstsCache::new()));
+    let ctx = TabSecurityContext::from_document_url(
+        tab_id,
+        browser.url().clone(),
+        None,
+        browser.cookie_jar(),
+        hsts,
+    );
+    let outcome = pool.render_tab(
+        tab_id,
+        &ctx,
+        None,
+        &html,
+        "",
+        width as u32,
+        height as u32,
+        true,
+    )?;
+    let mut canvas = Canvas::new(width, height, Color::rgb(255, 255, 255));
+    for (dst, src) in canvas.pixels.chunks_exact_mut(3).zip(outcome.rgba_pixels.chunks_exact(4)) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+    }
+    Ok(canvas)
+}
+
 /// Drive the window until it is closed, then hand back the session of the
 /// tab that was active at the time. `open_tab` starts each new tab.
 fn run_window(
@@ -614,6 +791,7 @@ fn run_window(
     open_tab: impl Fn() -> Result<Browser, LoadError>,
     mut width: usize,
     mut height: usize,
+    mut sandbox_pool: Option<&mut TabRendererPool>,
 ) -> Result<Browser, minifb::Error> {
     // The page keeps the full `--size` viewport; the tab strip and toolbar
     // sit above it.
@@ -673,7 +851,7 @@ fn run_window(
         // same frame can never be misread as a shortcut or delivered to the
         // wrong tab.
         let actions = input.drain_actions(&window);
-        let (keep_open, mut command) = dispatch_frame_actions(
+        let (keep_open, mut command) = dispatch_frame_actions_with_mode(
             actions,
             &mut tabs,
             &mut strip,
@@ -684,6 +862,7 @@ fn run_window(
             had_ime_preedit,
             ime_activity,
             &mut press_on_page,
+            true,
         );
         if !keep_open {
             break;
@@ -763,7 +942,7 @@ fn run_window(
         was_middle_down = is_middle_down;
 
         if let Some(command) = command {
-            tab.run_command(command);
+            tab.start_command_async(command);
         }
         if let Some(command) = tab_click {
             if !apply_tab_command(&mut tabs, &mut strip, command, &open_tab, &mut notice) {
@@ -773,16 +952,21 @@ fn run_window(
             press_on_page = false;
         }
 
-        // ── Event loop ────────────────────────────────────────────────────
-        // Timers and animation frames run here, between input and paint, so
-        // whatever a callback changed is in the frame that follows. Hidden
-        // tabs keep running, as in other browsers.
+        // ── Async navigation poll & Event loop ────────────────────────────
+        // Poll pending non-blocking top-level navigations on every frame before
+        // ticking timers/rAF so completed navigations paint cleanly without
+        // blocking the 60 Hz UI thread on slow or unreachable endpoints.
         for tab in tabs.iter_mut() {
+            tab.poll_async_navigation();
             tab.browser.tick();
         }
 
         // ── Draw ──────────────────────────────────────────────────────────
+        let mut frame = strip
+            .paint(&tabs.labels(), tabs.active_index())
+            .to_u32_buffer();
         let tab = tabs.active_mut();
+        let tab_id = tab.id;
         let max_scroll =
             (tab.browser.document().content_height(width as f32) - height as f32).max(0.0);
         tab.scroll_y = tab.scroll_y.clamp(0.0, max_scroll);
@@ -812,15 +996,46 @@ fn run_window(
         {
             window.set_ime_cursor_area(cx, cy, ch);
         }
-        let page = tab.browser.render(width, height, tab.scroll_y, &pointer);
         let navigation = tab.navigation();
         let bar = tab
             .toolbar
             .paint(&tab.browser.url().to_string(), navigation);
-        let mut frame = strip
-            .paint(&tabs.labels(), tabs.active_index())
-            .to_u32_buffer();
-        frame.extend(compose(&bar, &page));
+        if let Some(pool) = sandbox_pool.as_deref_mut() {
+            let html = browser_engine::script::dom_api::outer_html(&tab.browser.document().dom);
+            let hsts = std::rc::Rc::new(std::cell::RefCell::new(
+                browser_engine::hsts::HstsCache::new(),
+            ));
+            let ctx = TabSecurityContext::from_document_url(
+                tab_id,
+                tab.browser.url().clone(),
+                None,
+                tab.browser.cookie_jar(),
+                hsts,
+            );
+            match pool.render_tab(
+                tab_id,
+                &ctx,
+                None,
+                &html,
+                "",
+                width as u32,
+                height as u32,
+                true,
+            ) {
+                Ok(out) => {
+                    frame.extend(bar.to_u32_buffer());
+                    frame.extend(rgba_to_u32_pixels(&out.rgba_pixels));
+                }
+                Err(_) => {
+                    let _ = pool.recover_tab(tab_id);
+                    let page = tab.browser.render(width, height, tab.scroll_y, &pointer);
+                    frame.extend(compose(&bar, &page));
+                }
+            }
+        } else {
+            let page = tab.browser.render(width, height, tab.scroll_y, &pointer);
+            frame.extend(compose(&bar, &page));
+        }
         window.update_with_buffer(&frame, width, window_height)?;
 
         let status = match &notice {

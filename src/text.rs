@@ -100,6 +100,12 @@ pub fn rasterize(character: char, font_size: f32) -> Option<(Metrics, Vec<u8>)> 
     fonts().rasterize(character, font_size)
 }
 
+/// Preload the primary system font into memory before OS syscall lockdown
+/// (e.g. Linux `seccomp-bpf`) restricts further `openat` calls.
+pub fn preload_primary_font() {
+    let _ = fonts();
+}
+
 fn fonts() -> &'static FontSet {
     FONTS.get_or_init(|| FontSet {
         primary: font_candidates().iter().find_map(|path| load_font(path)),

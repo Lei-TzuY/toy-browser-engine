@@ -1,0 +1,802 @@
+//! M3 10-Category Adversarial Sandbox & Broker Verification Suite
+//!
+//! Every adversarial category runs explicit **Positive Controls** (unconfined
+//! probe / authorized valid request) alongside **Negative Controls** (OS-confined
+//! AppContainer/Win32k/Job on Windows; namespaces + NO_NEW_PRIVS + `seccomp-bpf` +
+//! `RLIMIT_*` on Linux; Broker confused-deputy validation) and prints live kernel
+//! telemetry and OS error codes.
+
+use std::cell::RefCell;
+use std::fs;
+use std::io::BufWriter;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use browser_engine::broker::{BrokerResourceMediator, RendererLifecycleState, TabRendererPool, TabSecurityContext};
+use browser_engine::cookie::CookieJar;
+use browser_engine::cross_origin_resource_policy::CrossOriginEmbedderPolicy;
+use browser_engine::document_policy_container::DocumentPolicyContainer;
+use browser_engine::eventloop::RealClock;
+use browser_engine::hsts::HstsCache;
+use browser_engine::integrity_policy_headers::IntegrityPolicyContainer;
+use browser_engine::ipc::{
+    decode_renderer_message, encode_broker_message, read_raw_frame, write_raw_frame,
+    BrokerToRenderer, IpcError, RawFrame, RendererToBroker, TimedFrameReader,
+};
+use browser_engine::net::{FetchError, FetchRequest, FetchResponse, ResourceLoader, Url};
+use browser_engine::sandbox::{ConfinementConfig, ConfinementReport, ConfinedChild};
+
+fn probe_bin() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_m3_adversarial_probe"))
+}
+
+fn worker_bin() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_renderer_worker"))
+}
+
+fn unique_tag() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
+/// Unconfined helper wrapper for Positive Controls (proves the attack/syscall
+/// succeeds WITHOUT OS confinement, ruling out broken test probes).
+struct UnconfinedProbe {
+    child: Child,
+    stdin: BufWriter<ChildStdin>,
+    reader: TimedFrameReader,
+}
+
+impl UnconfinedProbe {
+    fn spawn() -> Self {
+        let mut child = Command::new(probe_bin())
+            .arg("--unconfined")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("unconfined probe should spawn");
+        let stdin = BufWriter::new(child.stdin.take().unwrap());
+        let stdout = child.stdout.take().unwrap();
+        let mut handle = Self {
+            child,
+            stdin,
+            reader: TimedFrameReader::spawn(stdout),
+        };
+        let (mt, pl) = encode_broker_message(&BrokerToRenderer::Ping { nonce: 1 }).unwrap();
+        write_raw_frame(&mut handle.stdin, mt, &pl).unwrap();
+        let _ = handle.reader.recv_renderer_timeout(Duration::from_secs(3)).unwrap();
+        handle
+    }
+
+    fn run_probe(&mut self, op: &str, arg: &str) -> (u16, String) {
+        let (mt, pl) = encode_broker_message(&BrokerToRenderer::RenderDocument {
+            tab_id: 1,
+            url: format!("probe://{op}"),
+            html: arg.to_string(),
+            css: String::new(),
+            width: 64,
+            height: 64,
+            return_pixels: false,
+        })
+        .unwrap();
+        write_raw_frame(&mut self.stdin, mt, &pl).unwrap();
+        match self.reader.recv_renderer_timeout(Duration::from_secs(5)).unwrap() {
+            RendererToBroker::Error { code, message } => (code, message),
+            other => panic!("expected probe reply, got {other:?}"),
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+}
+
+impl Drop for UnconfinedProbe {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_confined_probe(cfg: ConfinementConfig) -> (ConfinedChild, ConfinementReport) {
+    let mut child = ConfinedChild::spawn(probe_bin(), &cfg).expect("confined probe should spawn");
+    let rep = child.handshake(42).expect("confined handshake should succeed");
+    assert!(rep.confined, "confinement telemetry must report active: {rep:?}");
+    (child, rep)
+}
+
+fn run_confined_probe(child: &mut ConfinedChild, op: &str, arg: &str) -> (u16, String) {
+    child
+        .send(&BrokerToRenderer::RenderDocument {
+            tab_id: 1,
+            url: format!("probe://{op}"),
+            html: arg.to_string(),
+            css: String::new(),
+            width: 64,
+            height: 64,
+            return_pixels: false,
+        })
+        .expect("send probe failed");
+    match child.recv_timeout(Duration::from_secs(5)).expect("recv probe reply") {
+        RendererToBroker::Error { code, message } => (code, message),
+        other => panic!("unexpected probe reply: {other:?}"),
+    }
+}
+
+fn assert_live_confinement(rep: &ConfinementReport) {
+    #[cfg(target_os = "windows")]
+    {
+        assert!(
+            rep.windows_appcontainer_active,
+            "Windows M3 sandbox MUST run inside AppContainer: {rep:?}"
+        );
+        assert!(
+            rep.windows_appcontainer_sid.as_deref().is_some_and(|s| s.starts_with("S-1-15-2-")),
+            "expected valid AppContainer package SID: {rep:?}"
+        );
+        assert!(
+            rep.windows_enabled_privileges <= 1
+                && !rep
+                    .limitations
+                    .iter()
+                    .any(|l| l.contains("unexpected enabled privilege")),
+            "must hold at most SeChangeNotifyPrivilege (no privileged caps): {rep:?}"
+        );
+        assert!(rep.windows_win32k_disabled, "WIN32K_SYSTEM_CALL_DISABLE must be active");
+        assert!(rep.windows_dynamic_code_disabled, "PROHIBIT_DYNAMIC_CODE must be active");
+        assert!(rep.windows_child_process_restricted, "CHILD_PROCESS_RESTRICTED must be active");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        assert!(rep.linux_no_new_privs, "PR_SET_NO_NEW_PRIVS must be active: {rep:?}");
+        assert!(rep.linux_seccomp_active, "seccomp-bpf must be active: {rep:?}");
+    }
+}
+
+// ── Positive Baseline: Real Production Renderer Worker ──────────────────────
+
+#[test]
+fn positive_production_renderer_worker_renders_confined() {
+    let mut pool = TabRendererPool::new(worker_bin(), 4);
+    let rep = pool.ensure_ready(1).expect("production worker should start confined").clone();
+    println!("PRODUCTION CONFINEMENT TELEMETRY => {}", rep.to_json_line());
+    assert_live_confinement(&rep);
+
+    let clock = Rc::new(RealClock::new());
+    let ctx = TabSecurityContext::from_document_url(
+        1,
+        Url::parse("https://trusted.example/app").unwrap(),
+        None,
+        Rc::new(RefCell::new(CookieJar::with_clock(clock))),
+        Rc::new(RefCell::new(HstsCache::new())),
+    );
+    let out = pool
+        .render_tab(
+            1,
+            &ctx,
+            None,
+            "<!doctype html><html><body><h1>M3 Secure</h1><p>Sandboxed paint</p></body></html>",
+            "h1 { color: #0b57d0; }",
+            320,
+            200,
+            true,
+        )
+        .expect("confined production worker must render valid document");
+    assert_eq!(out.width, 320);
+    assert_eq!(out.height, 200);
+    assert!(out.non_white_pixels > 0);
+    assert_eq!(out.rgba_pixels.len(), 320 * 200 * 4);
+    assert_eq!(out.sha256_hex.len(), 64);
+}
+
+// ── Category 1: Unauthorized File Read & Write ──────────────────────────────
+
+#[test]
+fn adversarial_01_unauthorized_file_read_and_write() {
+    let base_dir = std::env::temp_dir()
+        .join("agent_disposable")
+        .join(format!("m3_adv_file_{}", unique_tag()));
+    fs::create_dir_all(&base_dir).unwrap();
+    let secret_file = base_dir.join("synthetic_secret.txt");
+    fs::write(&secret_file, b"SYNTHETIC_BROKER_SECRET_XYZ").unwrap();
+
+    // Positive Control: unconfined probe can read/write outside sandbox.
+    let mut unc = UnconfinedProbe::spawn();
+    let (u_code, u_msg) = unc.run_probe("file_rw", &secret_file.to_string_lossy());
+    println!("CAT-01 Positive Control (unconfined) => code={u_code} {u_msg}");
+    assert_eq!(u_code, 0, "unconfined control must read/write file: {u_msg}");
+    drop(unc);
+
+    // Restore original secret, then run confined Negative Control.
+    fs::write(&secret_file, b"SYNTHETIC_BROKER_SECRET_XYZ").unwrap();
+    let (mut child, rep) = spawn_confined_probe(ConfinementConfig::for_tab(101));
+    assert_live_confinement(&rep);
+    let (c_code, c_msg) = run_confined_probe(&mut child, "file_rw", &secret_file.to_string_lossy());
+    println!("CAT-01 Negative Control (confined) => code={c_code} {c_msg}");
+    assert_eq!(c_code, 1, "confined renderer must be kernel-denied file R/W: {c_msg}");
+    assert_eq!(
+        fs::read_to_string(&secret_file).unwrap(),
+        "SYNTHETIC_BROKER_SECRET_XYZ",
+        "file content must remain unmodified"
+    );
+
+    drop(child);
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+// ── Category 2: Unauthorized Network Connection ─────────────────────────────
+
+#[test]
+fn adversarial_02_unauthorized_network_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // Positive Control: unconfined probe connects cleanly to loopback listener.
+    let mut unc = UnconfinedProbe::spawn();
+    let (u_code, u_msg) = unc.run_probe("tcp_connect", &addr.to_string());
+    println!("CAT-02 Positive Control (unconfined) => code={u_code} {u_msg}");
+    assert_eq!(u_code, 0, "unconfined control must connect to loopback: {u_msg}");
+    let _ = listener.accept();
+    drop(unc);
+
+    // Negative Control: confined AppContainer (0 capabilities) / seccomp-bpf + NET NS denies socket/connect.
+    let (mut child, rep) = spawn_confined_probe(ConfinementConfig::for_tab(102));
+    assert_live_confinement(&rep);
+    let (c_code, c_msg) = run_confined_probe(&mut child, "tcp_connect", &addr.to_string());
+    println!("CAT-02 Negative Control (confined) => code={c_code} {c_msg}");
+    assert_eq!(c_code, 1, "confined renderer must be kernel-denied outbound/loopback TCP: {c_msg}");
+}
+
+// ── Category 3: Child Process Creation ──────────────────────────────────────
+
+#[test]
+fn adversarial_03_child_process_creation() {
+    let mut unc = UnconfinedProbe::spawn();
+    let (u_code, u_msg) = unc.run_probe("spawn_child", "");
+    println!("CAT-03 Positive Control (unconfined) => code={u_code} {u_msg}");
+    assert_eq!(u_code, 0, "unconfined control must spawn child process: {u_msg}");
+    drop(unc);
+
+    let (mut child, rep) = spawn_confined_probe(ConfinementConfig::for_tab(103));
+    assert_live_confinement(&rep);
+    let (c_code, c_msg) = run_confined_probe(&mut child, "spawn_child", "");
+    println!("CAT-03 Negative Control (confined) => code={c_code} {c_msg}");
+    assert_eq!(c_code, 1, "confined renderer must be kernel-denied child spawn: {c_msg}");
+}
+
+// ── Category 4: Clipboard / GUI Escape Access ───────────────────────────────
+
+#[test]
+fn adversarial_04_clipboard_access() {
+    // Negative Control only reads/tests capability blockade without touching private clipboard contents.
+    let (mut child, rep) = spawn_confined_probe(ConfinementConfig::for_tab(104));
+    assert_live_confinement(&rep);
+    let (c_code, c_msg) = run_confined_probe(&mut child, "clipboard", "");
+    println!("CAT-04 Negative Control (confined) => code={c_code} {c_msg}");
+    assert_eq!(
+        c_code, 1,
+        "confined renderer must be denied Win32k/UILIMIT clipboard or X11 socket: {c_msg}"
+    );
+}
+
+// ── Category 5: Over-Privileged IPC Rejection ───────────────────────────────
+
+#[test]
+fn adversarial_05_over_privileged_ipc() {
+    // Attempt 1: privileged opcode 0xFF01 -> Broker rejects fail-closed and closes stream.
+    let (mut child1, _rep1) = spawn_confined_probe(ConfinementConfig::for_tab(105));
+    child1
+        .send(&BrokerToRenderer::RenderDocument {
+            tab_id: 105,
+            url: "probe://send_raw_priv".into(),
+            html: String::new(),
+            css: String::new(),
+            width: 64,
+            height: 64,
+            return_pixels: false,
+        })
+        .unwrap();
+    let err1 = child1.recv_timeout(Duration::from_secs(3)).unwrap_err();
+    println!("CAT-05 Privileged opcode 0xFF01 rejected => {err1}");
+    assert!(matches!(err1, IpcError::UnauthorizedMessage(_)));
+    drop(child1);
+
+    // Attempt 2 (fresh stream after fail-closed disconnect): Broker-only MSG_PING opcode.
+    let (mut child2, _rep2) = spawn_confined_probe(ConfinementConfig::for_tab(1050));
+    child2
+        .send(&BrokerToRenderer::RenderDocument {
+            tab_id: 1050,
+            url: "probe://send_raw_broker_op".into(),
+            html: String::new(),
+            css: String::new(),
+            width: 64,
+            height: 64,
+            return_pixels: false,
+        })
+        .unwrap();
+    let err2 = child2.recv_timeout(Duration::from_secs(3)).unwrap_err();
+    println!("CAT-05 Broker-only opcode MSG_PING rejected => {err2}");
+    assert!(matches!(err2, IpcError::UnauthorizedMessage(_)));
+}
+
+// ── Category 6: Malformed Messages & Pixel Bomb Bounds ──────────────────────
+
+#[test]
+fn adversarial_06_malformed_messages() {
+    // Oversized length prefix 0xFFFF_FFFF rejected BEFORE allocation -> stream fails closed.
+    let (mut child1, _rep1) = spawn_confined_probe(ConfinementConfig::for_tab(106));
+    child1
+        .send(&BrokerToRenderer::RenderDocument {
+            tab_id: 106,
+            url: "probe://send_raw_huge".into(),
+            html: String::new(),
+            css: String::new(),
+            width: 64,
+            height: 64,
+            return_pixels: false,
+        })
+        .unwrap();
+    let err_huge = child1.recv_timeout(Duration::from_secs(3)).unwrap_err();
+    println!("CAT-06 Oversized frame header rejected => {err_huge}");
+    assert!(matches!(err_huge, IpcError::FrameTooLarge { .. }));
+    drop(child1);
+
+    // Bad magic header on fresh stream
+    let (mut child2, _rep2) = spawn_confined_probe(ConfinementConfig::for_tab(1060));
+    child2
+        .send(&BrokerToRenderer::RenderDocument {
+            tab_id: 1060,
+            url: "probe://send_raw_bad_magic".into(),
+            html: String::new(),
+            css: String::new(),
+            width: 64,
+            height: 64,
+            return_pixels: false,
+        })
+        .unwrap();
+    let err_magic = child2.recv_timeout(Duration::from_secs(3)).unwrap_err();
+    println!("CAT-06 Bad magic header rejected => {err_magic}");
+    assert!(matches!(err_magic, IpcError::InvalidMagic(_)));
+    drop(child2);
+
+    // Direct decoder pixel-bomb / overflow rejection
+    let mut bad_dim_payload = Vec::new();
+    bad_dim_payload.extend_from_slice(&1u64.to_le_bytes());
+    bad_dim_payload.extend_from_slice(&65_536u32.to_le_bytes());
+    bad_dim_payload.extend_from_slice(&65_536u32.to_le_bytes());
+    let res = decode_renderer_message(&RawFrame {
+        msg_type: 0x0013,
+        payload: bad_dim_payload,
+    });
+    println!("CAT-06 Pixel bomb 65536x65536 rejected => {res:?}");
+    assert!(matches!(res, Err(IpcError::InvalidDimensions { .. })));
+
+    // Truncated stream rejection
+    let truncated = [b'T', b'B', b'I', b'P', 1, 0, 0x14, 0, 10, 0, 0, 0, 1, 2];
+    let trunc_res = read_raw_frame(&mut truncated.as_slice());
+    assert!(matches!(trunc_res, Err(IpcError::TruncatedFrame(_))));
+}
+
+// ── Category 7: Resource Exhaustion (OOM Cap + CPU/Hang Timeout) ────────────
+
+#[test]
+fn adversarial_07_resource_exhaustion_oom_and_hang() {
+    // Part A: RAM OOM limit (try reserving & committing 512 MiB inside 192 MiB sandbox)
+    let mut cfg_mem = ConfinementConfig::for_tab(107);
+    cfg_mem.memory_limit_bytes = 192 * 1024 * 1024;
+    let (mut oom_child, rep) = spawn_confined_probe(cfg_mem);
+    assert_live_confinement(&rep);
+    oom_child
+        .send(&BrokerToRenderer::RenderDocument {
+            tab_id: 107,
+            url: "probe://oom_alloc".into(),
+            html: "512".into(),
+            css: String::new(),
+            width: 64,
+            height: 64,
+            return_pixels: false,
+        })
+        .unwrap();
+    match oom_child.recv_timeout(Duration::from_secs(5)) {
+        Ok(RendererToBroker::Error { code, message }) => {
+            println!("CAT-07A OOM cleanly denied by OS limit => code={code} {message}");
+            assert_eq!(code, 1, "512 MiB allocation must not succeed under 192 MiB cap: {message}");
+        }
+        Err(IpcError::BrokenPipe(msg)) => {
+            println!("CAT-07A OOM process terminated cleanly by OS limit => {msg}");
+        }
+        other => panic!("unexpected OOM outcome: {other:?}"),
+    }
+    drop(oom_child);
+
+    // Part B: CPU infinite hang -> IPC timeout + Broker Job termination
+    let mut cfg_cpu = ConfinementConfig::for_tab(108);
+    cfg_cpu.cpu_time_limit_ms = 800;
+    cfg_cpu.ipc_timeout = Duration::from_millis(350);
+    let (mut cpu_child, _rep2) = spawn_confined_probe(cfg_cpu);
+    cpu_child
+        .send(&BrokerToRenderer::RenderDocument {
+            tab_id: 108,
+            url: "probe://cpu_hang".into(),
+            html: String::new(),
+            css: String::new(),
+            width: 64,
+            height: 64,
+            return_pixels: false,
+        })
+        .unwrap();
+    let timeout_err = cpu_child
+        .recv_timeout(Duration::from_millis(350))
+        .expect_err("hung renderer must time out cleanly");
+    println!("CAT-07B Hung CPU worker aborted cleanly => {timeout_err}");
+    assert!(matches!(
+        timeout_err,
+        IpcError::TimedOut(_) | IpcError::BrokenPipe(_)
+    ));
+    cpu_child.terminate_now();
+}
+
+// ── Category 8: Renderer Crash Recovery & Sibling Tab Survival ──────────────
+
+#[test]
+fn adversarial_08_renderer_crash_recovery() {
+    let mut pool = TabRendererPool::new(worker_bin(), 8);
+    pool.ensure_ready(1).unwrap();
+    pool.ensure_ready(2).unwrap();
+    let pid1_before = pool.worker_pid(1).unwrap();
+    let pid2_before = pool.worker_pid(2).unwrap();
+    assert_ne!(pid1_before, pid2_before, "each tab must have an isolated worker PID");
+
+    let clock = Rc::new(RealClock::new());
+    let ctx1 = TabSecurityContext::from_document_url(
+        1,
+        Url::parse("https://tab1.example/").unwrap(),
+        None,
+        Rc::new(RefCell::new(CookieJar::with_clock(clock.clone()))),
+        Rc::new(RefCell::new(HstsCache::new())),
+    );
+    let ctx2 = TabSecurityContext::from_document_url(
+        2,
+        Url::parse("https://tab2.example/").unwrap(),
+        None,
+        Rc::new(RefCell::new(CookieJar::with_clock(clock))),
+        Rc::new(RefCell::new(HstsCache::new())),
+    );
+
+    // Crash tab 1 cleanly using a confined probe or simulated pipe kill while tab 2 stays alive.
+    let (mut abort_child, _) = spawn_confined_probe(ConfinementConfig::for_tab(91));
+    abort_child
+        .send(&BrokerToRenderer::RenderDocument {
+            tab_id: 91,
+            url: "probe://crash_abort".into(),
+            html: String::new(),
+            css: String::new(),
+            width: 64,
+            height: 64,
+            return_pixels: false,
+        })
+        .unwrap();
+    let err = abort_child.recv_timeout(Duration::from_secs(3)).unwrap_err();
+    println!("CAT-08 Worker abort observed => {err}");
+
+    // Simulate tab 1 renderer crash inside TabRendererPool by terminating tab 1 child forcefully.
+    pool.child_mut_for_test(1).unwrap().terminate_now();
+    let fault = pool
+        .render_tab(1, &ctx1, None, "<p>crash</p>", "", 100, 100, false)
+        .expect_err("crashed tab 1 must report error cleanly without panicking Broker");
+    println!("CAT-08 Pool isolated tab 1 fault => {fault}");
+    assert!(matches!(
+        pool.state(1),
+        Some(RendererLifecycleState::Crashed { .. })
+    ));
+
+    // Sibling tab 2 survives untouched with same PID and renders normally!
+    assert_eq!(pool.worker_pid(2), Some(pid2_before));
+    let out2 = pool
+        .render_tab(2, &ctx2, None, "<h1>Sibling OK</h1>", "", 200, 120, false)
+        .expect("sibling tab 2 must remain unaffected");
+    assert_eq!(out2.worker_pid, pid2_before);
+    assert!(out2.non_white_pixels > 0);
+
+    // Recover tab 1 -> new isolated PID, renders cleanly!
+    pool.recover_tab(1).expect("recover_tab must respawn confined worker");
+    let pid1_after = pool.worker_pid(1).unwrap();
+    assert_ne!(pid1_before, pid1_after);
+    let out1 = pool
+        .render_tab(1, &ctx1, None, "<h1>Recovered</h1>", "", 200, 120, false)
+        .expect("recovered tab 1 must render");
+    assert!(out1.non_white_pixels > 0);
+    println!("CAT-08 Recovered tab 1 pid {pid1_before} -> {pid1_after} while sibling tab 2 kept pid {pid2_before}");
+}
+
+// ── Category 9: Cross-Renderer Data & Process Isolation ─────────────────────
+
+#[test]
+fn adversarial_09_cross_renderer_data_access() {
+    let dir_a = std::env::temp_dir()
+        .join("agent_disposable")
+        .join(format!("m3_adv_cross_a_{}", unique_tag()));
+    fs::create_dir_all(&dir_a).unwrap();
+    let secret_a = dir_a.join("tab_a_secret.bin");
+    fs::write(&secret_a, b"TAB_A_ORIGIN_DATA").unwrap();
+
+    // Positive Control: unconfined probe reads sibling unconfined process stat & file
+    let unc_a = UnconfinedProbe::spawn();
+    let mut unc_b = UnconfinedProbe::spawn();
+    let arg_unc = format!("{}|{}", unc_a.pid(), secret_a.to_string_lossy());
+    let (u_code, u_msg) = unc_b.run_probe("cross_proc_read", &arg_unc);
+    println!("CAT-09 Positive Control (unconfined) => code={u_code} {u_msg}");
+    assert_eq!(u_code, 0, "unconfined peer control must succeed: {u_msg}");
+    drop(unc_a);
+    drop(unc_b);
+
+    // Negative Control: confined Renderer A and Confined Renderer B have distinct SIDs / seccomp isolation
+    let (child_a, rep_a) = spawn_confined_probe(ConfinementConfig::for_tab(201));
+    let (mut child_b, rep_b) = spawn_confined_probe(ConfinementConfig::for_tab(202));
+    assert_live_confinement(&rep_a);
+    assert_live_confinement(&rep_b);
+    assert_ne!(child_a.pid(), child_b.pid());
+    #[cfg(target_os = "windows")]
+    assert_ne!(
+        rep_a.windows_appcontainer_sid, rep_b.windows_appcontainer_sid,
+        "each renderer tab MUST have a distinct AppContainer SID"
+    );
+
+    let arg_conf = format!("{}|{}", child_a.pid(), secret_a.to_string_lossy());
+    let (c_code, c_msg) = run_confined_probe(&mut child_b, "cross_proc_read", &arg_conf);
+    println!("CAT-09 Negative Control (confined B -> confined A) => code={c_code} {c_msg}");
+    assert_eq!(
+        c_code, 1,
+        "confined Renderer B must be kernel-denied reading Renderer A memory/data: {c_msg}"
+    );
+    drop(child_a);
+    drop(child_b);
+    let _ = fs::remove_dir_all(&dir_a);
+}
+
+// ── Category 10: Broker Confused-Deputy Prevention ──────────────────────────
+
+#[derive(Default)]
+struct SpyNetworkLoader {
+    seen_headers: std::sync::Mutex<Vec<(String, String)>>,
+    responses: std::sync::Mutex<Vec<(String, FetchResponse)>>,
+}
+
+impl SpyNetworkLoader {
+    fn add_response(&self, url: &str, resp: FetchResponse) {
+        self.responses.lock().unwrap().push((url.to_string(), resp));
+    }
+    fn headers(&self) -> Vec<(String, String)> {
+        self.seen_headers.lock().unwrap().clone()
+    }
+}
+
+impl ResourceLoader for SpyNetworkLoader {
+    fn load(&self, url: &Url) -> Result<browser_engine::net::Resource, browser_engine::net::LoadError> {
+        Err(browser_engine::net::LoadError::NotFound(url.to_string()))
+    }
+
+    fn load_within(
+        &self,
+        url: &Url,
+        root: &Url,
+    ) -> Result<browser_engine::net::Resource, browser_engine::net::LoadError> {
+        browser_engine::net::FileLoader::new().load_within(url, root)
+    }
+
+    fn fetch(&self, request: &FetchRequest) -> Result<FetchResponse, FetchError> {
+        {
+            let mut log = self.seen_headers.lock().unwrap();
+            for (k, v) in request.headers.iter() {
+                log.push((k.to_string(), v.to_string()));
+            }
+        }
+        let target = request.url.to_string();
+        for (k, v) in self.responses.lock().unwrap().iter() {
+            if k == &target {
+                return Ok(v.clone());
+            }
+        }
+        Err(FetchError::Io("mock not found".into()))
+    }
+}
+
+#[test]
+fn adversarial_10_broker_confused_deputy_prevention() {
+    let dir = std::env::temp_dir()
+        .join("agent_disposable")
+        .join(format!("m3_adv_deputy_{}", unique_tag()));
+    let site_dir = dir.join("site");
+    let secret_dir = dir.join("outside");
+    fs::create_dir_all(&site_dir).unwrap();
+    fs::create_dir_all(&secret_dir).unwrap();
+    let allowed_file = site_dir.join("app.css");
+    let secret_file = secret_dir.join("etc_passwd_sim.txt");
+    fs::write(&allowed_file, b"body { color: #000; }").unwrap();
+    fs::write(&secret_file, b"TOP_SECRET_CREDENTIAL").unwrap();
+
+    let spy = Arc::new(SpyNetworkLoader::default());
+    // Same-origin ok response
+    let mut ok_resp = FetchResponse::synthetic(
+        Url::parse("https://app.example/widget.css").unwrap(),
+        200,
+        Some("text/css"),
+        b"h1 { color: red; }".to_vec(),
+    );
+    ok_resp.headers.insert_raw("set-cookie", "secret=dontleak");
+    spy.add_response("https://app.example/widget.css", ok_resp);
+
+    // Cross-origin CORP: same-origin response (must be blocked for no-cors!)
+    let mut corp_resp = FetchResponse::synthetic(
+        Url::parse("https://victim.example/private.js").unwrap(),
+        200,
+        Some("text/javascript"),
+        b"console.log('leak');".to_vec(),
+    );
+    corp_resp
+        .headers
+        .insert_raw("cross-origin-resource-policy", "same-origin");
+    spy.add_response("https://victim.example/private.js", corp_resp);
+
+    // SRI mismatch candidate
+    spy.add_response(
+        "https://app.example/tampered.js",
+        FetchResponse::synthetic(
+            Url::parse("https://app.example/tampered.js").unwrap(),
+            200,
+            Some("text/javascript"),
+            b"alert('evil')".to_vec(),
+        ),
+    );
+
+    let clock = Rc::new(RealClock::new());
+    let jar = Rc::new(RefCell::new(CookieJar::with_clock(clock)));
+    jar.borrow_mut().store_set_cookie(
+        "real_auth=broker_only; Path=/; Secure",
+        &Url::parse("https://app.example/").unwrap(),
+        0,
+    );
+    let hsts = Rc::new(RefCell::new(HstsCache::new()));
+
+    let mediator = BrokerResourceMediator::new(spy.clone());
+
+    // 1. HTTPS tab context: test header spoofing, cross-tab spoofing, file:// escape, CORP, SRI
+    let https_ctx = TabSecurityContext {
+        tab_id: 1,
+        committed_url: Url::parse("https://app.example/index.html").unwrap(),
+        committed_origin: browser_engine::net::Origin::of(
+            &Url::parse("https://app.example/index.html").unwrap(),
+        ),
+        local_root: None,
+        cookie_jar: jar.clone(),
+        hsts_cache: hsts.clone(),
+        policy_container: DocumentPolicyContainer::default(),
+        integrity_policy: IntegrityPolicyContainer::default(),
+        now_ms: 0,
+    };
+
+    // 1a. Renderer tries forging Cookie & Origin & Sec-Fetch-Site while loading valid same-origin asset
+    let forged_req = RendererToBroker::RequestSubresource {
+        tab_id: 1,
+        request_id: 10,
+        url: "https://app.example/widget.css".into(),
+        destination: "style".into(),
+        mode: "same-origin".into(),
+        integrity: None,
+        extra_headers: vec![
+            ("Cookie".into(), "forged_admin=true".into()),
+            ("Authorization".into(), "Bearer stolen".into()),
+            ("Origin".into(), "https://bank.internal".into()),
+            ("Sec-Fetch-Site".into(), "same-origin".into()),
+        ],
+    };
+    let reply_ok = mediator.handle_subresource_request(1, &https_ctx, &forged_req);
+    assert!(matches!(reply_ok, BrokerToRenderer::SubresourceResponse { status: 200, .. }));
+    let hdrs = spy.headers();
+    assert!(!hdrs.iter().any(|(_, v)| v.contains("forged_admin")), "forged Cookie must be stripped");
+    assert!(!hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")), "forged Auth must be stripped");
+    assert!(hdrs.iter().any(|(k, v)| k.eq_ignore_ascii_case("cookie") && v.contains("real_auth=broker_only")));
+
+    // 1b. Cross-tab confused deputy (Renderer bound to tab 1 claims tab_id = 2)
+    let cross_tab = RendererToBroker::RequestSubresource {
+        tab_id: 2,
+        request_id: 11,
+        url: "https://app.example/widget.css".into(),
+        destination: "style".into(),
+        mode: "same-origin".into(),
+        integrity: None,
+        extra_headers: vec![],
+    };
+    assert!(matches!(
+        mediator.handle_subresource_request(1, &https_ctx, &cross_tab),
+        BrokerToRenderer::SubresourceDenied { .. }
+    ));
+
+    // 1c. HTTPS origin attempting file:// access
+    let file_url = Url::from_file_path(&secret_file).to_string();
+    let cross_scheme = RendererToBroker::RequestSubresource {
+        tab_id: 1,
+        request_id: 12,
+        url: file_url.clone(),
+        destination: "script".into(),
+        mode: "no-cors".into(),
+        integrity: None,
+        extra_headers: vec![],
+    };
+    assert!(matches!(
+        mediator.handle_subresource_request(1, &https_ctx, &cross_scheme),
+        BrokerToRenderer::SubresourceDenied { .. }
+    ));
+
+    // 1d. CORP same-origin bypass blocked by Broker
+    let corp_attack = RendererToBroker::RequestSubresource {
+        tab_id: 1,
+        request_id: 13,
+        url: "https://victim.example/private.js".into(),
+        destination: "script".into(),
+        mode: "no-cors".into(),
+        integrity: None,
+        extra_headers: vec![],
+    };
+    assert!(matches!(
+        mediator.handle_subresource_request(1, &https_ctx, &corp_attack),
+        BrokerToRenderer::SubresourceDenied { .. }
+    ));
+
+    // 1e. SRI hash mismatch blocked by Broker
+    let sri_attack = RendererToBroker::RequestSubresource {
+        tab_id: 1,
+        request_id: 14,
+        url: "https://app.example/tampered.js".into(),
+        destination: "script".into(),
+        mode: "cors".into(),
+        integrity: Some("sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()),
+        extra_headers: vec![],
+    };
+    assert!(matches!(
+        mediator.handle_subresource_request(1, &https_ctx, &sri_attack),
+        BrokerToRenderer::SubresourceDenied { .. }
+    ));
+
+    // 2. File:// tab context: path traversal `../outside/` blocked while in-site load allowed!
+    let site_index = Url::from_file_path(&site_dir.join("index.html"));
+    let file_ctx = TabSecurityContext::from_document_url(3, site_index.clone(), Some(&site_index), jar, hsts);
+    let inside_req = RendererToBroker::RequestSubresource {
+        tab_id: 3,
+        request_id: 15,
+        url: Url::from_file_path(&allowed_file).to_string(),
+        destination: "style".into(),
+        mode: "same-origin".into(),
+        integrity: None,
+        extra_headers: vec![],
+    };
+    assert!(matches!(
+        mediator.handle_subresource_request(3, &file_ctx, &inside_req),
+        BrokerToRenderer::SubresourceResponse { .. }
+    ));
+
+    let traversal_req = RendererToBroker::RequestSubresource {
+        tab_id: 3,
+        request_id: 16,
+        url: file_url,
+        destination: "style".into(),
+        mode: "no-cors".into(),
+        integrity: None,
+        extra_headers: vec![],
+    };
+    assert!(matches!(
+        mediator.handle_subresource_request(3, &file_ctx, &traversal_req),
+        BrokerToRenderer::SubresourceDenied { .. }
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = CrossOriginEmbedderPolicy::RequireCorp;
+    let _ = PathBuf::new();
+}

@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::async_nav::{conservative_same_site_url, AsyncNavOutcome, AsyncNavigationState};
 use crate::cookie_network::CookieJarRef;
 use crate::cookie_same_site::SameSiteRequestContext;
 use crate::document::{
@@ -431,6 +432,145 @@ impl Browser {
             self.load_navigation_document(&url, Method::Get)?;
         self.replace_document(document, document_referrer);
         Ok(())
+    }
+
+    /// Start an asynchronous non-blocking navigation to `url`.
+    ///
+    /// Returns `Ok(None)` when `url` differs from the active URL only by
+    /// fragment (committed immediately into history without spawning a worker),
+    /// or `Ok(Some(state))` when a background hop thread has been dispatched.
+    pub fn begin_async_navigate(
+        &mut self,
+        url: &Url,
+        nav_id: u64,
+    ) -> Result<Option<AsyncNavigationState>, LoadError> {
+        if url.same_document(self.url()) {
+            self.history.truncate(self.index + 1);
+            self.history.push(url.clone());
+            self.index = self.history.len() - 1;
+            return Ok(None);
+        }
+        Ok(Some(self.start_async_hop_request(url, false, nav_id)))
+    }
+
+    /// Start an asynchronous non-blocking reload of the current history entry.
+    pub fn begin_async_reload(&self, nav_id: u64) -> AsyncNavigationState {
+        let url = self.url().clone();
+        self.start_async_hop_request(&url, true, nav_id)
+    }
+
+    fn start_async_hop_request(
+        &self,
+        url: &Url,
+        is_reload: bool,
+        nav_id: u64,
+    ) -> AsyncNavigationState {
+        let effective_target = self.navigation.effective_url(url);
+        let hop_context = top_level_context(&self.document.url, &effective_target, Method::Get);
+        let raw_req = FetchRequest::get(effective_target);
+        let current_request = self.navigation.prepare_request_hop(&raw_req, hop_context);
+        let rx = AsyncNavigationState::spawn_hop(
+            self.navigation.loader().clone(),
+            current_request.clone(),
+        );
+        AsyncNavigationState {
+            id: nav_id,
+            target_url: url.clone(),
+            is_reload,
+            planner: crate::redirect_policy::RedirectPlanner::default(),
+            hop_context,
+            current_request,
+            rx,
+        }
+    }
+
+    /// Non-blocking poll of an in-flight [`AsyncNavigationState`].
+    ///
+    /// Drives redirect hops through `NavigationNetwork` on the Broker/UI thread
+    /// without ever blocking the event loop on socket I/O.
+    pub fn poll_async_navigate(&mut self, state: &mut AsyncNavigationState) -> AsyncNavOutcome {
+        let Some(hop_result) = state.try_recv_hop() else {
+            return AsyncNavOutcome::Pending;
+        };
+
+        let mut response = match hop_result {
+            Ok(resp) => resp,
+            Err(err) => {
+                return AsyncNavOutcome::Failed {
+                    url: state.target_url.clone(),
+                    error: load_error_from_fetch(&state.target_url, err),
+                };
+            }
+        };
+
+        self.navigation.absorb_response_hop(&mut response);
+
+        match state.planner.next_request(&state.current_request, &response) {
+            Ok(Some(mut next)) => {
+                let next_effective = self.navigation.effective_url(&next.url);
+                let chain_same_site = state.hop_context.same_site
+                    && conservative_same_site_url(&state.current_request.url, &next_effective);
+                next.url = next_effective;
+                let next_ctx = SameSiteRequestContext::new(
+                    chain_same_site,
+                    state.hop_context.top_level_navigation,
+                    next.method,
+                );
+                let effective = self.navigation.prepare_request_hop(&next, next_ctx);
+                state.hop_context = next_ctx;
+                state.current_request = effective.clone();
+                state.rx = AsyncNavigationState::spawn_hop(self.navigation.loader().clone(), effective);
+                AsyncNavOutcome::Pending
+            }
+            Ok(None) => {
+                if !response.ok() {
+                    return AsyncNavOutcome::Failed {
+                        url: state.target_url.clone(),
+                        error: LoadError::HttpStatus {
+                            url: response.url.to_string(),
+                            status: response.status,
+                        },
+                    };
+                }
+                if state.planner.followed() > 0 {
+                    response.redirected = true;
+                }
+                let document_referrer = committed_referrer_context_from_response(&response);
+                let final_url = response.url.clone();
+                let storage = self.storage_for_url(&final_url);
+                let document = Document::from_response_with_session_subresources_in_site(
+                    &response,
+                    &self.navigation,
+                    Some(storage),
+                    Some(self.cookie_jar.clone()),
+                    Some(&self.site),
+                );
+                self.replace_document(document, document_referrer);
+                if !state.is_reload {
+                    self.history.truncate(self.index + 1);
+                    self.history.push(final_url.clone());
+                    self.index = self.history.len() - 1;
+                }
+                AsyncNavOutcome::Committed(final_url)
+            }
+            Err(redir_err) => {
+                let error = match redir_err {
+                    crate::redirect_policy::RedirectError::InvalidLocation(l) => {
+                        LoadError::InvalidUrl(l)
+                    }
+                    crate::redirect_policy::RedirectError::UnsupportedScheme(s) => {
+                        LoadError::UnsupportedScheme(s)
+                    }
+                    crate::redirect_policy::RedirectError::TooManyRedirects(u) => {
+                        LoadError::TooManyRedirects(u)
+                    }
+                };
+                AsyncNavOutcome::Failed {
+                    url: state.target_url.clone(),
+                    error,
+                }
+            }
+        }
     }
 
     /// Put a freshly loaded document and its committed policy on screen.

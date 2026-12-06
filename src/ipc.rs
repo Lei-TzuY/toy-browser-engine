@@ -1,0 +1,889 @@
+//! Strict versioned binary IPC protocol between the trusted Browser (Broker)
+//! process and confined Renderer worker processes.
+//!
+//! Security invariants enforced at deserialization time:
+//! - Explicit magic (`TBIP`) and protocol version (`1`) check.
+//! - Separate control-frame (`4 MiB`) and framebuffer (`16 MiB`) size caps
+//!   validated *before* buffer allocation.
+//! - `checked_mul` verification of viewport dimensions against `rgba_pixels.len()`.
+//! - Strict message-type allowlists rejecting Broker-only or reserved/privileged
+//!   opcodes (`>= 0xFF00`) with [`IpcError::UnauthorizedMessage`].
+//! - Trailing-byte and UTF-8 validation on every decoded payload.
+//! - Wall-clock timeout enforcement via [`TimedFrameReader`] so a hung or
+//!   malicious worker cannot deadlock the Broker.
+
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+/// Magic header identifying every Toy Browser IPC frame.
+pub const IPC_MAGIC: [u8; 4] = *b"TBIP";
+/// Current wire format version.
+pub const IPC_PROTOCOL_VERSION: u16 = 1;
+/// Frame header length: `magic(4) + version(2) + msg_type(2) + payload_len(4)`.
+pub const IPC_HEADER_BYTES: usize = 12;
+
+/// Maximum payload bytes allowed for control messages (`4 MiB`).
+pub const MAX_IPC_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum raw RGBA framebuffer bytes (`2048 * 2048 * 4 = 16 MiB`).
+pub const MAX_IPC_FRAMEBUFFER_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum permitted viewport edge in CSS/device pixels.
+pub const MAX_VIEWPORT_DIM: usize = 2048;
+/// Maximum URL string length sent over IPC.
+pub const MAX_IPC_URL_BYTES: usize = 4096;
+/// Maximum HTML or CSS payload length in `RenderDocument`.
+pub const MAX_IPC_HTML_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum subresource body size relayed across IPC.
+pub const MAX_IPC_SUBRESOURCE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum extra headers per subresource request.
+pub const MAX_IPC_HEADER_COUNT: usize = 32;
+/// Maximum total size allowed on wire for `MSG_RENDER_RESULT` (pixels + metadata).
+pub const MAX_RENDER_RESULT_WIRE_BYTES: usize = MAX_IPC_FRAMEBUFFER_BYTES + 65_536;
+/// Default Broker wall-clock timeout waiting for a single worker response.
+pub const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+// ── Wire message opcodes ────────────────────────────────────────────────────
+
+pub const MSG_PING: u16 = 0x0001;
+pub const MSG_RENDER_DOCUMENT: u16 = 0x0002;
+pub const MSG_SUBRESOURCE_RESPONSE: u16 = 0x0003;
+pub const MSG_SUBRESOURCE_DENIED: u16 = 0x0004;
+pub const MSG_SHUTDOWN: u16 = 0x0005;
+
+pub const MSG_PONG: u16 = 0x0011;
+pub const MSG_REQUEST_SUBRESOURCE: u16 = 0x0012;
+pub const MSG_RENDER_RESULT: u16 = 0x0013;
+pub const MSG_ERROR: u16 = 0x0014;
+pub const MSG_SHUTDOWN_ACK: u16 = 0x0015;
+
+/// First reserved over-privileged opcode (always rejected by Broker).
+pub const MSG_PRIVILEGED_MIN: u16 = 0xFF00;
+
+/// Structured error returned when framing, decoding, or timing fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcError {
+    InvalidMagic([u8; 4]),
+    UnsupportedVersion(u16),
+    FrameTooLarge { msg_type: u16, len: usize, max: usize },
+    UnknownMessageType(u16),
+    UnauthorizedMessage(u16),
+    TruncatedFrame(String),
+    TrailingBytes(usize),
+    InvalidUtf8,
+    InvalidDimensions { width: u32, height: u32 },
+    PixelDimensionMismatch { expected: usize, actual: usize },
+    StringTooLong { len: usize, max: usize },
+    TooManyHeaders(usize),
+    TimedOut(Duration),
+    BrokenPipe(String),
+}
+
+impl fmt::Display for IpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IpcError::InvalidMagic(m) => write!(f, "invalid IPC magic: {m:02x?}"),
+            IpcError::UnsupportedVersion(v) => write!(f, "unsupported IPC version: {v}"),
+            IpcError::FrameTooLarge { msg_type, len, max } => write!(
+                f,
+                "IPC frame 0x{msg_type:04x} length {len} exceeds maximum {max}"
+            ),
+            IpcError::UnknownMessageType(t) => write!(f, "unknown IPC message type 0x{t:04x}"),
+            IpcError::UnauthorizedMessage(t) => {
+                write!(f, "unauthorized IPC message opcode 0x{t:04x}")
+            }
+            IpcError::TruncatedFrame(msg) => write!(f, "truncated IPC frame: {msg}"),
+            IpcError::TrailingBytes(n) => write!(f, "trailing {n} unexpected byte(s) in IPC frame"),
+            IpcError::InvalidUtf8 => write!(f, "non-UTF8 string in IPC payload"),
+            IpcError::InvalidDimensions { width, height } => {
+                write!(f, "invalid render dimensions {width}x{height}")
+            }
+            IpcError::PixelDimensionMismatch { expected, actual } => write!(
+                f,
+                "pixel buffer byte mismatch: expected {expected}, got {actual}"
+            ),
+            IpcError::StringTooLong { len, max } => {
+                write!(f, "IPC field length {len} exceeds maximum {max}")
+            }
+            IpcError::TooManyHeaders(n) => write!(f, "too many IPC headers: {n}"),
+            IpcError::TimedOut(d) => write!(f, "IPC operation timed out after {} ms", d.as_millis()),
+            IpcError::BrokenPipe(msg) => write!(f, "IPC pipe broken: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for IpcError {}
+
+impl From<IpcError> for io::Error {
+    fn from(err: IpcError) -> Self {
+        let kind = match err {
+            IpcError::TimedOut(_) => io::ErrorKind::TimedOut,
+            IpcError::BrokenPipe(_) => io::ErrorKind::BrokenPipe,
+            _ => io::ErrorKind::InvalidData,
+        };
+        io::Error::new(kind, err.to_string())
+    }
+}
+
+/// Messages sent from the trusted Broker to a confined Renderer worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrokerToRenderer {
+    Ping {
+        nonce: u64,
+    },
+    RenderDocument {
+        tab_id: u64,
+        url: String,
+        html: String,
+        css: String,
+        width: u32,
+        height: u32,
+        return_pixels: bool,
+    },
+    SubresourceResponse {
+        request_id: u64,
+        status: u16,
+        mime: String,
+        body: Vec<u8>,
+    },
+    SubresourceDenied {
+        request_id: u64,
+        reason: String,
+    },
+    Shutdown,
+}
+
+/// Messages sent from a confined Renderer worker to the trusted Broker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RendererToBroker {
+    Pong {
+        nonce: u64,
+        pid: u32,
+        confinement_json: String,
+    },
+    RequestSubresource {
+        tab_id: u64,
+        request_id: u64,
+        url: String,
+        destination: String,
+        mode: String,
+        integrity: Option<String>,
+        extra_headers: Vec<(String, String)>,
+    },
+    RenderResult {
+        tab_id: u64,
+        width: u32,
+        height: u32,
+        non_white_pixels: u32,
+        sha256_hex: String,
+        rgba_pixels: Vec<u8>,
+    },
+    Error {
+        code: u16,
+        message: String,
+    },
+    ShutdownAck,
+}
+
+/// Raw validated frame header + payload bytes prior to role-specific decode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawFrame {
+    pub msg_type: u16,
+    pub payload: Vec<u8>,
+}
+
+/// Compute `width * height * 4` safely, enforcing viewport bounds (`1..=2048`).
+pub fn checked_rgba_len(width: u32, height: u32) -> Result<usize, IpcError> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || w > MAX_VIEWPORT_DIM || h > MAX_VIEWPORT_DIM {
+        return Err(IpcError::InvalidDimensions { width, height });
+    }
+    let bytes = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(IpcError::InvalidDimensions { width, height })?;
+    if bytes > MAX_IPC_FRAMEBUFFER_BYTES {
+        return Err(IpcError::InvalidDimensions { width, height });
+    }
+    Ok(bytes)
+}
+
+fn max_wire_len_for_type(msg_type: u16) -> usize {
+    if msg_type == MSG_RENDER_RESULT {
+        MAX_RENDER_RESULT_WIRE_BYTES
+    } else {
+        MAX_IPC_CONTROL_FRAME_BYTES
+    }
+}
+
+/// Encode raw frame header + payload directly to `writer` and flush.
+pub fn write_raw_frame<W: Write>(
+    writer: &mut W,
+    msg_type: u16,
+    payload: &[u8],
+) -> Result<(), IpcError> {
+    let max = max_wire_len_for_type(msg_type);
+    if payload.len() > max {
+        return Err(IpcError::FrameTooLarge {
+            msg_type,
+            len: payload.len(),
+            max,
+        });
+    }
+    let len_u32 = u32::try_from(payload.len()).map_err(|_| IpcError::FrameTooLarge {
+        msg_type,
+        len: payload.len(),
+        max,
+    })?;
+    let mut header = [0u8; IPC_HEADER_BYTES];
+    header[0..4].copy_from_slice(&IPC_MAGIC);
+    header[4..6].copy_from_slice(&IPC_PROTOCOL_VERSION.to_le_bytes());
+    header[6..8].copy_from_slice(&msg_type.to_le_bytes());
+    header[8..12].copy_from_slice(&len_u32.to_le_bytes());
+    writer
+        .write_all(&header)
+        .map_err(|e| IpcError::BrokenPipe(e.to_string()))?;
+    writer
+        .write_all(payload)
+        .map_err(|e| IpcError::BrokenPipe(e.to_string()))?;
+    writer
+        .flush()
+        .map_err(|e| IpcError::BrokenPipe(e.to_string()))
+}
+
+/// Read one raw frame from `reader`, validating header limits BEFORE allocating.
+pub fn read_raw_frame<R: Read>(reader: &mut R) -> Result<RawFrame, IpcError> {
+    let mut header = [0u8; IPC_HEADER_BYTES];
+    reader
+        .read_exact(&mut header)
+        .map_err(|e| IpcError::BrokenPipe(e.to_string()))?;
+
+    let magic: [u8; 4] = header[0..4].try_into().unwrap();
+    if magic != IPC_MAGIC {
+        return Err(IpcError::InvalidMagic(magic));
+    }
+    let version = u16::from_le_bytes([header[4], header[5]]);
+    if version != IPC_PROTOCOL_VERSION {
+        return Err(IpcError::UnsupportedVersion(version));
+    }
+    let msg_type = u16::from_le_bytes([header[6], header[7]]);
+    if msg_type >= MSG_PRIVILEGED_MIN {
+        return Err(IpcError::UnauthorizedMessage(msg_type));
+    }
+    let payload_len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    let max = max_wire_len_for_type(msg_type);
+    if payload_len > max {
+        return Err(IpcError::FrameTooLarge {
+            msg_type,
+            len: payload_len,
+            max,
+        });
+    }
+    let mut payload = vec![0u8; payload_len];
+    reader
+        .read_exact(&mut payload)
+        .map_err(|e| IpcError::TruncatedFrame(e.to_string()))?;
+    Ok(RawFrame { msg_type, payload })
+}
+
+// ── Binary cursor helpers ───────────────────────────────────────────────────
+
+struct ReaderCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ReaderCursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], IpcError> {
+        if self.remaining() < n {
+            return Err(IpcError::TruncatedFrame(format!(
+                "needed {n} bytes, only {} remaining",
+                self.remaining()
+            )));
+        }
+        let slice = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, IpcError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16, IpcError> {
+        let s = self.take(2)?;
+        Ok(u16::from_le_bytes([s[0], s[1]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, IpcError> {
+        let s = self.take(4)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, IpcError> {
+        let s = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn read_bytes(&mut self, max: usize) -> Result<Vec<u8>, IpcError> {
+        let len = self.read_u32()? as usize;
+        if len > max {
+            return Err(IpcError::StringTooLong { len, max });
+        }
+        Ok(self.take(len)?.to_vec())
+    }
+
+    fn read_str(&mut self, max: usize) -> Result<String, IpcError> {
+        let raw = self.read_bytes(max)?;
+        String::from_utf8(raw).map_err(|_| IpcError::InvalidUtf8)
+    }
+
+    fn ensure_exhausted(&self) -> Result<(), IpcError> {
+        if self.remaining() != 0 {
+            Err(IpcError::TrailingBytes(self.remaining()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn write_str(out: &mut Vec<u8>, s: &str) {
+    write_bytes(out, s.as_bytes());
+}
+
+// ── Serialization & Deserialization ─────────────────────────────────────────
+
+pub fn send_broker_message<W: Write>(
+    writer: &mut W,
+    msg: &BrokerToRenderer,
+) -> Result<(), IpcError> {
+    let (msg_type, payload) = encode_broker_message(msg)?;
+    write_raw_frame(writer, msg_type, &payload)
+}
+
+pub fn send_renderer_message<W: Write>(
+    writer: &mut W,
+    msg: &RendererToBroker,
+) -> Result<(), IpcError> {
+    let (msg_type, payload) = encode_renderer_message(msg)?;
+    write_raw_frame(writer, msg_type, &payload)
+}
+
+pub fn encode_broker_message(msg: &BrokerToRenderer) -> Result<(u16, Vec<u8>), IpcError> {
+    let mut out = Vec::new();
+    match msg {
+        BrokerToRenderer::Ping { nonce } => {
+            out.extend_from_slice(&nonce.to_le_bytes());
+            Ok((MSG_PING, out))
+        }
+        BrokerToRenderer::RenderDocument {
+            tab_id,
+            url,
+            html,
+            css,
+            width,
+            height,
+            return_pixels,
+        } => {
+            let _ = checked_rgba_len(*width, *height)?;
+            if url.len() > MAX_IPC_URL_BYTES {
+                return Err(IpcError::StringTooLong {
+                    len: url.len(),
+                    max: MAX_IPC_URL_BYTES,
+                });
+            }
+            if html.len() > MAX_IPC_HTML_BYTES {
+                return Err(IpcError::StringTooLong {
+                    len: html.len(),
+                    max: MAX_IPC_HTML_BYTES,
+                });
+            }
+            if css.len() > MAX_IPC_HTML_BYTES {
+                return Err(IpcError::StringTooLong {
+                    len: css.len(),
+                    max: MAX_IPC_HTML_BYTES,
+                });
+            }
+            out.extend_from_slice(&tab_id.to_le_bytes());
+            write_str(&mut out, url);
+            write_str(&mut out, html);
+            write_str(&mut out, css);
+            out.extend_from_slice(&width.to_le_bytes());
+            out.extend_from_slice(&height.to_le_bytes());
+            out.push(u8::from(*return_pixels));
+            Ok((MSG_RENDER_DOCUMENT, out))
+        }
+        BrokerToRenderer::SubresourceResponse {
+            request_id,
+            status,
+            mime,
+            body,
+        } => {
+            if mime.len() > 256 {
+                return Err(IpcError::StringTooLong {
+                    len: mime.len(),
+                    max: 256,
+                });
+            }
+            if body.len() > MAX_IPC_SUBRESOURCE_BYTES {
+                return Err(IpcError::StringTooLong {
+                    len: body.len(),
+                    max: MAX_IPC_SUBRESOURCE_BYTES,
+                });
+            }
+            out.extend_from_slice(&request_id.to_le_bytes());
+            out.extend_from_slice(&status.to_le_bytes());
+            write_str(&mut out, mime);
+            write_bytes(&mut out, body);
+            Ok((MSG_SUBRESOURCE_RESPONSE, out))
+        }
+        BrokerToRenderer::SubresourceDenied { request_id, reason } => {
+            if reason.len() > 4096 {
+                return Err(IpcError::StringTooLong {
+                    len: reason.len(),
+                    max: 4096,
+                });
+            }
+            out.extend_from_slice(&request_id.to_le_bytes());
+            write_str(&mut out, reason);
+            Ok((MSG_SUBRESOURCE_DENIED, out))
+        }
+        BrokerToRenderer::Shutdown => Ok((MSG_SHUTDOWN, out)),
+    }
+}
+
+pub fn decode_broker_message(frame: &RawFrame) -> Result<BrokerToRenderer, IpcError> {
+    let mut cur = ReaderCursor::new(&frame.payload);
+    let msg = match frame.msg_type {
+        MSG_PING => {
+            let nonce = cur.read_u64()?;
+            BrokerToRenderer::Ping { nonce }
+        }
+        MSG_RENDER_DOCUMENT => {
+            let tab_id = cur.read_u64()?;
+            let url = cur.read_str(MAX_IPC_URL_BYTES)?;
+            let html = cur.read_str(MAX_IPC_HTML_BYTES)?;
+            let css = cur.read_str(MAX_IPC_HTML_BYTES)?;
+            let width = cur.read_u32()?;
+            let height = cur.read_u32()?;
+            let _ = checked_rgba_len(width, height)?;
+            let return_pixels = match cur.read_u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(IpcError::TruncatedFrame("invalid boolean flag".into())),
+            };
+            BrokerToRenderer::RenderDocument {
+                tab_id,
+                url,
+                html,
+                css,
+                width,
+                height,
+                return_pixels,
+            }
+        }
+        MSG_SUBRESOURCE_RESPONSE => {
+            let request_id = cur.read_u64()?;
+            let status = cur.read_u16()?;
+            let mime = cur.read_str(256)?;
+            let body = cur.read_bytes(MAX_IPC_SUBRESOURCE_BYTES)?;
+            BrokerToRenderer::SubresourceResponse {
+                request_id,
+                status,
+                mime,
+                body,
+            }
+        }
+        MSG_SUBRESOURCE_DENIED => {
+            let request_id = cur.read_u64()?;
+            let reason = cur.read_str(4096)?;
+            BrokerToRenderer::SubresourceDenied { request_id, reason }
+        }
+        MSG_SHUTDOWN => BrokerToRenderer::Shutdown,
+        other if other >= MSG_PRIVILEGED_MIN => return Err(IpcError::UnauthorizedMessage(other)),
+        other => return Err(IpcError::UnknownMessageType(other)),
+    };
+    cur.ensure_exhausted()?;
+    Ok(msg)
+}
+
+pub fn encode_renderer_message(msg: &RendererToBroker) -> Result<(u16, Vec<u8>), IpcError> {
+    let mut out = Vec::new();
+    match msg {
+        RendererToBroker::Pong {
+            nonce,
+            pid,
+            confinement_json,
+        } => {
+            if confinement_json.len() > 65_536 {
+                return Err(IpcError::StringTooLong {
+                    len: confinement_json.len(),
+                    max: 65_536,
+                });
+            }
+            out.extend_from_slice(&nonce.to_le_bytes());
+            out.extend_from_slice(&pid.to_le_bytes());
+            write_str(&mut out, confinement_json);
+            Ok((MSG_PONG, out))
+        }
+        RendererToBroker::RequestSubresource {
+            tab_id,
+            request_id,
+            url,
+            destination,
+            mode,
+            integrity,
+            extra_headers,
+        } => {
+            if url.len() > MAX_IPC_URL_BYTES {
+                return Err(IpcError::StringTooLong {
+                    len: url.len(),
+                    max: MAX_IPC_URL_BYTES,
+                });
+            }
+            if extra_headers.len() > MAX_IPC_HEADER_COUNT {
+                return Err(IpcError::TooManyHeaders(extra_headers.len()));
+            }
+            out.extend_from_slice(&tab_id.to_le_bytes());
+            out.extend_from_slice(&request_id.to_le_bytes());
+            write_str(&mut out, url);
+            write_str(&mut out, destination);
+            write_str(&mut out, mode);
+            match integrity {
+                Some(s) => {
+                    out.push(1);
+                    write_str(&mut out, s);
+                }
+                None => out.push(0),
+            }
+            out.extend_from_slice(&(extra_headers.len() as u16).to_le_bytes());
+            for (k, v) in extra_headers {
+                write_str(&mut out, k);
+                write_str(&mut out, v);
+            }
+            Ok((MSG_REQUEST_SUBRESOURCE, out))
+        }
+        RendererToBroker::RenderResult {
+            tab_id,
+            width,
+            height,
+            non_white_pixels,
+            sha256_hex,
+            rgba_pixels,
+        } => {
+            let expected = checked_rgba_len(*width, *height)?;
+            if !rgba_pixels.is_empty() && rgba_pixels.len() != expected {
+                return Err(IpcError::PixelDimensionMismatch {
+                    expected,
+                    actual: rgba_pixels.len(),
+                });
+            }
+            out.extend_from_slice(&tab_id.to_le_bytes());
+            out.extend_from_slice(&width.to_le_bytes());
+            out.extend_from_slice(&height.to_le_bytes());
+            out.extend_from_slice(&non_white_pixels.to_le_bytes());
+            write_str(&mut out, sha256_hex);
+            write_bytes(&mut out, rgba_pixels);
+            Ok((MSG_RENDER_RESULT, out))
+        }
+        RendererToBroker::Error { code, message } => {
+            if message.len() > 8192 {
+                return Err(IpcError::StringTooLong {
+                    len: message.len(),
+                    max: 8192,
+                });
+            }
+            out.extend_from_slice(&code.to_le_bytes());
+            write_str(&mut out, message);
+            Ok((MSG_ERROR, out))
+        }
+        RendererToBroker::ShutdownAck => Ok((MSG_SHUTDOWN_ACK, out)),
+    }
+}
+
+/// Strictly validate an incoming frame received by the **Broker** from a **Renderer**.
+///
+/// Any Broker->Renderer-only opcode (`MSG_PING`, `MSG_RENDER_DOCUMENT`, ...) or
+/// reserved privileged opcode (`>= 0xFF00`) is rejected with
+/// [`IpcError::UnauthorizedMessage`].
+pub fn decode_renderer_message(frame: &RawFrame) -> Result<RendererToBroker, IpcError> {
+    let mut cur = ReaderCursor::new(&frame.payload);
+    let msg = match frame.msg_type {
+        MSG_PONG => {
+            let nonce = cur.read_u64()?;
+            let pid = cur.read_u32()?;
+            let confinement_json = cur.read_str(65_536)?;
+            RendererToBroker::Pong {
+                nonce,
+                pid,
+                confinement_json,
+            }
+        }
+        MSG_REQUEST_SUBRESOURCE => {
+            let tab_id = cur.read_u64()?;
+            let request_id = cur.read_u64()?;
+            let url = cur.read_str(MAX_IPC_URL_BYTES)?;
+            let destination = cur.read_str(64)?;
+            let mode = cur.read_str(64)?;
+            let integrity = match cur.read_u8()? {
+                0 => None,
+                1 => Some(cur.read_str(1024)?),
+                _ => return Err(IpcError::TruncatedFrame("invalid Option tag".into())),
+            };
+            let hdr_count = cur.read_u16()? as usize;
+            if hdr_count > MAX_IPC_HEADER_COUNT {
+                return Err(IpcError::TooManyHeaders(hdr_count));
+            }
+            let mut extra_headers = Vec::with_capacity(hdr_count);
+            for _ in 0..hdr_count {
+                let k = cur.read_str(256)?;
+                let v = cur.read_str(2048)?;
+                extra_headers.push((k, v));
+            }
+            RendererToBroker::RequestSubresource {
+                tab_id,
+                request_id,
+                url,
+                destination,
+                mode,
+                integrity,
+                extra_headers,
+            }
+        }
+        MSG_RENDER_RESULT => {
+            let tab_id = cur.read_u64()?;
+            let width = cur.read_u32()?;
+            let height = cur.read_u32()?;
+            let expected = checked_rgba_len(width, height)?;
+            let non_white_pixels = cur.read_u32()?;
+            let sha256_hex = cur.read_str(128)?;
+            let rgba_pixels = cur.read_bytes(MAX_IPC_FRAMEBUFFER_BYTES)?;
+            if !rgba_pixels.is_empty() && rgba_pixels.len() != expected {
+                return Err(IpcError::PixelDimensionMismatch {
+                    expected,
+                    actual: rgba_pixels.len(),
+                });
+            }
+            RendererToBroker::RenderResult {
+                tab_id,
+                width,
+                height,
+                non_white_pixels,
+                sha256_hex,
+                rgba_pixels,
+            }
+        }
+        MSG_ERROR => {
+            let code = cur.read_u16()?;
+            let message = cur.read_str(8192)?;
+            RendererToBroker::Error { code, message }
+        }
+        MSG_SHUTDOWN_ACK => RendererToBroker::ShutdownAck,
+        MSG_PING
+        | MSG_RENDER_DOCUMENT
+        | MSG_SUBRESOURCE_RESPONSE
+        | MSG_SUBRESOURCE_DENIED
+        | MSG_SHUTDOWN => return Err(IpcError::UnauthorizedMessage(frame.msg_type)),
+        other if other >= MSG_PRIVILEGED_MIN => return Err(IpcError::UnauthorizedMessage(other)),
+        other => return Err(IpcError::UnknownMessageType(other)),
+    };
+    cur.ensure_exhausted()?;
+    Ok(msg)
+}
+
+/// Timeout-enforcing asynchronous pipe reader for Broker-side IPC reception.
+pub struct TimedFrameReader {
+    rx: Receiver<Result<RawFrame, IpcError>>,
+    _reader_thread: Option<JoinHandle<()>>,
+}
+
+impl TimedFrameReader {
+    pub fn spawn<R: Read + Send + 'static>(mut reader: R) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::Builder::new()
+            .name("tbe-ipc-rx".to_string())
+            .spawn(move || loop {
+                match read_raw_frame(&mut reader) {
+                    Ok(frame) => {
+                        if tx.send(Ok(frame)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Self {
+            rx,
+            _reader_thread: handle,
+        }
+    }
+
+    /// Wait up to `timeout` for the next validated [`RawFrame`].
+    pub fn recv_raw_timeout(&self, timeout: Duration) -> Result<RawFrame, IpcError> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(RecvTimeoutError::Timeout) => Err(IpcError::TimedOut(timeout)),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(IpcError::BrokenPipe("reader channel disconnected".into()))
+            }
+        }
+    }
+
+    /// Wait up to `timeout` for the next decoded [`RendererToBroker`] message.
+    pub fn recv_renderer_timeout(&self, timeout: Duration) -> Result<RendererToBroker, IpcError> {
+        let raw = self.recv_raw_timeout(timeout)?;
+        decode_renderer_message(&raw)
+    }
+}
+
+/// Hex-encode bytes as lowercase ASCII without external dependencies.
+pub fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Decode a lowercase/uppercase hex string back into raw bytes.
+pub fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
+    if !text.len().is_multiple_of(2) {
+        return Err("odd hex length".to_string());
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let raw = text.as_bytes();
+    for pair in raw.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(format!("invalid hex byte: {byte:#x}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_broker_and_renderer_messages() {
+        let b_msg = BrokerToRenderer::RenderDocument {
+            tab_id: 7,
+            url: "https://example.test/page".into(),
+            html: "<h1>Hi</h1>".into(),
+            css: "h1 { color: #112233; }".into(),
+            width: 320,
+            height: 240,
+            return_pixels: false,
+        };
+        let mut wire = Vec::new();
+        send_broker_message(&mut wire, &b_msg).unwrap();
+        let raw = read_raw_frame(&mut wire.as_slice()).unwrap();
+        assert_eq!(decode_broker_message(&raw).unwrap(), b_msg);
+
+        let r_msg = RendererToBroker::RenderResult {
+            tab_id: 7,
+            width: 2,
+            height: 2,
+            non_white_pixels: 3,
+            sha256_hex: "0".repeat(64),
+            rgba_pixels: vec![0xAA; 16],
+        };
+        let mut r_wire = Vec::new();
+        send_renderer_message(&mut r_wire, &r_msg).unwrap();
+        let r_raw = read_raw_frame(&mut r_wire.as_slice()).unwrap();
+        assert_eq!(decode_renderer_message(&r_raw).unwrap(), r_msg);
+    }
+
+    #[test]
+    fn rejects_invalid_magic_version_oversize_privileged_and_mismatch() {
+        // Invalid magic
+        let bad_magic = [b'B', b'A', b'D', b'!', 1, 0, 0x11, 0, 0, 0, 0, 0];
+        assert!(matches!(
+            read_raw_frame(&mut bad_magic.as_slice()),
+            Err(IpcError::InvalidMagic(_))
+        ));
+
+        // Unsupported version
+        let bad_ver = [b'T', b'B', b'I', b'P', 99, 0, 0x11, 0, 0, 0, 0, 0];
+        assert!(matches!(
+            read_raw_frame(&mut bad_ver.as_slice()),
+            Err(IpcError::UnsupportedVersion(99))
+        ));
+
+        // Over-privileged opcode 0xFF01
+        let priv_op = [b'T', b'B', b'I', b'P', 1, 0, 0x01, 0xFF, 0, 0, 0, 0];
+        assert!(matches!(
+            read_raw_frame(&mut priv_op.as_slice()),
+            Err(IpcError::UnauthorizedMessage(0xFF01))
+        ));
+
+        // Oversized control payload 0xFFFF_FFFF rejected BEFORE allocation
+        let huge = [b'T', b'B', b'I', b'P', 1, 0, 0x14, 0, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(matches!(
+            read_raw_frame(&mut huge.as_slice()),
+            Err(IpcError::FrameTooLarge { .. })
+        ));
+
+        // Renderer attempting Broker-only opcode MSG_PING
+        let spoof_ping = RawFrame {
+            msg_type: MSG_PING,
+            payload: vec![0; 8],
+        };
+        assert!(matches!(
+            decode_renderer_message(&spoof_ping),
+            Err(IpcError::UnauthorizedMessage(MSG_PING))
+        ));
+
+        // Dimension mismatch / trailing bytes
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u64.to_le_bytes());
+        payload.extend_from_slice(&10u32.to_le_bytes());
+        payload.extend_from_slice(&10u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        write_str(&mut payload, &"a".repeat(64));
+        write_bytes(&mut payload, &[1, 2, 3]); // should be 400 or 0
+        let mismatch = RawFrame {
+            msg_type: MSG_RENDER_RESULT,
+            payload,
+        };
+        assert!(matches!(
+            decode_renderer_message(&mismatch),
+            Err(IpcError::PixelDimensionMismatch {
+                expected: 400,
+                actual: 3
+            })
+        ));
+    }
+}

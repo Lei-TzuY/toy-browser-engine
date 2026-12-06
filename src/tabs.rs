@@ -13,6 +13,7 @@
 //  input to the active tab and paints only that one.
 
 use browser_engine::{
+    async_nav::{AsyncNavOutcome, AsyncNavigationState},
     browser::{Browser, ClickOutcome},
     input::KeyEvent,
     net::{url_from_argument, LoadError},
@@ -38,17 +39,24 @@ pub(crate) enum TabCommand {
 }
 
 pub(crate) struct Tab {
+    pub id: u64,
     pub browser: Browser,
     pub toolbar: Toolbar,
     pub scroll_y: f32,
+    pending_navigation: Option<AsyncNavigationState>,
+    next_nav_id: u64,
 }
 
 impl Tab {
     pub(crate) fn new(browser: Browser, width: usize) -> Tab {
+        static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Tab {
+            id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             browser,
             toolbar: Toolbar::new(width),
             scroll_y: 0.0,
+            pending_navigation: None,
+            next_nav_id: 1,
         }
     }
 
@@ -192,7 +200,87 @@ impl Tab {
         }
     }
 
-    /// Carry out a toolbar button, Alt shortcut or address-field navigation.
+    /// Cancel any in-flight asynchronous top-level navigation for this tab.
+    pub(crate) fn cancel_async_navigation(&mut self) {
+        self.pending_navigation = None;
+        self.next_nav_id = self.next_nav_id.saturating_add(1);
+    }
+
+    /// Start a toolbar command without blocking the 60 Hz UI loop on
+    /// `Command::Navigate` or `Command::Reload`.
+    pub(crate) fn start_command_async(&mut self, command: Command) {
+        self.cancel_async_navigation();
+        match command {
+            Command::Back => {
+                if self.browser.back() {
+                    self.scroll_y = 0.0;
+                }
+            }
+            Command::Forward => {
+                if self.browser.forward() {
+                    self.scroll_y = 0.0;
+                }
+            }
+            Command::Reload => {
+                let id = self.next_nav_id;
+                self.next_nav_id = self.next_nav_id.saturating_add(1);
+                self.pending_navigation = Some(self.browser.begin_async_reload(id));
+            }
+            Command::Navigate(target) => {
+                let url = url_from_argument(&target);
+                let id = self.next_nav_id;
+                self.next_nav_id = self.next_nav_id.saturating_add(1);
+                match self.browser.begin_async_navigate(&url, id) {
+                    Ok(None) => {
+                        println!("→ {}", self.browser.url());
+                        self.scroll_y = 0.0;
+                        self.toolbar.navigation_succeeded();
+                    }
+                    Ok(Some(state)) => {
+                        self.pending_navigation = Some(state);
+                    }
+                    Err(error) => {
+                        eprintln!("could not open {url}: {error}");
+                        self.toolbar
+                            .navigation_failed(format!("Could not open {url}: {error}"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Poll any pending asynchronous navigation for completion without blocking.
+    /// Returns `true` when navigation reached a terminal state (commit or error).
+    pub(crate) fn poll_async_navigation(&mut self) -> bool {
+        let Some(mut state) = self.pending_navigation.take() else {
+            return false;
+        };
+        match self.browser.poll_async_navigate(&mut state) {
+            AsyncNavOutcome::Pending => {
+                self.pending_navigation = Some(state);
+                false
+            }
+            AsyncNavOutcome::Committed(final_url) => {
+                if !state.is_reload() {
+                    println!("→ {final_url}");
+                    self.scroll_y = 0.0;
+                    self.toolbar.navigation_succeeded();
+                }
+                true
+            }
+            AsyncNavOutcome::Failed { url, error } => {
+                eprintln!("could not open {url}: {error}");
+                if !state.is_reload() {
+                    self.toolbar
+                        .navigation_failed(format!("Could not open {url}: {error}"));
+                }
+                true
+            }
+        }
+    }
+
+    /// Carry out a toolbar button, Alt shortcut or address-field navigation synchronously.
+    #[allow(dead_code)]
     pub(crate) fn run_command(&mut self, command: Command) {
         match command {
             Command::Back => {

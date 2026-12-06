@@ -8,7 +8,9 @@
 //!   → `paint::paint`          → Pixel canvas (`paint::Canvas`) → PPM file
 
 pub mod animation;
+pub mod async_nav;
 pub mod audio;
+pub mod broker;
 #[path = "browser_cookie_session_final.rs"]
 pub mod browser;
 #[allow(dead_code)]
@@ -50,6 +52,7 @@ pub(crate) mod http_structured_field;
 pub mod hyperlink_referrer;
 pub mod image;
 pub mod input;
+pub mod ipc;
 pub mod integrity_policy;
 pub mod integrity_policy_headers;
 pub mod integrity_policy_reporting;
@@ -62,6 +65,7 @@ pub mod paint;
 pub mod redirect_policy;
 pub mod referrer_meta;
 pub mod referrer_policy;
+pub mod renderer_worker;
 pub mod reporting_coordinator;
 pub mod reporting_delivery;
 pub mod reporting_endpoint_state;
@@ -70,6 +74,7 @@ pub mod reporting_request;
 pub mod reporting_retry;
 pub mod reporting_runtime;
 pub mod reporting_scheduler;
+pub mod sandbox;
 pub mod script;
 pub mod select_state;
 pub mod session_network;

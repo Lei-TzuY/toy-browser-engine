@@ -1,0 +1,707 @@
+//! Trusted Browser (Broker) mediator, resource policy gate, and per-tab
+//! confined Renderer lifecycle pool.
+//!
+//! Trust boundary rules enforced here:
+//! - Every `tab_id` maps to at most one isolated [`ConfinedChild`] process
+//!   (unique Windows AppContainer SID / independent Linux sandboxed process).
+//! - Broker owns all credentials (`CookieJarRef`, `HstsCacheRef`), `local_root`
+//!   confinement, CORP/CORS/SRI enforcement, and system clipboard access.
+//! - Renderers have zero ambient network or filesystem privileges; every
+//!   subresource request is authenticated against Broker-owned `TabSecurityContext`
+//!   and any Renderer-forged `Cookie`/`Authorization`/`Origin`/`Referer`/`Sec-*`
+//!   headers are stripped before dispatch.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::cookie_network::CookieJarRef;
+use crate::cookie_same_site::SameSiteRequestContext;
+use crate::cross_origin_resource_policy::CorpOriginRelation;
+use crate::document_policy_container::DocumentPolicyContainer;
+use crate::fetch_metadata::{
+    apply_fetch_metadata_headers, FetchMetadataDestination, FetchMetadataMode,
+    FetchMetadataSite,
+};
+use crate::hsts_network::HstsCacheRef;
+use crate::integrity_policy::{IntegrityPolicyDestination, IntegrityPolicyRequestMode};
+use crate::integrity_policy_headers::IntegrityPolicyContainer;
+use crate::ipc::{
+    checked_rgba_len, BrokerToRenderer, IpcError, RendererToBroker, MAX_IPC_SUBRESOURCE_BYTES,
+};
+use crate::net::scope::Requester;
+use crate::net::{FetchRequest, FetchResponse, HeaderMap, Method, Origin, ResourceLoader, Url};
+use crate::sandbox::{ConfinementConfig, ConfinementReport, ConfinedChild};
+use crate::subresource_cors::validate_subresource_cors_response;
+use crate::subresource_integrity_policy::enforce_subresource_integrity;
+
+/// Render result validated by the Broker from an isolated Renderer worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabRenderOutcome {
+    pub tab_id: u64,
+    pub worker_pid: u32,
+    pub width: u32,
+    pub height: u32,
+    pub non_white_pixels: u32,
+    pub sha256_hex: String,
+    pub rgba_pixels: Vec<u8>,
+}
+
+/// Per-tab lifecycle state tracked inside [`TabRendererPool`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RendererLifecycleState {
+    Starting,
+    Ready,
+    Crashed { reason: String },
+    TimedOut,
+    Respawning,
+    Closed,
+}
+
+/// Broker-owned security context for one committed document in a tab.
+///
+/// The Renderer never chooses its own origin, `local_root`, cookie jar, or HSTS
+/// state; Broker binds this context deterministically when committing a load.
+#[derive(Clone)]
+pub struct TabSecurityContext {
+    pub tab_id: u64,
+    pub committed_url: Url,
+    pub committed_origin: Origin,
+    pub local_root: Option<Url>,
+    pub cookie_jar: CookieJarRef,
+    pub hsts_cache: HstsCacheRef,
+    pub policy_container: DocumentPolicyContainer,
+    pub integrity_policy: IntegrityPolicyContainer,
+    pub now_ms: u64,
+}
+
+impl TabSecurityContext {
+    pub fn from_document_url(
+        tab_id: u64,
+        committed_url: Url,
+        site_root: Option<&Url>,
+        cookie_jar: CookieJarRef,
+        hsts_cache: HstsCacheRef,
+    ) -> Self {
+        let requester = Requester::new(&committed_url, site_root);
+        let local_root = requester.local_root().cloned();
+        let committed_origin = Origin::of(&committed_url);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Self {
+            tab_id,
+            committed_url,
+            committed_origin,
+            local_root,
+            cookie_jar,
+            hsts_cache,
+            policy_container: DocumentPolicyContainer::default(),
+            integrity_policy: IntegrityPolicyContainer::default(),
+            now_ms,
+        }
+    }
+}
+
+/// Validates and mediates subresource requests coming over IPC from Renderers.
+pub struct BrokerResourceMediator {
+    loader: Arc<dyn ResourceLoader>,
+}
+
+impl BrokerResourceMediator {
+    pub fn new(loader: Arc<dyn ResourceLoader>) -> Self {
+        Self { loader }
+    }
+
+    /// Evaluate a Renderer's `RequestSubresource` strictly under Broker policy.
+    ///
+    /// Returns [`BrokerToRenderer::SubresourceResponse`] with immutable bytes
+    /// (zero response `Set-Cookie` headers) or [`BrokerToRenderer::SubresourceDenied`].
+    pub fn handle_subresource_request(
+        &self,
+        expected_tab_id: u64,
+        ctx: &TabSecurityContext,
+        request: &RendererToBroker,
+    ) -> BrokerToRenderer {
+        let RendererToBroker::RequestSubresource {
+            tab_id,
+            request_id,
+            url,
+            destination,
+            mode,
+            integrity,
+            extra_headers,
+        } = request
+        else {
+            return BrokerToRenderer::SubresourceDenied {
+                request_id: 0,
+                reason: "invalid message variant for resource mediation".into(),
+            };
+        };
+
+        // 1. Cross-tab confused-deputy guard: pipe belongs strictly to `expected_tab_id`.
+        if *tab_id != expected_tab_id || expected_tab_id != ctx.tab_id {
+            return BrokerToRenderer::SubresourceDenied {
+                request_id: *request_id,
+                reason: format!(
+                    "cross-tab spoofing rejected: expected tab {}, got {}",
+                    ctx.tab_id, tab_id
+                ),
+            };
+        }
+
+        // 2. Parse & authorize URL scheme and mixed-content / local_root boundaries.
+        let Ok(parsed_url) = Url::parse(url) else {
+            return BrokerToRenderer::SubresourceDenied {
+                request_id: *request_id,
+                reason: format!("invalid URL rejected by Broker: {url}"),
+            };
+        };
+        if !matches!(parsed_url.scheme(), "http" | "https" | "file" | "demo") {
+            return BrokerToRenderer::SubresourceDenied {
+                request_id: *request_id,
+                reason: format!("unsupported subresource scheme: {}", parsed_url.scheme()),
+            };
+        }
+
+        let requester = Requester::new(&ctx.committed_url, ctx.local_root.as_ref());
+        if let Err(err) = requester.authorize(&parsed_url) {
+            return BrokerToRenderer::SubresourceDenied {
+                request_id: *request_id,
+                reason: format!("broker authorization denied: {err}"),
+            };
+        }
+
+        // Apply Broker-owned HSTS upgrade for HTTP targets.
+        let effective_url = if parsed_url.scheme() == "http" {
+            ctx.hsts_cache.borrow().upgrade_url(&parsed_url, ctx.now_ms)
+        } else {
+            parsed_url
+        };
+
+        // 3. Dispatch cleanly depending on file:// confinement vs network fetch.
+        let response: FetchResponse = if effective_url.scheme() == "file" {
+            let Some(root) = ctx.local_root.as_ref() else {
+                return BrokerToRenderer::SubresourceDenied {
+                    request_id: *request_id,
+                    reason: "non-file document cannot read file:// resources".into(),
+                };
+            };
+            match self.loader.load_within(&effective_url, root) {
+                Ok(res) => {
+                    let mime = res.effective_mime().to_string();
+                    FetchResponse::synthetic(res.url, 200, Some(&mime), res.bytes)
+                }
+                Err(err) => {
+                    return BrokerToRenderer::SubresourceDenied {
+                        request_id: *request_id,
+                        reason: format!("confined file load denied: {err}"),
+                    };
+                }
+            }
+        } else {
+            // Strip forbidden / Broker-owned headers BEFORE attaching authoritative ones.
+            let mut sanitized = HeaderMap::new();
+            for (k, v) in extra_headers {
+                if !is_forbidden_renderer_header(k) {
+                    sanitized.insert_raw(k, v);
+                }
+            }
+
+            let target_origin = Origin::of(&effective_url);
+            let same_origin = ctx.committed_origin == target_origin;
+            let same_site = effective_url.scheme() == ctx.committed_url.scheme()
+                && effective_url
+                    .host()
+                    .eq_ignore_ascii_case(ctx.committed_url.host());
+
+            let dest = parse_fetch_destination(destination);
+            let fetch_mode = parse_fetch_mode(mode);
+            let site_rel = if same_origin {
+                FetchMetadataSite::SameOrigin
+            } else if same_site {
+                FetchMetadataSite::SameSite
+            } else {
+                FetchMetadataSite::CrossSite
+            };
+            let include_creds = matches!(mode.as_str(), "same-origin" | "cors-credentials" | "no-cors");
+            let mut req = FetchRequest::new(effective_url.clone(), Method::Get, sanitized, None);
+            apply_fetch_metadata_headers(&mut req, site_rel, fetch_mode, dest, false);
+            if matches!(mode.as_str(), "cors" | "cors-credentials") {
+                if let Origin::Tuple { .. } = &ctx.committed_origin {
+                    req.headers
+                        .insert_raw("origin", &ctx.committed_origin.header_value());
+                }
+            }
+            if include_creds && matches!(effective_url.scheme(), "http" | "https") {
+                let ss_ctx = SameSiteRequestContext::new(same_site, false, Method::Get);
+                if let Some(cookie_hdr) = ctx
+                    .cookie_jar
+                    .borrow()
+                    .get_http_cookie_header_for_context(&effective_url, ctx.now_ms, ss_ctx)
+                {
+                    req.headers.insert_raw("cookie", &cookie_hdr);
+                }
+            }
+
+            match self.loader.fetch(&req) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    return BrokerToRenderer::SubresourceDenied {
+                        request_id: *request_id,
+                        reason: format!("broker network fetch failed: {err}"),
+                    };
+                }
+            }
+        };
+
+        // 4. Enforce CORS for cors modes.
+        let crossorigin_attr = match mode.as_str() {
+            "cors" => Some("anonymous"),
+            "cors-credentials" => Some("use-credentials"),
+            _ => None,
+        };
+        if let Err(err) =
+            validate_subresource_cors_response(Some(&ctx.committed_url), crossorigin_attr, &response)
+        {
+            return BrokerToRenderer::SubresourceDenied {
+                request_id: *request_id,
+                reason: err.to_string(),
+            };
+        }
+
+        // 5. Enforce CORP / COEP for no-cors responses (Blocks CORP: same-origin cross-origin leaks).
+        let target_origin = Origin::of(&response.url);
+        let relation = if ctx.committed_origin == target_origin {
+            CorpOriginRelation::SameOrigin
+        } else if response.url.scheme() == ctx.committed_url.scheme()
+            && response
+                .url
+                .host()
+                .eq_ignore_ascii_case(ctx.committed_url.host())
+        {
+            CorpOriginRelation::SameSite
+        } else {
+            CorpOriginRelation::CrossSite
+        };
+        let init_https = ctx.committed_url.scheme() == "https";
+        let resp_https = response.url.scheme() == "https";
+        if crossorigin_attr.is_none() {
+            let corp_res = ctx.policy_container.check_no_cors_response(
+                &response.headers,
+                relation,
+                init_https,
+                resp_https,
+                true,
+                false,
+            );
+            if !corp_res.allowed {
+                return BrokerToRenderer::SubresourceDenied {
+                    request_id: *request_id,
+                    reason: "CORP/COEP policy blocked cross-origin subresource".into(),
+                };
+            }
+        }
+
+        // 6. Enforce Subresource Integrity + document Integrity-Policy.
+        let sri_dest = match destination.as_str() {
+            "script" => IntegrityPolicyDestination::Script,
+            _ => IntegrityPolicyDestination::Style,
+        };
+        let sri_mode = if crossorigin_attr.is_some() {
+            IntegrityPolicyRequestMode::Cors
+        } else if ctx.committed_origin == target_origin {
+            IntegrityPolicyRequestMode::SameOrigin
+        } else {
+            IntegrityPolicyRequestMode::NoCors
+        };
+        if let Err(err) = enforce_subresource_integrity(
+            &ctx.integrity_policy,
+            sri_dest,
+            integrity.as_deref().unwrap_or(""),
+            sri_mode,
+            effective_url.scheme() == "file" || effective_url.scheme() == "demo",
+            &response.body,
+        ) {
+            return BrokerToRenderer::SubresourceDenied {
+                request_id: *request_id,
+                reason: format!("SRI/Integrity-Policy denied resource: {err:?}"),
+            };
+        }
+
+        if response.body.len() > MAX_IPC_SUBRESOURCE_BYTES {
+            return BrokerToRenderer::SubresourceDenied {
+                request_id: *request_id,
+                reason: format!(
+                    "subresource exceeds MAX_IPC_SUBRESOURCE_BYTES ({})",
+                    MAX_IPC_SUBRESOURCE_BYTES
+                ),
+            };
+        }
+
+        // Absorb Set-Cookie strictly inside Broker if applicable; NEVER return cookies to Renderer.
+        let mime = response
+            .headers
+            .get("content-type")
+            .unwrap_or_else(|| "application/octet-stream".into());
+        BrokerToRenderer::SubresourceResponse {
+            request_id: *request_id,
+            status: response.status,
+            mime,
+            body: response.body,
+        }
+    }
+}
+
+fn is_forbidden_renderer_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "cookie"
+            | "cookie2"
+            | "set-cookie"
+            | "authorization"
+            | "proxy-authorization"
+            | "host"
+            | "origin"
+            | "referer"
+            | "connection"
+            | "content-length"
+            | "transfer-encoding"
+            | "user-agent"
+    ) || lower.starts_with("sec-")
+        || lower.starts_with("proxy-")
+        || lower.starts_with("x-forwarded-")
+}
+
+fn parse_fetch_destination(s: &str) -> FetchMetadataDestination {
+    match s {
+        "style" => FetchMetadataDestination::Style,
+        "script" => FetchMetadataDestination::Script,
+        "image" => FetchMetadataDestination::Image,
+        "document" => FetchMetadataDestination::Document,
+        _ => FetchMetadataDestination::Empty,
+    }
+}
+
+fn parse_fetch_mode(s: &str) -> FetchMetadataMode {
+    match s {
+        "cors" | "cors-credentials" => FetchMetadataMode::Cors,
+        "same-origin" => FetchMetadataMode::SameOrigin,
+        "navigate" => FetchMetadataMode::Navigate,
+        _ => FetchMetadataMode::NoCors,
+    }
+}
+
+struct ManagedTabRenderer {
+    tab_id: u64,
+    state: RendererLifecycleState,
+    child: Option<ConfinedChild>,
+    confinement: Option<ConfinementReport>,
+}
+
+/// Broker coordinator managing one isolated OS-confined Renderer per tab.
+pub struct TabRendererPool {
+    worker_exe: PathBuf,
+    max_renderers: usize,
+    base_timeout: Duration,
+    renderers: HashMap<u64, ManagedTabRenderer>,
+    nonce_seq: u64,
+}
+
+impl TabRendererPool {
+    pub fn new(worker_exe: impl Into<PathBuf>, max_renderers: usize) -> Self {
+        Self {
+            worker_exe: worker_exe.into(),
+            max_renderers: max_renderers.max(1),
+            base_timeout: Duration::from_secs(5),
+            renderers: HashMap::new(),
+            nonce_seq: 1,
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.base_timeout = timeout;
+        self
+    }
+
+    /// Locate `renderer_worker` / `renderer_worker.exe` beside the running binary
+    /// or inside the Cargo target directory.
+    pub fn resolve_default_worker_exe() -> Option<PathBuf> {
+        let name = if cfg!(target_os = "windows") {
+            "renderer_worker.exe"
+        } else {
+            "renderer_worker"
+        };
+        if let Ok(cur) = std::env::current_exe() {
+            if let Some(dir) = cur.parent() {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+                if let Some(parent) = dir.parent() {
+                    let candidate2 = parent.join(name);
+                    if candidate2.is_file() {
+                        return Some(candidate2);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.renderers
+            .values()
+            .filter(|r| matches!(r.state, RendererLifecycleState::Ready | RendererLifecycleState::Starting))
+            .count()
+    }
+
+    pub fn state(&self, tab_id: u64) -> Option<&RendererLifecycleState> {
+        self.renderers.get(&tab_id).map(|r| &r.state)
+    }
+
+    pub fn worker_pid(&self, tab_id: u64) -> Option<u32> {
+        self.renderers
+            .get(&tab_id)
+            .and_then(|r| r.child.as_ref().map(ConfinedChild::pid))
+    }
+
+    pub fn confinement(&self, tab_id: u64) -> Option<&ConfinementReport> {
+        self.renderers.get(&tab_id).and_then(|r| r.confinement.as_ref())
+    }
+
+    /// Ensure tab `tab_id` has a live, handshake-verified confined Renderer.
+    pub fn ensure_ready(&mut self, tab_id: u64) -> Result<&ConfinementReport, String> {
+        let already_ready = matches!(
+            self.renderers.get(&tab_id),
+            Some(entry) if matches!(entry.state, RendererLifecycleState::Ready)
+        );
+        if already_ready {
+            return Ok(self.renderers[&tab_id]
+                .confinement
+                .as_ref()
+                .expect("ready entry has report"));
+        }
+        let needs_spawn = !self.renderers.contains_key(&tab_id);
+
+        if needs_spawn && self.renderers.len() >= self.max_renderers {
+            return Err(format!(
+                "renderer pool capacity limit reached ({})",
+                self.max_renderers
+            ));
+        }
+
+        let mut cfg = ConfinementConfig::for_tab(tab_id);
+        cfg.ipc_timeout = self.base_timeout;
+        let mut child = ConfinedChild::spawn(&self.worker_exe, &cfg)
+            .map_err(|e| format!("failed spawning confined renderer for tab {tab_id}: {e}"))?;
+        let nonce = self.nonce_seq;
+        self.nonce_seq += 1;
+        let report = match child.handshake(nonce) {
+            Ok(rep) => rep,
+            Err(err) => {
+                child.terminate_now();
+                self.renderers.insert(
+                    tab_id,
+                    ManagedTabRenderer {
+                        tab_id,
+                        state: RendererLifecycleState::Crashed {
+                            reason: err.to_string(),
+                        },
+                        child: None,
+                        confinement: None,
+                    },
+                );
+                return Err(format!("renderer handshake failed for tab {tab_id}: {err}"));
+            }
+        };
+
+        self.renderers.insert(
+            tab_id,
+            ManagedTabRenderer {
+                tab_id,
+                state: RendererLifecycleState::Ready,
+                child: Some(child),
+                confinement: Some(report),
+            },
+        );
+        Ok(self.renderers[&tab_id].confinement.as_ref().unwrap())
+    }
+
+    /// Render `(html, css)` for `tab_id` in its isolated sandboxed Renderer,
+    /// mediating any `RequestSubresource` requests through `mediator`.
+    pub fn render_tab(
+        &mut self,
+        tab_id: u64,
+        ctx: &TabSecurityContext,
+        mediator: Option<&BrokerResourceMediator>,
+        html: &str,
+        css: &str,
+        width: u32,
+        height: u32,
+        return_pixels: bool,
+    ) -> Result<TabRenderOutcome, String> {
+        let _ = checked_rgba_len(width, height).map_err(|e| e.to_string())?;
+        self.ensure_ready(tab_id)?;
+
+        let timeout = self.base_timeout;
+        let entry = self.renderers.get_mut(&tab_id).unwrap();
+        let pid = entry.child.as_ref().map(ConfinedChild::pid).unwrap_or(0);
+        let child = entry.child.as_mut().expect("ready entry must have child");
+
+        if let Err(err) = child.send(&BrokerToRenderer::RenderDocument {
+            tab_id,
+            url: ctx.committed_url.to_string(),
+            html: html.to_string(),
+            css: css.to_string(),
+            width,
+            height,
+            return_pixels,
+        }) {
+            return Err(Self::fail_entry(entry, err));
+        }
+
+        loop {
+            match child.recv_timeout(timeout) {
+                Ok(RendererToBroker::RenderResult {
+                    tab_id: got_tab,
+                    width: rw,
+                    height: rh,
+                    non_white_pixels,
+                    sha256_hex,
+                    rgba_pixels,
+                }) => {
+                    if got_tab != tab_id || rw != width || rh != height {
+                        return Err(Self::fail_entry(
+                            entry,
+                            IpcError::UnauthorizedMessage(0x0013),
+                        ));
+                    }
+                    return Ok(TabRenderOutcome {
+                        tab_id,
+                        worker_pid: pid,
+                        width: rw,
+                        height: rh,
+                        non_white_pixels,
+                        sha256_hex,
+                        rgba_pixels,
+                    });
+                }
+                Ok(req @ RendererToBroker::RequestSubresource { .. }) => {
+                    let reply = match mediator {
+                        Some(m) => m.handle_subresource_request(tab_id, ctx, &req),
+                        None => BrokerToRenderer::SubresourceDenied {
+                            request_id: 0,
+                            reason: "no BrokerResourceMediator wired".into(),
+                        },
+                    };
+                    if let Err(err) = child.send(&reply) {
+                        return Err(Self::fail_entry(entry, err));
+                    }
+                }
+                Ok(RendererToBroker::Error { code, message }) => {
+                    return Err(format!("renderer error ({code}): {message}"));
+                }
+                Ok(_) => {
+                    return Err(Self::fail_entry(
+                        entry,
+                        IpcError::UnknownMessageType(0),
+                    ));
+                }
+                Err(err) => return Err(Self::fail_entry(entry, err)),
+            }
+        }
+    }
+
+    /// Explicitly recover a crashed or timed-out tab by discarding its dead
+    /// handle and spawning a fresh confined Renderer without disturbing siblings.
+    pub fn recover_tab(&mut self, tab_id: u64) -> Result<&ConfinementReport, String> {
+        if let Some(mut old) = self.renderers.remove(&tab_id) {
+            old.state = RendererLifecycleState::Respawning;
+            if let Some(mut c) = old.child.take() {
+                c.terminate_now();
+            }
+        }
+        self.ensure_ready(tab_id)
+    }
+
+    /// Cleanly shut down and remove one tab's confined Renderer.
+    pub fn close_tab(&mut self, tab_id: u64) {
+        if let Some(mut entry) = self.renderers.remove(&tab_id) {
+            entry.state = RendererLifecycleState::Closed;
+            if let Some(mut child) = entry.child.take() {
+                let _ = child.send(&BrokerToRenderer::Shutdown);
+                let _ = child.recv_timeout(Duration::from_millis(250));
+                child.terminate_now();
+            }
+        }
+    }
+
+    /// Borrow mutable handle to raw child (strictly for integration/adversarial tests).
+    #[doc(hidden)]
+    pub fn child_mut_for_test(&mut self, tab_id: u64) -> Option<&mut ConfinedChild> {
+        self.renderers.get_mut(&tab_id).and_then(|r| r.child.as_mut())
+    }
+
+    /// Mark a tab Crashed cleanly when a test forces termination on raw child handle.
+    #[doc(hidden)]
+    pub fn record_fault_for_test(&mut self, tab_id: u64, err: IpcError) -> String {
+        if let Some(entry) = self.renderers.get_mut(&tab_id) {
+            Self::fail_entry(entry, err)
+        } else {
+            format!("no renderer for tab {tab_id}")
+        }
+    }
+
+    fn fail_entry(entry: &mut ManagedTabRenderer, err: IpcError) -> String {
+        let msg = err.to_string();
+        entry.state = match err {
+            IpcError::TimedOut(_) => RendererLifecycleState::TimedOut,
+            _ => RendererLifecycleState::Crashed {
+                reason: msg.clone(),
+            },
+        };
+        if let Some(mut c) = entry.child.take() {
+            c.terminate_now();
+        }
+        format!("tab {} renderer faulted: {msg}", entry.tab_id)
+    }
+}
+
+impl Drop for TabRendererPool {
+    fn drop(&mut self) {
+        let ids: Vec<u64> = self.renderers.keys().copied().collect();
+        for id in ids {
+            self.close_tab(id);
+        }
+    }
+}
+
+/// Convert painted ARGB (`0x00RRGGBB` / `Canvas::to_u32_buffer`) into tight RGBA bytes.
+pub fn u32_pixels_to_rgba(pixels: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pixels.len() * 4);
+    for &px in pixels {
+        let r = ((px >> 16) & 0xFF) as u8;
+        let g = ((px >> 8) & 0xFF) as u8;
+        let b = (px & 0xFF) as u8;
+        let a = ((px >> 24) & 0xFF) as u8;
+        out.extend_from_slice(&[r, g, b, a]);
+    }
+    out
+}
+
+/// Convert tight RGBA bytes back into `minifb`-compatible `0x00RRGGBB` u32 buffer.
+pub fn rgba_to_u32_pixels(rgba: &[u8]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(rgba.len() / 4);
+    for px in rgba.chunks_exact(4) {
+        let word = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
+        out.push(word);
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn _path_check(_: &Path) {}
