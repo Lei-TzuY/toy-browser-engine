@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256};
 
 use crate::broker::u32_pixels_to_rgba;
 use crate::css::parser::parse_css;
+use crate::document::UA_STYLESHEET;
+use crate::dom::{Node, NodeType};
 use crate::html::parse_html;
 use crate::ipc::{
     checked_rgba_len, decode_broker_message, encode_hex, read_raw_frame, send_renderer_message,
@@ -21,7 +23,7 @@ use crate::ipc::{
 use crate::layout::layout_tree;
 use crate::paint::paint;
 use crate::sandbox::{apply_worker_lockdown_at_startup, ConfinementReport};
-use crate::style::style_tree;
+use crate::style::{style_tree_full, InteractionState};
 
 /// Run the production confined Renderer event loop over stdin/stdout IPC.
 pub fn run_production_renderer_worker() -> io::Result<()> {
@@ -110,6 +112,26 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
     }
 }
 
+fn collect_inline_styles(node: &Node, out: &mut Vec<String>) {
+    if let NodeType::Element(element) = &node.node_type {
+        if element.tag_name.eq_ignore_ascii_case("style") {
+            let css: String = node
+                .children
+                .iter()
+                .filter_map(|child| match &child.node_type {
+                    NodeType::Text(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            out.push(css);
+            return;
+        }
+    }
+    for child in &node.children {
+        collect_inline_styles(child, out);
+    }
+}
+
 fn render_document_ipc(
     tab_id: u64,
     html: &str,
@@ -124,14 +146,21 @@ fn render_document_ipc(
             message: err.to_string(),
         };
     }
-    let effective_css = if css.trim().is_empty() {
-        "body { background: #ffffff; color: #111111; }"
-    } else {
-        css
-    };
     let dom = parse_html(html);
-    let stylesheet = parse_css(effective_css);
-    let styled = style_tree(&dom, &stylesheet);
+    let mut stylesheet = parse_css(UA_STYLESHEET);
+    let mut inline_blocks = Vec::new();
+    collect_inline_styles(&dom, &mut inline_blocks);
+    for block in inline_blocks {
+        let parsed = parse_css(&block);
+        stylesheet.rules.extend(parsed.rules);
+        stylesheet.keyframes.extend(parsed.keyframes);
+    }
+    if !css.trim().is_empty() {
+        let extra = parse_css(css);
+        stylesheet.rules.extend(extra.rules);
+        stylesheet.keyframes.extend(extra.keyframes);
+    }
+    let styled = style_tree_full(&dom, &stylesheet, width as f32, &InteractionState::default());
     let layout = layout_tree(&styled, width as f32);
     let canvas = paint(&layout, width as usize, height as usize);
     let pixels = canvas.to_u32_buffer();
@@ -149,5 +178,51 @@ fn render_document_ipc(
         non_white_pixels: non_white,
         sha256_hex: encode_hex(&hash),
         rgba_pixels: if return_pixels { rgba } else { Vec::new() },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::PointerState;
+    use crate::net::{DefaultLoader, Url};
+
+    #[test]
+    fn render_document_ipc_applies_ua_and_inline_style_blocks() {
+        let html = concat!(
+            "<!doctype html><html><head><title>Hidden Title</title>",
+            "<style>body{margin:0;background:#ffffff;color:#111111;}",
+            ".box{width:120px;height:40px;background:#2b6cb0;color:#ffffff;}</style>",
+            "</head><body><div class=\"box\">Parity</div></body></html>"
+        );
+        let worker_out = render_document_ipc(1, html, "", 320, 200, true);
+        let (worker_rgba, worker_hash) = match worker_out {
+            RendererToBroker::RenderResult {
+                rgba_pixels,
+                sha256_hex,
+                ..
+            } => (rgba_pixels, sha256_hex),
+            other => panic!("expected RenderResult, got {other:?}"),
+        };
+
+        let url = Url::parse("memory://parity/index.html").unwrap();
+        let doc = crate::document::Document::from_html(html, &url, &DefaultLoader::new());
+        let doc_pixels = doc.render(320, 200, 0.0, &PointerState::default()).to_u32_buffer();
+        let doc_rgba = u32_pixels_to_rgba(&doc_pixels);
+        assert_eq!(worker_rgba, doc_rgba, "worker RGBA should match Document::render on inline HTML+CSS");
+
+        let unstyled = render_document_ipc(
+            1,
+            "<!doctype html><html><head><title>Hidden Title</title></head><body><div class=\"box\">Parity</div></body></html>",
+            "",
+            320,
+            200,
+            true,
+        );
+        let unstyled_hash = match unstyled {
+            RendererToBroker::RenderResult { sha256_hex, .. } => sha256_hex,
+            other => panic!("expected RenderResult, got {other:?}"),
+        };
+        assert_ne!(worker_hash, unstyled_hash, "inline <style> rules must affect rendered pixels");
     }
 }
