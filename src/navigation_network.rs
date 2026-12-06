@@ -284,6 +284,22 @@ impl NavigationNetwork {
         self.fetch_with_referrer(&FetchRequest::get(url.clone()), context, Some(referrer))
     }
 
+    /// Expose single-hop request preparation (HSTS + SameSite Cookie) for async
+    /// top-level navigation.
+    pub(crate) fn prepare_request_hop(
+        &self,
+        request: &FetchRequest,
+        context: SameSiteRequestContext,
+    ) -> FetchRequest {
+        self.prepare_request(request, context)
+    }
+
+    /// Expose single-hop response absorption (`Set-Cookie` + `Strict-Transport-Security`)
+    /// for async top-level navigation.
+    pub(crate) fn absorb_response_hop(&self, response: &mut FetchResponse) {
+        self.absorb_response(response);
+    }
+
     fn prepare_request(
         &self,
         request: &FetchRequest,
