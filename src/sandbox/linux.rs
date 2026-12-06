@@ -380,26 +380,26 @@ pub fn apply_worker_seccomp_and_probe(enable_seccomp: bool) -> ConfinementReport
         );
     }
 
-    // Read current NoNewPrivs before installing seccomp.
-    rep.linux_no_new_privs = unsafe { prctl(PR_GET_NO_NEW_PRIVS, 0usize, 0usize, 0usize, 0usize) } == 1;
-    if !rep.linux_no_new_privs {
-        // Ensure PR_SET_NO_NEW_PRIVS is enabled so seccomp never needs CAP_SYS_ADMIN.
-        if unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize) } == 0 {
+    if enable_seccomp {
+        // Read current NoNewPrivs before installing seccomp; enforce NNP + zero dumpable + zero fsize ONLY when locking down.
+        rep.linux_no_new_privs =
+            unsafe { prctl(PR_GET_NO_NEW_PRIVS, 0usize, 0usize, 0usize, 0usize) } == 1;
+        if !rep.linux_no_new_privs
+            && unsafe { prctl(PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize) } == 0
+        {
             rep.linux_no_new_privs =
                 unsafe { prctl(PR_GET_NO_NEW_PRIVS, 0usize, 0usize, 0usize, 0usize) } == 1;
         }
-    }
 
-    unsafe {
-        let _ = prctl(PR_SET_DUMPABLE, 0usize, 0usize, 0usize, 0usize);
-        let zero_fsize = RLimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        let _ = setrlimit(RLIMIT_FSIZE, &zero_fsize);
-    }
+        unsafe {
+            let _ = prctl(PR_SET_DUMPABLE, 0usize, 0usize, 0usize, 0usize);
+            let zero_fsize = RLimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let _ = setrlimit(RLIMIT_FSIZE, &zero_fsize);
+        }
 
-    if enable_seccomp {
         match install_seccomp_bpf() {
             Ok(()) => {
                 rep.linux_seccomp_active =
