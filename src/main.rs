@@ -10,7 +10,7 @@
 use std::{env, fs, process};
 
 use browser_engine::{
-    broker::{rgba_to_u32_pixels, TabRendererPool, TabSecurityContext},
+    broker::{BrokerResourceMediator, rgba_to_u32_pixels, TabRendererPool, TabSecurityContext},
     browser::Browser,
     css::parser::Color,
     document::PointerState,
@@ -55,7 +55,9 @@ Options:
   --dump-html     serialize and print the DOM tree as HTML markup
   --dump-css      dump all active CSS stylesheet rules
   --sandboxed-renderer
-                  render page viewports inside an OS-confined renderer worker process
+                  headless rendering: Broker supplies top-level bytes; the
+                  worker owns HTML/DOM/scripts/CSS/images. --window remains
+                  HOLD until page-input IPC is implemented
   --quiet         skip the DOM and layout tree dumps
   --help          show this message";
 
@@ -84,13 +86,32 @@ fn main() {
         }
     };
 
+    if options.sandboxed_renderer
+        && (options.show_window
+            || options.show_stats
+            || options.show_inspect
+            || options.show_benchmark
+            || options.show_json_stats
+            || options.show_dump_html
+            || options.show_dump_css)
+    {
+        eprintln!(
+            "--sandboxed-renderer currently supports headless rendering only; page-input IPC and Broker-side DOM inspection remain HOLD"
+        );
+        process::exit(2);
+    }
+
     let url = match &options.target {
         Some(target) => url_from_argument(target),
         None => Url::parse(demo::ENTRY_URL).expect("valid demo URL"),
     };
     let demo_site = options.target.is_none();
 
-    let mut browser = match Browser::open(Box::new(loader(demo_site)), &url) {
+    let mut browser = match if options.sandboxed_renderer {
+        Browser::open_sandboxed(Box::new(loader(demo_site)), &url)
+    } else {
+        Browser::open(Box::new(loader(demo_site)), &url)
+    } {
         Ok(browser) => browser,
         Err(error) => {
             eprintln!("Failed to load {url}: {error}");
@@ -98,12 +119,19 @@ fn main() {
         }
     };
 
-    for diagnostic in &browser.document().diagnostics {
-        eprintln!("warning: {diagnostic}");
+    if !options.sandboxed_renderer {
+        for diagnostic in &browser.document().diagnostics {
+            eprintln!("warning: {diagnostic}");
+        }
     }
 
     if !options.quiet {
-        print_document(&browser, options.width);
+        if options.sandboxed_renderer {
+            println!("Sandboxed headless load: {url}");
+            println!("HTML parsing, scripts, styles and images run in renderer_worker.");
+        } else {
+            print_document(&browser, options.width);
+        }
     }
 
     let mut sandbox_pool = if options.sandboxed_renderer {
@@ -748,7 +776,8 @@ fn sync_window_size(
     chrome_height + *height
 }
 
-/// Render `browser`'s serialized document inside an OS-confined `renderer_worker`.
+/// Render the original response inside an OS-confined Renderer. The Broker
+/// Document is intentionally empty; page HTML is never parsed in this process.
 fn render_browser_sandboxed(
     pool: &mut TabRendererPool,
     tab_id: u64,
@@ -756,20 +785,22 @@ fn render_browser_sandboxed(
     width: usize,
     height: usize,
 ) -> Result<Canvas, String> {
-    let html = browser_engine::script::dom_api::outer_html(&browser.document().dom);
-    let hsts = std::rc::Rc::new(std::cell::RefCell::new(browser_engine::hsts::HstsCache::new()));
+    let html = browser
+        .renderer_source_html()
+        .ok_or_else(|| "Browser was not opened in renderer-only mode".to_string())?;
     let ctx = TabSecurityContext::from_document_url(
         tab_id,
         browser.url().clone(),
-        None,
+        Some(browser.site()),
         browser.cookie_jar(),
-        hsts,
+        browser.hsts_cache(),
     );
+    let mediator = BrokerResourceMediator::new(browser.loader_arc());
     let outcome = pool.render_tab(
         tab_id,
         &ctx,
-        None,
-        &html,
+        Some(&mediator),
+        html,
         "",
         width as u32,
         height as u32,

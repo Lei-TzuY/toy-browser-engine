@@ -124,6 +124,35 @@ impl Resource {
     }
 }
 
+/// Metadata for an element-initiated subresource request. The Renderer
+/// supplies web-facing attributes only; the Broker remains authoritative for
+/// origins, credentials, cookies, redirects and transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubresourceRequest {
+    pub url: Url,
+    pub destination: String,
+    pub mode: String,
+    pub integrity: Option<String>,
+    pub extra_headers: Vec<(String, String)>,
+}
+
+impl SubresourceRequest {
+    pub fn new(
+        url: Url,
+        destination: impl Into<String>,
+        mode: impl Into<String>,
+        integrity: Option<String>,
+    ) -> Self {
+        Self {
+            url,
+            destination: destination.into(),
+            mode: mode.into(),
+            integrity,
+            extra_headers: Vec::new(),
+        }
+    }
+}
+
 /// Fetches bytes for a URL.
 ///
 /// `Send + Sync` is not decoration: it is what lets a blocking loader be moved
@@ -131,6 +160,24 @@ impl Resource {
 /// single-threaded — a DOM node, a promise — from being smuggled along with it.
 pub trait ResourceLoader: Send + Sync {
     fn load(&self, url: &Url) -> Result<Resource, LoadError>;
+
+    /// Load an element-initiated subresource while preserving its request
+    /// destination, CORS mode and integrity metadata. Existing loaders inherit
+    /// the legacy URL-only behavior; the confined Renderer overrides this to
+    /// send the request through Broker IPC.
+    fn load_subresource(&self, request: &SubresourceRequest) -> Result<Resource, LoadError> {
+        self.load(&request.url)
+    }
+
+    /// File subresources still go through the Broker so it can enforce the
+    /// canonical opened-file boundary. This default preserves legacy loaders.
+    fn load_subresource_within(
+        &self,
+        request: &SubresourceRequest,
+        root: &Url,
+    ) -> Result<Resource, LoadError> {
+        self.load_within(&request.url, root)
+    }
 
     /// Load one document-like resource while retaining response metadata when
     /// the source can provide it.

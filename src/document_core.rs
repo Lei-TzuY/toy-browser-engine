@@ -27,7 +27,8 @@ use crate::image::{ImageCache, RasterImage};
 use crate::input::{FocusDirection, Key, KeyEvent};
 use crate::layout::{layout_tree_with, LayoutBox};
 use crate::net::{
-    LoadError, NetworkBackend, OfflineNetwork, Requester, ResourceLoader, SubresourceLoader, Url,
+    LoadError, NetworkBackend, OfflineNetwork, Requester, ResourceLoader, SubresourceLoader,
+    SubresourceRequest, Url,
 };
 use crate::paint::{paint_with_scroll, Canvas};
 use crate::script::interp::{EventInit, EventOutcome, JsValue, PendingAction};
@@ -283,6 +284,19 @@ impl Document {
         storage: Option<crate::script::interp::StorageRef>,
         site: Option<&Url>,
     ) -> Document {
+        Document::from_html_in_site_with_quiet_console(html, url, loader, storage, site, false)
+    }
+
+    /// Build a document while optionally suppressing JavaScript console output.
+    /// Confined Renderer workers reserve stdout exclusively for framed IPC.
+    pub fn from_html_in_site_with_quiet_console(
+        html: &str,
+        url: &Url,
+        loader: &dyn ResourceLoader,
+        storage: Option<crate::script::interp::StorageRef>,
+        site: Option<&Url>,
+        quiet_console: bool,
+    ) -> Document {
         let mut dom = crate::html::parse_html(html);
         let base_url = base_url_of(&dom, url);
         let requester = Requester::new(url, site);
@@ -305,6 +319,7 @@ impl Document {
             &subresources,
             &mut diagnostics,
             storage,
+            quiet_console,
         );
 
         let mut document = Document {
@@ -337,23 +352,38 @@ impl Document {
     pub fn refresh_images(&mut self, loader: &dyn ResourceLoader) {
         let loader = SubresourceLoader::new(loader, &self.requester);
         for source in image_sources(&self.dom) {
-            let Ok(url) = self.base_url.join(&source) else {
+            let Ok(url) = self.base_url.join(&source.src) else {
                 self.diagnostics.push(Diagnostic {
-                    url: source.clone(),
+                    url: source.src.clone(),
                     message: "could not resolve image URL".into(),
                 });
                 continue;
             };
-            if self.images.get(&url).is_some() || self.images.error(&url).is_some() {
+            let request = SubresourceRequest::new(
+                url.clone(),
+                "image",
+                crossorigin_fetch_mode(source.crossorigin.as_deref()),
+                source.integrity.clone(),
+            );
+            if self.images.get_subresource(&request).is_some()
+                || self.images.error_subresource(&request).is_some()
+            {
                 continue;
             }
-            if let Err(message) = self.images.fetch(&url, &loader) {
+            if let Err(message) = self.images.fetch_subresource(&request, &loader) {
                 self.diagnostics.push(Diagnostic {
                     url: url.to_string(),
                     message,
                 });
             }
         }
+    }
+
+    /// Append trusted embedder CSS after document stylesheets.
+    pub fn append_stylesheet_text(&mut self, css: &str) {
+        let parsed = parse_css(css);
+        self.stylesheet.rules.extend(parsed.rules);
+        self.stylesheet.keyframes.extend(parsed.keyframes);
     }
 
     /// Resolve a reference (an `href`, `src`, …) against this document's base.
@@ -365,7 +395,13 @@ impl Document {
     fn image_for(&self, element: &ElementData) -> Option<Rc<RasterImage>> {
         let source = element.get_attr("src")?;
         let url = self.base_url.join(source).ok()?;
-        self.images.get(&url)
+        let request = SubresourceRequest::new(
+            url,
+            "image",
+            crossorigin_fetch_mode(element.get_attr("crossorigin")),
+            element.get_attr("integrity").map(str::to_string),
+        );
+        self.images.get_subresource(&request)
     }
 
     /// Style the DOM for a viewport width and pointer state.
@@ -1306,6 +1342,15 @@ fn base_url_of(dom: &Node, document_url: &Url) -> Url {
         .unwrap_or_else(|| document_url.clone())
 }
 
+/// Translate an HTML CORS settings attribute into the Broker's mode vocabulary.
+fn crossorigin_fetch_mode(crossorigin: Option<&str>) -> &'static str {
+    match crate::cors_settings::parse_cors_settings_attribute(crossorigin) {
+        None => "no-cors",
+        Some(crate::cors_settings::CorsSettingsAttribute::Anonymous) => "cors",
+        Some(crate::cors_settings::CorsSettingsAttribute::UseCredentials) => "cors-credentials",
+    }
+}
+
 /// Author stylesheets in document order, under the UA defaults.
 fn collect_stylesheet(
     dom: &Node,
@@ -1322,7 +1367,11 @@ fn collect_stylesheet(
                 stylesheet.rules.extend(parsed.rules);
                 stylesheet.keyframes.extend(parsed.keyframes);
             }
-            StyleSource::Link(href) => {
+            StyleSource::Link {
+                href,
+                crossorigin,
+                integrity,
+            } => {
                 let Ok(url) = base_url.join(&href) else {
                     diagnostics.push(Diagnostic {
                         url: href.clone(),
@@ -1330,7 +1379,13 @@ fn collect_stylesheet(
                     });
                     continue;
                 };
-                match loader.load(&url) {
+                let request = SubresourceRequest::new(
+                    url.clone(),
+                    "style",
+                    crossorigin_fetch_mode(crossorigin.as_deref()),
+                    integrity,
+                );
+                match loader.load_subresource(&request) {
                     Ok(resource) => {
                         let parsed = parse_css(&resource.text());
                         stylesheet.rules.extend(parsed.rules);
@@ -1349,7 +1404,11 @@ fn collect_stylesheet(
 
 enum StyleSource {
     Inline(String),
-    Link(String),
+    Link {
+        href: String,
+        crossorigin: Option<String>,
+        integrity: Option<String>,
+    },
 }
 
 /// `<style>` blocks and `<link rel=stylesheet>` hrefs, in document order.
@@ -1381,7 +1440,11 @@ fn style_sources(dom: &Node) -> Vec<StyleSource> {
                     // `rel` may list several tokens, e.g. "alternate stylesheet".
                     if rel.split_whitespace().any(|token| token == "stylesheet") {
                         if let Some(href) = element.get_attr("href") {
-                            out.push(StyleSource::Link(href.to_string()));
+                            out.push(StyleSource::Link {
+                                href: href.to_string(),
+                                crossorigin: element.get_attr("crossorigin").map(str::to_string),
+                                integrity: element.get_attr("integrity").map(str::to_string),
+                            });
                         }
                     }
                     return;
@@ -1407,11 +1470,13 @@ fn run_scripts(
     loader: &dyn ResourceLoader,
     diagnostics: &mut Vec<Diagnostic>,
     storage: Option<crate::script::interp::StorageRef>,
+    quiet_console: bool,
 ) -> JsRuntime {
     // Sources are collected before execution: a script may restructure the DOM
     // underneath us, and the document-order list is fixed at parse time.
     let sources = script_sources(dom);
     let mut runtime = JsRuntime::for_document(document_url.clone(), base_url.clone());
+    runtime.set_quiet(quiet_console);
     runtime.referrer_source = Some(document_url.clone());
     runtime.referrer_policy = referrer_policy;
     if let Some(s) = storage {
@@ -1421,7 +1486,11 @@ fn run_scripts(
     for source in sources {
         match source {
             ScriptSource::Inline(code) => runtime.run_script(dom, &code),
-            ScriptSource::External(src) => {
+            ScriptSource::External {
+                src,
+                crossorigin,
+                integrity,
+            } => {
                 let Ok(url) = base_url.join(&src) else {
                     diagnostics.push(Diagnostic {
                         url: src.clone(),
@@ -1429,7 +1498,13 @@ fn run_scripts(
                     });
                     continue;
                 };
-                match loader.load(&url) {
+                let request = SubresourceRequest::new(
+                    url.clone(),
+                    "script",
+                    crossorigin_fetch_mode(crossorigin.as_deref()),
+                    integrity,
+                );
+                match loader.load_subresource(&request) {
                     Ok(resource) => runtime.run_script(dom, &resource.text()),
                     Err(error) => diagnostics.push(Diagnostic {
                         url: url.to_string(),
@@ -1444,7 +1519,11 @@ fn run_scripts(
 
 enum ScriptSource {
     Inline(String),
-    External(String),
+    External {
+        src: String,
+        crossorigin: Option<String>,
+        integrity: Option<String>,
+    },
 }
 
 fn script_sources(dom: &Node) -> Vec<ScriptSource> {
@@ -1458,7 +1537,11 @@ fn script_sources(dom: &Node) -> Vec<ScriptSource> {
                 match element.get_attr("src") {
                     // `src` wins: the element's contents are ignored, as in HTML.
                     Some(src) if !src.trim().is_empty() => {
-                        out.push(ScriptSource::External(src.to_string()))
+                        out.push(ScriptSource::External {
+                            src: src.to_string(),
+                            crossorigin: element.get_attr("crossorigin").map(str::to_string),
+                            integrity: element.get_attr("integrity").map(str::to_string),
+                        })
                     }
                     _ => {
                         let code: String = node
@@ -1504,18 +1587,29 @@ fn seed_textarea_values(dom: &mut Node) {
     walk(dom);
 }
 
-/// Every `<img src>` value in the tree, in document order.
-fn image_sources(dom: &Node) -> Vec<String> {
+/// One image element's URL and request policy, in document order.
+#[derive(Debug, Clone)]
+struct ImageSource {
+    src: String,
+    crossorigin: Option<String>,
+    integrity: Option<String>,
+}
+
+fn image_sources(dom: &Node) -> Vec<ImageSource> {
     let mut out = Vec::new();
     walk(dom, &mut out);
     return out;
 
-    fn walk(node: &Node, out: &mut Vec<String>) {
+    fn walk(node: &Node, out: &mut Vec<ImageSource>) {
         if let NodeType::Element(element) = &node.node_type {
             if element.tag_name == "img" {
                 if let Some(src) = element.get_attr("src") {
                     if !src.trim().is_empty() {
-                        out.push(src.to_string());
+                        out.push(ImageSource {
+                            src: src.to_string(),
+                            crossorigin: element.get_attr("crossorigin").map(str::to_string),
+                            integrity: element.get_attr("integrity").map(str::to_string),
+                        });
                     }
                 }
             }

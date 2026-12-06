@@ -5,9 +5,11 @@ controlled HTML/CSS/JavaScript, runs an inspectable interpreter and event loop,
 lays out a document, paints pixels, and offers an experimental multi-tab window.
 
 **Use trusted demos and controlled fixtures. This is not a production browser or
-an endorsement for browsing arbitrary websites.** The process is not protected
-by a verified renderer/OS sandbox. Passing Rust tests does not certify security
-or compatibility with Chrome, Edge, Brave, Firefox, or real-world web apps.
+an endorsement for browsing arbitrary websites.** The default `main` / `--window` path is not protected by a verified renderer/OS
+sandbox. A separate M3 draft adds an experimental headless confined-renderer path,
+but it is not the default Browser path and does not authorize arbitrary websites.
+Passing Rust tests does not certify security or compatibility with Chrome, Edge,
+Brave, Firefox, or real-world web apps.
 
 The long-term ambition is a credible independent browser. The current milestone
 is a useful open-source engine, technical demonstration and research platform;
@@ -95,12 +97,15 @@ still require platform-specific validation; the patch is not a general IME fix.
 
 ## Architecture
 
-`ResourceLoader` supplies bytes to HTML/CSS/script/image loading. The engine
-builds a DOM and style tree, computes layout, creates a display list and paints
-PPM pixels or a minifb window. `Browser` owns navigation/history; a tab adds its
-own toolbar and scroll state. Bootstrap loading is synchronous. Later Fetch
-requests use a worker-backed network and settle promises through the browser
-loop; this is not process isolation.
+`ResourceLoader` supplies bytes to HTML/CSS/script/image loading. The default
+`Browser::open` / `--window` path builds and executes its Document in the Broker
+process. The M3 draft's explicit headless `--sandboxed-renderer` path instead
+fetches top-level bytes in the Broker, then moves initial HTML parsing, DOM,
+inline/external scripts, linked stylesheets, `img src` loading, layout and paint
+into an OS-confined Renderer worker. CSS/script/image requests return through
+Broker mediation. This headless path is experimental: JavaScript Fetch/XHR,
+cookie/localStorage bridges, dynamic page-input events and interactive
+`--window` rendering are not yet migrated. It is not process-wide site isolation.
 
 A browser turn routes input, settles network completions, starts queued requests,
 runs timers and animation frames, and drains microtasks at checkpoints. Tests
@@ -122,6 +127,8 @@ browser_engine [options] [<url-or-file> [<out.ppm>]]
   --dump-html     serialize DOM
   --dump-css      active stylesheets
   --benchmark     pipeline stress/timing experiment
+  --sandboxed-renderer
+                  experimental headless confined Renderer (not --window)
   --help          full command help
 ```
 
@@ -131,12 +138,15 @@ not comparisons against commercial browsers.
 
 ## Known limitations and security assumptions
 
-- The application and renderer share one process (`main` Trusted-Content Research
-  Preview). No verified OS/renderer sandbox, site isolation or safe
-  arbitrary-content boundary is provided (**Untrusted-Web HOLD** and
-  **Production HOLD** remain active; OS sandbox work is tracked in Issue #293).
-  Local navigation can access files available to the user account; script
-  file-containment tests do not replace OS isolation.
+- The default application and interactive renderer share one process (`main`
+  Trusted-Content Research Preview). The M3 draft headless `--sandboxed-renderer`
+  path confines initial document parsing/JS/CSS/image rendering and mediates
+  subresources, but it is not wired into `--window`; that combination fails
+  closed. No complete site isolation or safe arbitrary-content boundary is
+  provided (**Untrusted-Web HOLD** and **Production HOLD** remain active; OS
+  sandbox work is tracked in Issue #293). Local navigation can access files
+  available to the user account; script file-containment tests do not replace
+  OS isolation.
 - JavaScript, CSS, DOM and URL handling are incomplete. Modules, async/await,
   WebSocket/XMLHttpRequest, service workers and many modern Web APIs are not
   compatibility targets. Existing APIs may implement only a subset of a standard.

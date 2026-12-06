@@ -36,7 +36,7 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use super::fetch::Origin;
-use super::{FetchRequest, FetchResponse, LoadError, Resource, ResourceLoader, Url};
+use super::{FetchRequest, FetchResponse, LoadError, Resource, ResourceLoader, SubresourceRequest, Url};
 
 /// Conservative active/passive mixed-content boundary. The committed page URL,
 /// never <base href> or a Referrer header, owns the security context.
@@ -138,10 +138,21 @@ impl<'a> SubresourceLoader<'a> {
 
 impl ResourceLoader for SubresourceLoader<'_> {
     fn load(&self, url: &Url) -> Result<Resource, LoadError> {
-        self.requester.authorize(url)?;
+        self.load_subresource(&SubresourceRequest::new(
+            url.clone(),
+            "empty",
+            "no-cors",
+            None,
+        ))
+    }
+
+    fn load_subresource(&self, request: &SubresourceRequest) -> Result<Resource, LoadError> {
+        self.requester.authorize(&request.url)?;
         match self.requester.local_root() {
-            Some(root) if url.scheme() == "file" => self.loader.load_within(url, root),
-            _ => self.loader.load(url),
+            Some(root) if request.url.scheme() == "file" => {
+                self.loader.load_subresource_within(request, root)
+            }
+            _ => self.loader.load_subresource(request),
         }
     }
 

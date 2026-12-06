@@ -100,7 +100,11 @@ fn run_scripts_with_session_state(
     for source in sources {
         match source {
             ScriptSource::Inline(code) => runtime.run_script(dom, &code),
-            ScriptSource::External(src) => {
+            ScriptSource::External {
+                src,
+                crossorigin,
+                integrity,
+            } => {
                 let Ok(url) = base_url.join(&src) else {
                     diagnostics.push(Diagnostic {
                         url: src.clone(),
@@ -108,7 +112,13 @@ fn run_scripts_with_session_state(
                     });
                     continue;
                 };
-                match loader.load(&url) {
+                let request = SubresourceRequest::new(
+                    url.clone(),
+                    "script",
+                    crossorigin_fetch_mode(crossorigin.as_deref()),
+                    integrity,
+                );
+                match loader.load_subresource(&request) {
                     Ok(resource) => runtime.run_script(dom, &resource.text()),
                     Err(error) => diagnostics.push(Diagnostic {
                         url: url.to_string(),

@@ -30,21 +30,33 @@ pub fn validate_subresource_cors_response(
     crossorigin: Option<&str>,
     response: &FetchResponse,
 ) -> Result<(), FetchError> {
+    let Some(source) = source else {
+        if parse_cors_settings_attribute(crossorigin).is_none() {
+            return Ok(());
+        }
+        return Err(cors_blocked("CORS-enabled subresource has no request origin"));
+    };
+    let source_origin = Origin::of(source);
+    validate_subresource_cors_response_with_origin(Some(&source_origin), crossorigin, response)
+}
+
+/// Validate against the origin sent on this redirect hop. None is Fetch's
+/// opaque/tainted origin and serializes as the literal null token.
+pub fn validate_subresource_cors_response_with_origin(
+    source_origin: Option<&Origin>,
+    crossorigin: Option<&str>,
+    response: &FetchResponse,
+) -> Result<(), FetchError> {
     let Some(setting) = parse_cors_settings_attribute(crossorigin) else {
         return Ok(());
     };
-
-    let Some(source) = source else {
-        return Err(cors_blocked("CORS-enabled subresource has no request origin"));
-    };
-
-    if Origin::of(source) == Origin::of(&response.url) {
+    if source_origin.is_some_and(|source| *source == Origin::of(&response.url)) {
         return Ok(());
     }
-
-    let serialized_origin = Origin::of(source).header_value();
+    let serialized_origin = source_origin
+        .map(Origin::header_value)
+        .unwrap_or_else(|| "null".to_string());
     let allow_origin = response.headers.get("access-control-allow-origin");
-
     match setting {
         CorsSettingsAttribute::Anonymous => {
             if matches!(allow_origin.as_deref(), Some("*"))
@@ -52,7 +64,7 @@ pub fn validate_subresource_cors_response(
             {
                 Ok(())
             } else {
-                Err(cors_blocked("cross-origin response did not allow the document origin"))
+                Err(cors_blocked("cross-origin response did not allow the request origin"))
             }
         }
         CorsSettingsAttribute::UseCredentials => {
@@ -61,13 +73,11 @@ pub fn validate_subresource_cors_response(
                     "credentialed CORS requires an exact Access-Control-Allow-Origin value",
                 ));
             }
-
             if response.headers.get("access-control-allow-credentials").as_deref() != Some("true") {
                 return Err(cors_blocked(
                     "credentialed CORS requires Access-Control-Allow-Credentials: true",
                 ));
             }
-
             Ok(())
         }
     }
@@ -193,5 +203,65 @@ mod tests {
             &response,
         )
         .is_err());
+    }
+
+    #[test]
+    fn tainted_redirect_origin_requires_null_acao() {
+        let mut response = response("https://cdn.test/final.js");
+        response.headers.insert_raw("access-control-allow-origin", "null");
+        assert!(validate_subresource_cors_response_with_origin(
+            None,
+            Some("anonymous"),
+            &response,
+        )
+        .is_ok());
+
+        response
+            .headers
+            .insert_raw("access-control-allow-origin", "https://page.test");
+        assert!(validate_subresource_cors_response_with_origin(
+            None,
+            Some("anonymous"),
+            &response,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn tainted_credentialed_redirect_requires_null_and_credentials_true() {
+        let mut response = response("https://cdn.test/final.js");
+        response.headers.insert_raw("access-control-allow-origin", "null");
+        response
+            .headers
+            .insert_raw("access-control-allow-credentials", "true");
+        assert!(validate_subresource_cors_response_with_origin(
+            None,
+            Some("use-credentials"),
+            &response,
+        )
+        .is_ok());
+
+        response
+            .headers
+            .insert_raw("access-control-allow-origin", "*");
+        assert!(validate_subresource_cors_response_with_origin(
+            None,
+            Some("use-credentials"),
+            &response,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn local_origin_serializes_null_for_cross_origin_cors() {
+        let source = Origin::of(&url("demo:///index.html"));
+        let mut response = response("https://cdn.test/image.png");
+        response.headers.insert_raw("access-control-allow-origin", "null");
+        assert!(validate_subresource_cors_response_with_origin(
+            Some(&source),
+            Some("anonymous"),
+            &response,
+        )
+        .is_ok());
     }
 }
