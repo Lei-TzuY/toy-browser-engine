@@ -46,14 +46,20 @@ These are bounded implementations, not declarations of complete standards suppor
 | JavaScript/DOM/event loop | In-process interpreter, live DOM, events, timers, promises and microtask checkpoints; deterministic tests in [tests/](tests/). No full ECMAScript/DOM certification or JIT. |
 | Browser session/network | Verified TLS, mixed-content checks, cookies, HSTS, referrer policy and browser-owned redirect/CORS handling have loopback and Browser-level tests. See [HTTPS](tests/https.rs), [session network](tests/session_network.rs), [mixed content](tests/mixed_content.rs). |
 | Fetch | Request/response guards, forbidden script headers, simple CORS and preflight, redirect modes, body cloning and integrity checks have targeted tests. [Real sockets](tests/network.rs), [request guards](tests/fetch_request_headers_guard.rs), [method overrides](tests/fetch_method_override_header_guard.rs), [redirect security](tests/http_redirect_security.rs). |
-| Forms | GET and URL-encoded POST, select state, validation and submitter overrides have Browser tests. [POST](tests/form_post.rs), [validation](tests/form_validation.rs), [submitter](tests/form_submitter_browser.rs). This is not a complete native form-control UI. |
-| Tabs and keyboard | Per-tab document/history/scroll/address/session state. [X11 window suite](tests/gui/tabs_window.py), [shortcut routing](tests/gui/shortcut_routing.py), [native Windows smoke](tests/gui/windows_smoke.py). |
+| Forms | GET and URL-encoded POST, collapsed single `<select>` state/events, validation and submitter overrides have Browser tests. [POST](tests/form_post.rs), [validation](tests/form_validation.rs), [submitter](tests/form_submitter_browser.rs). Popup menus and full native form controls remain incomplete. |
+| Tabs, keyboard & usability | Per-tab document/history/scroll/address/session state, Win32 `CF_UNICODETEXT` clipboard, password masking, multi-script fallback font chain, and E1–E4 input correctness. [X11 window suite](tests/gui/tabs_window.py), [shortcut routing](tests/gui/shortcut_routing.py), [Windows native usability](tests/gui/usability/windows_usability.py), [Windows clipboard CI](tests/gui/usability/windows_clipboard_ci.py). |
 | Experimental policy components | HTTP cache/revalidation, Fetch Metadata, Integrity-Policy/Reporting and COEP/CORP contain tested components. API presence alone does not establish complete default-Browser wiring. Full browser caching and site isolation are not release guarantees. |
 
-At baseline `181f4a10287701e3615c4406f7acd24c0efe5ed4`, clean locked tests passed:
-**1,893 on Linux and 1,888 on native Windows**. Platform-conditional tests differ.
-Exact candidate build, GUI, archive and CI receipts accompany the release-candidate
-PR and release assets; counts are tied to a commit, not a permanent project promise.
+### M2 Trusted-Content Research Preview Status (Option A Closure)
+
+- **Merged Integration State (`0f6968c3e572c1de91fd13deac8c8b7f7ab3888c`):** PR #290 (`e6d85ee`) and PR #291 (`0f6968c`) are merged into `main` (immutable `v0.1.0` release tag `a065c9d3f37ac573e937b4606a4ee3007016b0b2` remains untouched). On CI run [`47612301630`](https://github.com/Lei-TzuY/toy-browser-engine/actions/runs/47612301630) (4/4 jobs `success`), clean locked suites passed: **1,933 Rust tests on Ubuntu**, **1,929 Rust tests on native Windows**, **52/52 X11 tabs**, **62/62 X11 shortcut routing comparisons**, **24/24 hosted Windows native GUI scenarios**, and **Windows `CF_UNICODETEXT` Copy/Cut/Paste** (`24 PASS / 1 PARTIAL U11 / 1 BLOCKED U24` on minimal X11).
+- **Explicit Active HOLDs & Positioning:**
+  - Positioned strictly as a **Trusted-Content Research Preview** (local fixtures / trusted demos only).
+  - **Untrusted-Web HOLD (`HOLD`):** Do **NOT** browse arbitrary untrusted public websites. `main` runs single-process without an OS-enforced renderer sandbox (`scope.rs` is cooperative in-process checks only). OS-confined multi-process renderer architecture is tracked in [Issue #293](https://github.com/Lei-TzuY/toy-browser-engine/issues/293).
+  - **Production HOLD (`HOLD`):** Not certified for production use, persistence, or real-world web compatibility.
+  - **U24 Real Microsoft Bopomofo IME (`BLOCKED / NOT_TESTED`):** Live OS Chinese (`zh-TW`) IME composition has **NOT** passed real acceptance on an interactive Windows 11 desktop or hosted Server 2025 CI (which lacked `zh-TW` FoD and dictionaries) and is tracked independently in [Issue #292](https://github.com/Lei-TzuY/toy-browser-engine/issues/292).
+
+*(Historical v0.1.0 baseline `181f4a10287701e3615c4406f7acd24c0efe5ed4` passed 1,893 tests on Linux and 1,888 on native Windows; counts are tied to exact commit SHAs, not permanent promises.)*
 
 `cargo fmt --check` and Clippy have inherited formatting/warning debt. Do not
 interpret an old zero-warning/731-test claim as current evidence. The M1 work
@@ -125,17 +131,20 @@ not comparisons against commercial browsers.
 
 ## Known limitations and security assumptions
 
-- The application and renderer share one process. No verified OS/renderer sandbox,
-  site isolation or safe arbitrary-content boundary is provided. Local navigation
-  can access files available to the user account; script file-containment tests
-  do not replace OS isolation.
+- The application and renderer share one process (`main` Trusted-Content Research
+  Preview). No verified OS/renderer sandbox, site isolation or safe
+  arbitrary-content boundary is provided (**Untrusted-Web HOLD** and
+  **Production HOLD** remain active; OS sandbox work is tracked in Issue #293).
+  Local navigation can access files available to the user account; script
+  file-containment tests do not replace OS isolation.
 - JavaScript, CSS, DOM and URL handling are incomplete. Modules, async/await,
   WebSocket/XMLHttpRequest, service workers and many modern Web APIs are not
   compatibility targets. Existing APIs may implement only a subset of a standard.
-- IME composition, selection, clipboard, undo and bidirectional editing are
-  incomplete. Native Windows smoke requires a controlled US English layout;
-  the host's Microsoft Bopomofo mode did not deliver the tested Latin address
-  sequence. No working Chinese/Japanese/Korean IME workflow is promised.
+- While Windows `CF_UNICODETEXT` Copy/Cut/Paste and address/input selection have
+  synthetic fixture tests, real OS IME composition, undo and bidirectional
+  editing remain incomplete. U24 Microsoft Bopomofo (`zh-TW`) IME is
+  `BLOCKED / NOT_TESTED` (tracked in Issue #292); no working
+  Chinese/Japanese/Korean IME workflow is promised.
 - Live Wayland GUI, macOS GUI, accessibility, high-DPI/multi-monitor behavior and
   broad keyboard-layout compatibility are not release-verified. X11 GUI and
   Windows synthetic keyboard fixtures are narrower evidence than real-user coverage.
