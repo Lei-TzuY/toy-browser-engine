@@ -28,6 +28,7 @@ path = "src/lib.rs"
 # is written from scratch, but format codecs (like font rasterizers) are
 # delegated to focused, pure-Rust libraries.
 fontdue = "0.9.3"
+getrandom = "0.2.17"
 minifb = "0.28.0"
 png = "0.18.1"
 # Default features pull in rayon; a toy engine decodes one small image at a

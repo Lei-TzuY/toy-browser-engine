@@ -62,7 +62,8 @@ Options:
                   render pages in a confined Worker; --window routes page
                   keyboard, IME, click and scroll events through Renderer IPC.
                   URL-encoded GET/POST form submission is Broker-mediated.
-                  Clipboard mediation and full pointer/drag events remain unsupported.
+                  Clipboard mediation supports focused input/textarea controls in --window mode.
+                  Native OS clipboard is Windows-only; full pointer/drag events remain unsupported.
   --quiet         skip the DOM and layout tree dumps
   --help          show this message";
 
@@ -839,9 +840,10 @@ fn dispatch_sandboxed_input(
     event: RendererInputEvent,
     width: usize,
     height: usize,
+    clipboard: &mut dyn clipboard::Clipboard,
 ) -> Result<TabInputOutcome, String> {
     let (ctx, mediator) = sandboxed_tab_context(tab);
-    pool.dispatch_input_event_with_action(
+    pool.dispatch_input_event_with_action_and_clipboard(
         tab.id,
         &ctx,
         Some(&mediator),
@@ -849,6 +851,7 @@ fn dispatch_sandboxed_input(
         width as u32,
         height as u32,
         true,
+        clipboard,
     )
 }
 
@@ -1116,7 +1119,8 @@ fn run_window(
                 }
 
                 for event in events {
-                    match dispatch_sandboxed_input(pool, tab, event, width, height) {
+                    match dispatch_sandboxed_input(pool, tab, event, width, height, &mut clipboard)
+                    {
                         Ok(TabInputOutcome::Rendered(rendered)) => {
                             sandbox_frames.insert(
                                 tab_id,
@@ -1265,6 +1269,7 @@ fn run_window(
                         RendererInputEvent::Scroll { delta_y: 0 },
                         width,
                         height,
+                        &mut clipboard,
                     ) {
                         Ok(TabInputOutcome::Rendered(outcome)) => {
                             Ok(rgba_to_u32_pixels(&outcome.rgba_pixels))

@@ -2,7 +2,7 @@
 //! process and confined Renderer worker processes.
 //!
 //! Security invariants enforced at deserialization time:
-//! - Explicit magic (`TBIP`) and protocol version check (currently `4`).
+//! - Explicit magic (`TBIP`) and protocol version check (currently `6`).
 //! - Separate control-frame (`4 MiB`) and framebuffer (`16 MiB`) size caps
 //!   validated *before* buffer allocation.
 //! - `checked_mul` verification of viewport dimensions against `rgba_pixels.len()`.
@@ -23,7 +23,7 @@ use crate::forms::SubmissionMethod;
 /// Magic header identifying every Toy Browser IPC frame.
 pub const IPC_MAGIC: [u8; 4] = *b"TBIP";
 /// Current wire format version.
-pub const IPC_PROTOCOL_VERSION: u16 = 4;
+pub const IPC_PROTOCOL_VERSION: u16 = 6;
 /// Frame header length: `magic(4) + version(2) + msg_type(2) + payload_len(4)`.
 pub const IPC_HEADER_BYTES: usize = 12;
 
@@ -47,6 +47,8 @@ pub const MAX_IPC_FORM_ENTRIES: usize = 256;
 pub const MAX_IPC_FORM_FIELD_BYTES: usize = 16 * 1024;
 /// Maximum combined form field bytes carried by IPC.
 pub const MAX_IPC_FORM_DATA_BYTES: usize = 256 * 1024;
+/// Maximum UTF-8 bytes copied through the Broker/Renderer clipboard bridge.
+pub const MAX_IPC_CLIPBOARD_TEXT_BYTES: usize = 256 * 1024;
 /// Maximum extra headers per subresource request.
 pub const MAX_IPC_HEADER_COUNT: usize = 32;
 /// Maximum total size allowed on wire for `MSG_RENDER_RESULT` (pixels + metadata).
@@ -62,6 +64,7 @@ pub const MSG_SUBRESOURCE_RESPONSE: u16 = 0x0003;
 pub const MSG_SUBRESOURCE_DENIED: u16 = 0x0004;
 pub const MSG_SHUTDOWN: u16 = 0x0005;
 pub const MSG_DISPATCH_INPUT: u16 = 0x0006;
+pub const MSG_CLIPBOARD_RESPONSE: u16 = 0x0007;
 
 pub const MSG_PONG: u16 = 0x0011;
 pub const MSG_REQUEST_SUBRESOURCE: u16 = 0x0012;
@@ -70,6 +73,7 @@ pub const MSG_ERROR: u16 = 0x0014;
 pub const MSG_SHUTDOWN_ACK: u16 = 0x0015;
 pub const MSG_NAVIGATION_REQUEST: u16 = 0x0016;
 pub const MSG_FORM_SUBMISSION: u16 = 0x0017;
+pub const MSG_CLIPBOARD_REQUEST: u16 = 0x0018;
 
 /// First reserved over-privileged opcode (always rejected by Broker).
 pub const MSG_PRIVILEGED_MIN: u16 = 0xFF00;
@@ -105,6 +109,7 @@ pub enum IpcError {
     TooManyFormEntries(usize),
     FormDataTooLarge(usize),
     InvalidSubmissionMethod(u8),
+    InvalidClipboardMessage(String),
     InvalidInputEvent(String),
     TimedOut(Duration),
     BrokenPipe(String),
@@ -144,6 +149,9 @@ impl fmt::Display for IpcError {
             ),
             IpcError::InvalidSubmissionMethod(tag) => {
                 write!(f, "invalid IPC form method tag: {tag}")
+            }
+            IpcError::InvalidClipboardMessage(message) => {
+                write!(f, "invalid IPC clipboard message: {message}")
             }
             IpcError::InvalidInputEvent(message) => {
                 write!(f, "invalid Renderer input event: {message}")
@@ -205,6 +213,13 @@ pub enum RendererInputEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardOperation {
+    Copy,
+    Cut,
+    Paste,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrokerToRenderer {
     Ping {
@@ -225,6 +240,15 @@ pub enum BrokerToRenderer {
         width: u32,
         height: u32,
         return_pixels: bool,
+        /// One-dispatch CSPRNG capability; absent when this event cannot use clipboard.
+        gesture_token: Option<u128>,
+    },
+    ClipboardResponse {
+        tab_id: u64,
+        operation: ClipboardOperation,
+        gesture_token: u128,
+        accepted: bool,
+        text: Option<String>,
     },
     SubresourceResponse {
         request_id: u64,
@@ -267,6 +291,13 @@ pub enum RendererToBroker {
         method: SubmissionMethod,
         url: String,
         entries: Vec<(String, String)>,
+    },
+    ClipboardRequest {
+        tab_id: u64,
+        operation: ClipboardOperation,
+        /// Must echo the unpredictable token carried by this input dispatch.
+        gesture_token: u128,
+        text: Option<String>,
     },
     RenderResult {
         tab_id: u64,
@@ -437,6 +468,13 @@ impl<'a> ReaderCursor<'a> {
         Ok(u64::from_le_bytes([
             s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
         ]))
+    }
+
+    fn read_u128(&mut self) -> Result<u128, IpcError> {
+        let s = self.take(16)?;
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(s);
+        Ok(u128::from_le_bytes(bytes))
     }
 
     fn read_bytes(&mut self, max: usize) -> Result<Vec<u8>, IpcError> {
@@ -673,6 +711,7 @@ pub fn encode_broker_message(msg: &BrokerToRenderer) -> Result<(u16, Vec<u8>), I
             width,
             height,
             return_pixels,
+            gesture_token,
         } => {
             let _ = checked_rgba_len(*width, *height)?;
             out.extend_from_slice(&tab_id.to_le_bytes());
@@ -680,7 +719,55 @@ pub fn encode_broker_message(msg: &BrokerToRenderer) -> Result<(u16, Vec<u8>), I
             out.extend_from_slice(&width.to_le_bytes());
             out.extend_from_slice(&height.to_le_bytes());
             out.push(u8::from(*return_pixels));
+            match gesture_token {
+                Some(token) => {
+                    out.push(1);
+                    out.extend_from_slice(&token.to_le_bytes());
+                }
+                None => out.push(0),
+            }
             Ok((MSG_DISPATCH_INPUT, out))
+        }
+        BrokerToRenderer::ClipboardResponse {
+            tab_id,
+            operation,
+            gesture_token,
+            accepted,
+            text,
+        } => {
+            let valid_shape = match operation {
+                ClipboardOperation::Copy | ClipboardOperation::Cut => text.is_none(),
+                ClipboardOperation::Paste => *accepted == text.is_some(),
+            };
+            if !valid_shape {
+                return Err(IpcError::InvalidClipboardMessage(
+                    "response fields do not match operation".into(),
+                ));
+            }
+            if let Some(value) = text {
+                if value.len() > MAX_IPC_CLIPBOARD_TEXT_BYTES {
+                    return Err(IpcError::StringTooLong {
+                        len: value.len(),
+                        max: MAX_IPC_CLIPBOARD_TEXT_BYTES,
+                    });
+                }
+            }
+            out.extend_from_slice(&tab_id.to_le_bytes());
+            out.extend_from_slice(&gesture_token.to_le_bytes());
+            out.push(match operation {
+                ClipboardOperation::Copy => 0,
+                ClipboardOperation::Cut => 1,
+                ClipboardOperation::Paste => 2,
+            });
+            out.push(u8::from(*accepted));
+            match text {
+                Some(value) => {
+                    out.push(1);
+                    write_str(&mut out, value);
+                }
+                None => out.push(0),
+            }
+            Ok((MSG_CLIPBOARD_RESPONSE, out))
         }
         BrokerToRenderer::SubresourceResponse {
             request_id,
@@ -762,12 +849,70 @@ pub fn decode_broker_message(frame: &RawFrame) -> Result<BrokerToRenderer, IpcEr
                 1 => true,
                 _ => return Err(IpcError::TruncatedFrame("invalid boolean flag".into())),
             };
+            let gesture_token = match cur.read_u8()? {
+                0 => None,
+                1 => Some(cur.read_u128()?),
+                _ => {
+                    return Err(IpcError::InvalidClipboardMessage(
+                        "invalid gesture token option tag".into(),
+                    ))
+                }
+            };
             BrokerToRenderer::DispatchInput {
                 tab_id,
                 event,
                 width,
                 height,
                 return_pixels,
+                gesture_token,
+            }
+        }
+        MSG_CLIPBOARD_RESPONSE => {
+            let tab_id = cur.read_u64()?;
+            let gesture_token = cur.read_u128()?;
+            let operation = match cur.read_u8()? {
+                0 => ClipboardOperation::Copy,
+                1 => ClipboardOperation::Cut,
+                2 => ClipboardOperation::Paste,
+                tag => {
+                    return Err(IpcError::InvalidClipboardMessage(format!(
+                        "unknown operation tag {tag}"
+                    )))
+                }
+            };
+            let accepted = match cur.read_u8()? {
+                0 => false,
+                1 => true,
+                _ => {
+                    return Err(IpcError::InvalidClipboardMessage(
+                        "invalid accepted flag".into(),
+                    ))
+                }
+            };
+            let text = match cur.read_u8()? {
+                0 => None,
+                1 => Some(cur.read_str(MAX_IPC_CLIPBOARD_TEXT_BYTES)?),
+                _ => {
+                    return Err(IpcError::InvalidClipboardMessage(
+                        "invalid text option tag".into(),
+                    ))
+                }
+            };
+            let valid_shape = match operation {
+                ClipboardOperation::Copy | ClipboardOperation::Cut => text.is_none(),
+                ClipboardOperation::Paste => accepted == text.is_some(),
+            };
+            if !valid_shape {
+                return Err(IpcError::InvalidClipboardMessage(
+                    "response fields do not match operation".into(),
+                ));
+            }
+            BrokerToRenderer::ClipboardResponse {
+                tab_id,
+                operation,
+                gesture_token,
+                accepted,
+                text,
             }
         }
         MSG_SUBRESOURCE_RESPONSE => {
@@ -881,6 +1026,45 @@ pub fn encode_renderer_message(msg: &RendererToBroker) -> Result<(u16, Vec<u8>),
                 }
             }
             Ok((MSG_NAVIGATION_REQUEST, out))
+        }
+        RendererToBroker::ClipboardRequest {
+            tab_id,
+            operation,
+            gesture_token,
+            text,
+        } => {
+            let valid_shape = match operation {
+                ClipboardOperation::Copy | ClipboardOperation::Cut => text.is_some(),
+                ClipboardOperation::Paste => text.is_none(),
+            };
+            if !valid_shape {
+                return Err(IpcError::InvalidClipboardMessage(
+                    "request fields do not match operation".into(),
+                ));
+            }
+            if let Some(value) = text {
+                if value.len() > MAX_IPC_CLIPBOARD_TEXT_BYTES {
+                    return Err(IpcError::StringTooLong {
+                        len: value.len(),
+                        max: MAX_IPC_CLIPBOARD_TEXT_BYTES,
+                    });
+                }
+            }
+            out.extend_from_slice(&tab_id.to_le_bytes());
+            out.extend_from_slice(&gesture_token.to_le_bytes());
+            out.push(match operation {
+                ClipboardOperation::Copy => 0,
+                ClipboardOperation::Cut => 1,
+                ClipboardOperation::Paste => 2,
+            });
+            match text {
+                Some(value) => {
+                    out.push(1);
+                    write_str(&mut out, value);
+                }
+                None => out.push(0),
+            }
+            Ok((MSG_CLIPBOARD_REQUEST, out))
         }
         RendererToBroker::FormSubmission {
             tab_id,
@@ -1039,6 +1223,44 @@ pub fn decode_renderer_message(frame: &RawFrame) -> Result<RendererToBroker, Ipc
                 rel,
             }
         }
+        MSG_CLIPBOARD_REQUEST => {
+            let tab_id = cur.read_u64()?;
+            let gesture_token = cur.read_u128()?;
+            let operation = match cur.read_u8()? {
+                0 => ClipboardOperation::Copy,
+                1 => ClipboardOperation::Cut,
+                2 => ClipboardOperation::Paste,
+                tag => {
+                    return Err(IpcError::InvalidClipboardMessage(format!(
+                        "unknown operation tag {tag}"
+                    )))
+                }
+            };
+            let text = match cur.read_u8()? {
+                0 => None,
+                1 => Some(cur.read_str(MAX_IPC_CLIPBOARD_TEXT_BYTES)?),
+                _ => {
+                    return Err(IpcError::InvalidClipboardMessage(
+                        "invalid text option tag".into(),
+                    ))
+                }
+            };
+            let valid_shape = match operation {
+                ClipboardOperation::Copy | ClipboardOperation::Cut => text.is_some(),
+                ClipboardOperation::Paste => text.is_none(),
+            };
+            if !valid_shape {
+                return Err(IpcError::InvalidClipboardMessage(
+                    "request fields do not match operation".into(),
+                ));
+            }
+            RendererToBroker::ClipboardRequest {
+                tab_id,
+                operation,
+                gesture_token,
+                text,
+            }
+        }
         MSG_FORM_SUBMISSION => {
             let tab_id = cur.read_u64()?;
             let method = match cur.read_u8()? {
@@ -1104,7 +1326,8 @@ pub fn decode_renderer_message(frame: &RawFrame) -> Result<RendererToBroker, Ipc
         | MSG_RENDER_DOCUMENT
         | MSG_SUBRESOURCE_RESPONSE
         | MSG_SUBRESOURCE_DENIED
-        | MSG_SHUTDOWN => return Err(IpcError::UnauthorizedMessage(frame.msg_type)),
+        | MSG_SHUTDOWN
+        | MSG_CLIPBOARD_RESPONSE => return Err(IpcError::UnauthorizedMessage(frame.msg_type)),
         other if other >= MSG_PRIVILEGED_MIN => return Err(IpcError::UnauthorizedMessage(other)),
         other => return Err(IpcError::UnknownMessageType(other)),
     };
@@ -1261,6 +1484,112 @@ mod tests {
     }
 
     #[test]
+    fn roundtrip_broker_mediated_clipboard_messages() {
+        let requests = [
+            RendererToBroker::ClipboardRequest {
+                tab_id: 7,
+                gesture_token: 0x123456789abcdef0011223344556677,
+                operation: ClipboardOperation::Copy,
+                text: Some("??? ??".into()),
+            },
+            RendererToBroker::ClipboardRequest {
+                tab_id: 7,
+                gesture_token: 0x123456789abcdef0011223344556677,
+                operation: ClipboardOperation::Cut,
+                text: Some("selected".into()),
+            },
+            RendererToBroker::ClipboardRequest {
+                tab_id: 7,
+                gesture_token: 0x123456789abcdef0011223344556677,
+                operation: ClipboardOperation::Paste,
+                text: None,
+            },
+        ];
+        for request in requests {
+            let (msg_type, payload) = encode_renderer_message(&request).unwrap();
+            assert_eq!(msg_type, MSG_CLIPBOARD_REQUEST);
+            assert_eq!(
+                decode_renderer_message(&RawFrame { msg_type, payload }).unwrap(),
+                request
+            );
+        }
+
+        let responses = [
+            BrokerToRenderer::ClipboardResponse {
+                tab_id: 7,
+                gesture_token: 0x123456789abcdef0011223344556677,
+                operation: ClipboardOperation::Copy,
+                accepted: true,
+                text: None,
+            },
+            BrokerToRenderer::ClipboardResponse {
+                tab_id: 7,
+                gesture_token: 0x123456789abcdef0011223344556677,
+                operation: ClipboardOperation::Cut,
+                accepted: false,
+                text: None,
+            },
+            BrokerToRenderer::ClipboardResponse {
+                tab_id: 7,
+                gesture_token: 0x123456789abcdef0011223344556677,
+                operation: ClipboardOperation::Paste,
+                accepted: true,
+                text: Some("???? ??".into()),
+            },
+            BrokerToRenderer::ClipboardResponse {
+                tab_id: 7,
+                gesture_token: 0x123456789abcdef0011223344556677,
+                operation: ClipboardOperation::Paste,
+                accepted: false,
+                text: None,
+            },
+        ];
+        for response in responses {
+            let (msg_type, payload) = encode_broker_message(&response).unwrap();
+            assert_eq!(msg_type, MSG_CLIPBOARD_RESPONSE);
+            assert_eq!(
+                decode_broker_message(&RawFrame { msg_type, payload }).unwrap(),
+                response
+            );
+        }
+    }
+
+    #[test]
+    fn clipboard_ipc_rejects_invalid_shapes_and_oversized_text() {
+        let invalid_request = RendererToBroker::ClipboardRequest {
+            tab_id: 7,
+            gesture_token: 0x123456789abcdef0011223344556677,
+            operation: ClipboardOperation::Paste,
+            text: Some("forged".into()),
+        };
+        assert!(matches!(
+            encode_renderer_message(&invalid_request),
+            Err(IpcError::InvalidClipboardMessage(_))
+        ));
+        let invalid_response = BrokerToRenderer::ClipboardResponse {
+            tab_id: 7,
+            gesture_token: 0x123456789abcdef0011223344556677,
+            operation: ClipboardOperation::Copy,
+            accepted: true,
+            text: Some("not allowed".into()),
+        };
+        assert!(matches!(
+            encode_broker_message(&invalid_response),
+            Err(IpcError::InvalidClipboardMessage(_))
+        ));
+        let oversized = RendererToBroker::ClipboardRequest {
+            tab_id: 7,
+            gesture_token: 0x123456789abcdef0011223344556677,
+            operation: ClipboardOperation::Copy,
+            text: Some("x".repeat(MAX_IPC_CLIPBOARD_TEXT_BYTES + 1)),
+        };
+        assert!(matches!(
+            encode_renderer_message(&oversized),
+            Err(IpcError::StringTooLong { .. })
+        ));
+    }
+
+    #[test]
     fn rejects_oversized_form_submission_before_encoding() {
         let form = RendererToBroker::FormSubmission {
             tab_id: 7,
@@ -1306,17 +1635,20 @@ mod tests {
         ];
 
         for event in events {
-            let message = BrokerToRenderer::DispatchInput {
-                tab_id: 7,
-                event,
-                width: 320,
-                height: 240,
-                return_pixels: true,
-            };
-            let (msg_type, payload) = encode_broker_message(&message).unwrap();
-            assert_eq!(msg_type, MSG_DISPATCH_INPUT);
-            let raw = RawFrame { msg_type, payload };
-            assert_eq!(decode_broker_message(&raw).unwrap(), message);
+            for gesture_token in [None, Some(0x123456789abcdef0011223344556677)] {
+                let message = BrokerToRenderer::DispatchInput {
+                    tab_id: 7,
+                    event: event.clone(),
+                    width: 320,
+                    height: 240,
+                    return_pixels: true,
+                    gesture_token,
+                };
+                let (msg_type, payload) = encode_broker_message(&message).unwrap();
+                assert_eq!(msg_type, MSG_DISPATCH_INPUT);
+                let raw = RawFrame { msg_type, payload };
+                assert_eq!(decode_broker_message(&raw).unwrap(), message);
+            }
         }
     }
 
@@ -1370,7 +1702,7 @@ mod tests {
         ));
 
         // Over-privileged opcode 0xFF01
-        let priv_op = [b'T', b'B', b'I', b'P', 4, 0, 0x01, 0xFF, 0, 0, 0, 0];
+        let priv_op = [b'T', b'B', b'I', b'P', 6, 0, 0x01, 0xFF, 0, 0, 0, 0];
         assert!(matches!(
             read_raw_frame(&mut priv_op.as_slice()),
             Err(IpcError::UnauthorizedMessage(0xFF01))
@@ -1378,7 +1710,7 @@ mod tests {
 
         // Oversized control payload 0xFFFF_FFFF rejected BEFORE allocation
         let huge = [
-            b'T', b'B', b'I', b'P', 4, 0, 0x14, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+            b'T', b'B', b'I', b'P', 6, 0, 0x14, 0, 0xFF, 0xFF, 0xFF, 0xFF,
         ];
         assert!(matches!(
             read_raw_frame(&mut huge.as_slice()),
@@ -1393,6 +1725,16 @@ mod tests {
         assert!(matches!(
             decode_renderer_message(&spoof_ping),
             Err(IpcError::UnauthorizedMessage(MSG_PING))
+        ));
+
+        // Renderer must never forge a Broker-to-Renderer clipboard response.
+        let spoof_clipboard_response = RawFrame {
+            msg_type: MSG_CLIPBOARD_RESPONSE,
+            payload: vec![],
+        };
+        assert!(matches!(
+            decode_renderer_message(&spoof_clipboard_response),
+            Err(IpcError::UnauthorizedMessage(MSG_CLIPBOARD_RESPONSE))
         ));
 
         // Dimension mismatch / trailing bytes

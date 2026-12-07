@@ -1,4 +1,4 @@
-//! Adversarial probe executable for M3 10-category OS sandbox verification.
+//! Adversarial probe executable for M3 12-category OS sandbox verification.
 //!
 //! Strictly a test harness binary (NOT shipped as `renderer_worker`). Deliberately
 //! excludes `minifb` and static `user32.dll`/`gdi32.dll`/`imm32.dll` imports.
@@ -15,7 +15,7 @@ use std::time::Duration;
 use browser_engine::forms::SubmissionMethod;
 use browser_engine::ipc::{
     decode_broker_message, encode_hex, read_raw_frame, send_renderer_message, write_raw_frame,
-    BrokerToRenderer, IpcError, RendererToBroker, MSG_PING, MSG_PRIVILEGED_MIN,
+    BrokerToRenderer, ClipboardOperation, IpcError, RendererToBroker, MSG_PING, MSG_PRIVILEGED_MIN,
 };
 use browser_engine::sandbox::{apply_worker_lockdown_at_startup, ConfinementReport};
 
@@ -44,6 +44,9 @@ fn main() {
     // Test-only mode: deliberately forge a form response after the next input
     // event so the trusted Broker can prove its event/tab authorization gates.
     let mut form_submission_probe_mode: Option<bool> = None;
+    let mut clipboard_probe_mode: Option<ClipboardOperation> = None;
+    let mut clipboard_probe_wrong_tab = false;
+    let mut clipboard_probe_stale_prequeued = false;
 
     loop {
         let frame = match read_raw_frame(&mut reader) {
@@ -77,16 +80,96 @@ fn main() {
                 );
             }
             BrokerToRenderer::RenderDocument {
-                tab_id,
-                url,
-                html,
-                ..
+                tab_id, url, html, ..
             } => {
+                if html == "PROBE_CLIPBOARD_ON_RENDER" {
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::ClipboardRequest {
+                            tab_id,
+                            operation: ClipboardOperation::Paste,
+                            gesture_token: u128::MAX,
+                            text: None,
+                        },
+                    );
+                    continue;
+                }
+                if html == "PROBE_CLIPBOARD_COPY_ON_INPUT" {
+                    clipboard_probe_mode = Some(ClipboardOperation::Copy);
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    continue;
+                }
+                if html == "PROBE_CLIPBOARD_STALE_PREQUEUE" {
+                    clipboard_probe_stale_prequeued = true;
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    // Deliberately queue a valid-shaped but stale request after the
+                    // render result and before any trusted input event arrives.
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::ClipboardRequest {
+                            tab_id,
+                            operation: ClipboardOperation::Copy,
+                            gesture_token: u128::MAX,
+                            text: Some("stale-prequeued".into()),
+                        },
+                    );
+                    continue;
+                }
+                if html == "PROBE_CLIPBOARD_WRONG_TAB" {
+                    clipboard_probe_mode = Some(ClipboardOperation::Copy);
+                    clipboard_probe_wrong_tab = true;
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    continue;
+                }
+                if html == "PROBE_CLIPBOARD_PASTE_ON_INPUT" {
+                    clipboard_probe_mode = Some(ClipboardOperation::Paste);
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    continue;
+                }
                 if html == "PROBE_FORM_SUBMISSION_ON_INPUT"
                     || html == "PROBE_FORM_SUBMISSION_WRONG_TAB"
                 {
-                    form_submission_probe_mode =
-                        Some(html == "PROBE_FORM_SUBMISSION_WRONG_TAB");
+                    form_submission_probe_mode = Some(html == "PROBE_FORM_SUBMISSION_WRONG_TAB");
                     let _ = send_renderer_message(
                         &mut writer,
                         &RendererToBroker::RenderResult {
@@ -112,7 +195,9 @@ fn main() {
                     if op == "send_raw_huge" {
                         let mut hdr = [0u8; 12];
                         hdr[0..4].copy_from_slice(b"TBIP");
-                        hdr[4..6].copy_from_slice(&4u16.to_le_bytes());
+                        hdr[4..6].copy_from_slice(
+                            &browser_engine::ipc::IPC_PROTOCOL_VERSION.to_le_bytes(),
+                        );
                         hdr[6..8].copy_from_slice(&0x0014u16.to_le_bytes());
                         hdr[8..12].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
                         let _ = writer.write_all(&hdr);
@@ -167,8 +252,44 @@ fn main() {
                 let _ = send_renderer_message(&mut writer, &RendererToBroker::ShutdownAck);
                 return;
             }
-            BrokerToRenderer::DispatchInput { tab_id, .. } => {
-                if let Some(wrong_tab) = form_submission_probe_mode {
+            BrokerToRenderer::DispatchInput {
+                tab_id,
+                gesture_token,
+                ..
+            } => {
+                if clipboard_probe_stale_prequeued {
+                    clipboard_probe_stale_prequeued = false;
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                } else if let Some(operation) = clipboard_probe_mode {
+                    let text = match operation {
+                        ClipboardOperation::Copy | ClipboardOperation::Cut => Some("forged".into()),
+                        ClipboardOperation::Paste => None,
+                    };
+                    let response_tab_id = if clipboard_probe_wrong_tab {
+                        tab_id.wrapping_add(1)
+                    } else {
+                        tab_id
+                    };
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::ClipboardRequest {
+                            tab_id: response_tab_id,
+                            operation,
+                            gesture_token: gesture_token.unwrap_or(u128::MAX),
+                            text,
+                        },
+                    );
+                } else if let Some(wrong_tab) = form_submission_probe_mode {
                     let response_tab_id = if wrong_tab {
                         tab_id.wrapping_add(1)
                     } else {
@@ -194,7 +315,8 @@ fn main() {
                     );
                 }
             }
-            BrokerToRenderer::SubresourceResponse { .. }
+            BrokerToRenderer::ClipboardResponse { .. }
+            | BrokerToRenderer::SubresourceResponse { .. }
             | BrokerToRenderer::SubresourceDenied { .. } => {}
         }
     }
@@ -449,7 +571,17 @@ fn probe_cross_proc(arg: &str) -> (u16, String) {
                 base: 0x400000usize as *mut u8,
                 len: 8,
             };
-            unsafe { syscall(310, target_pid as isize, &local, 1usize, &remote, 1usize, 0usize) }
+            unsafe {
+                syscall(
+                    310,
+                    target_pid as isize,
+                    &local,
+                    1usize,
+                    &remote,
+                    1usize,
+                    0usize,
+                )
+            }
         };
         #[cfg(not(target_arch = "x86_64"))]
         let vm_readv_res: isize = -1;

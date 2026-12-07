@@ -424,8 +424,14 @@ impl Document {
                 .and_then(|p| dom_api::node_at(&self.dom, &p)),
         };
         let mut styled = style_tree_full(&self.dom, &self.stylesheet, viewport_width, &interaction);
-        self.animations.borrow_mut().update_and_apply(&mut styled, &self.stylesheet, self.runtime.now_ms);
-        self.transitions.borrow_mut().update_and_apply(&mut styled, self.runtime.now_ms);
+        self.animations.borrow_mut().update_and_apply(
+            &mut styled,
+            &self.stylesheet,
+            self.runtime.now_ms,
+        );
+        self.transitions
+            .borrow_mut()
+            .update_and_apply(&mut styled, self.runtime.now_ms);
         styled
     }
 
@@ -792,7 +798,9 @@ impl Document {
             return Some(0.0);
         }
         let js_deadline = self.runtime.scheduler.next_deadline_ms();
-        if self.transitions.borrow().has_active() || self.animations.borrow().has_active(self.runtime.now_ms) {
+        if self.transitions.borrow().has_active()
+            || self.animations.borrow().has_active(self.runtime.now_ms)
+        {
             let next_frame = self.runtime.now_ms + 16.0;
             Some(match js_deadline {
                 Some(d) => d.min(next_frame),
@@ -1210,6 +1218,14 @@ impl Document {
         dom_api::node_at(&self.dom, &path)?.as_element()
     }
 
+    /// Whether the focused control can receive an explicit user paste.
+    /// Read-only and disabled controls are excluded; password controls remain
+    /// pasteable, while their contents are never exposed by `copy_selection`.
+    pub fn can_paste(&self) -> bool {
+        self.focused_text_element()
+            .is_some_and(|element| !element.is_disabled() && !element.is_readonly())
+    }
+
     /// Text that Ctrl+C would copy from the focused control: its selection.
     /// `None` without a selection, and always for `type=password`, so a
     /// password can never be copied out of the page.
@@ -1293,7 +1309,11 @@ impl Document {
                 prefix.extend(preedit.chars().take(cursor));
             }
         }
-        let line = if element.tag_name == "textarea" { line } else { 0 };
+        let line = if element.tag_name == "textarea" {
+            line
+        } else {
+            0
+        };
         Some((
             box_info.content_x + crate::text::measure_text(&prefix, font_size),
             box_info.content_y + line as f32 * line_height,
@@ -1544,13 +1564,11 @@ fn script_sources(dom: &Node) -> Vec<ScriptSource> {
             if element.tag_name == "script" {
                 match element.get_attr("src") {
                     // `src` wins: the element's contents are ignored, as in HTML.
-                    Some(src) if !src.trim().is_empty() => {
-                        out.push(ScriptSource::External {
-                            src: src.to_string(),
-                            crossorigin: element.get_attr("crossorigin").map(str::to_string),
-                            integrity: element.get_attr("integrity").map(str::to_string),
-                        })
-                    }
+                    Some(src) if !src.trim().is_empty() => out.push(ScriptSource::External {
+                        src: src.to_string(),
+                        crossorigin: element.get_attr("crossorigin").map(str::to_string),
+                        integrity: element.get_attr("integrity").map(str::to_string),
+                    }),
                     _ => {
                         let code: String = node
                             .children
