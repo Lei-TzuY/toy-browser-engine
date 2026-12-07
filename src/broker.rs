@@ -27,8 +27,8 @@ use crate::hsts_network::HstsCacheRef;
 use crate::integrity_policy::{IntegrityPolicyDestination, IntegrityPolicyRequestMode};
 use crate::integrity_policy_headers::IntegrityPolicyContainer;
 use crate::ipc::{
-    checked_rgba_len, BrokerToRenderer, IpcError, RendererInputEvent, RendererToBroker,
-    MAX_IPC_SUBRESOURCE_BYTES,
+    checked_rgba_len, BrokerToRenderer, ClipboardOperation, IpcError, RendererInputEvent,
+    RendererToBroker, MAX_IPC_CLIPBOARD_TEXT_BYTES, MAX_IPC_SUBRESOURCE_BYTES,
 };
 use crate::net::scope::Requester;
 use crate::net::{FetchRequest, FetchResponse, HeaderMap, Method, Origin, ResourceLoader, Url};
@@ -55,6 +55,14 @@ pub struct RendererNavigationRequest {
     pub url: Url,
     pub referrerpolicy: Option<String>,
     pub rel: Option<String>,
+}
+
+/// Narrow Broker-owned system clipboard capability. Confined Renderers never
+/// receive an implementation; they can only request one operation in response
+/// to a matching explicit keyboard gesture.
+pub trait ClipboardAccess {
+    fn get_text(&mut self) -> Option<String>;
+    fn set_text(&mut self, text: &str) -> bool;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -773,6 +781,12 @@ impl TabRendererPool {
                         IpcError::UnauthorizedMessage(crate::ipc::MSG_FORM_SUBMISSION),
                     ));
                 }
+                Ok(RendererToBroker::ClipboardRequest { .. }) => {
+                    return Err(Self::fail_entry(
+                        entry,
+                        IpcError::UnauthorizedMessage(crate::ipc::MSG_CLIPBOARD_REQUEST),
+                    ));
+                }
                 Ok(RendererToBroker::Error { code, message }) => {
                     return Err(format!("renderer error ({code}): {message}"));
                 }
@@ -836,6 +850,54 @@ impl TabRendererPool {
         height: u32,
         return_pixels: bool,
     ) -> Result<TabInputOutcome, String> {
+        self.dispatch_input_event_with_clipboard(
+            tab_id,
+            ctx,
+            mediator,
+            event,
+            width,
+            height,
+            return_pixels,
+            None,
+        )
+    }
+
+    /// Dispatch an input event while retaining system clipboard ownership in
+    /// the Broker. Requests must match the exact Ctrl+C/X/V key event in flight.
+    pub fn dispatch_input_event_with_action_and_clipboard(
+        &mut self,
+        tab_id: u64,
+        ctx: &TabSecurityContext,
+        mediator: Option<&BrokerResourceMediator>,
+        event: RendererInputEvent,
+        width: u32,
+        height: u32,
+        return_pixels: bool,
+        clipboard: &mut dyn ClipboardAccess,
+    ) -> Result<TabInputOutcome, String> {
+        self.dispatch_input_event_with_clipboard(
+            tab_id,
+            ctx,
+            mediator,
+            event,
+            width,
+            height,
+            return_pixels,
+            Some(clipboard),
+        )
+    }
+
+    fn dispatch_input_event_with_clipboard(
+        &mut self,
+        tab_id: u64,
+        ctx: &TabSecurityContext,
+        mediator: Option<&BrokerResourceMediator>,
+        event: RendererInputEvent,
+        width: u32,
+        height: u32,
+        return_pixels: bool,
+        mut clipboard: Option<&mut dyn ClipboardAccess>,
+    ) -> Result<TabInputOutcome, String> {
         let _ = self.ensure_ready(tab_id)?;
         // A page may request top-level navigation only as the response to an
         // explicit user click. Other input types must never become a navigation
@@ -845,6 +907,37 @@ impl TabRendererPool {
             &event,
             RendererInputEvent::ClickAt { .. } | RendererInputEvent::KeyDown { .. }
         );
+        let allowed_clipboard_operation = match &event {
+            RendererInputEvent::KeyDown {
+                key,
+                shift: false,
+                ctrl: true,
+                alt: false,
+            } if key.eq_ignore_ascii_case("c") => Some(ClipboardOperation::Copy),
+            RendererInputEvent::KeyDown {
+                key,
+                shift: false,
+                ctrl: true,
+                alt: false,
+            } if key.eq_ignore_ascii_case("x") => Some(ClipboardOperation::Cut),
+            RendererInputEvent::KeyDown {
+                key,
+                shift: false,
+                ctrl: true,
+                alt: false,
+            } if key.eq_ignore_ascii_case("v") => Some(ClipboardOperation::Paste),
+            _ => None,
+        };
+        let mut clipboard_request_seen = false;
+        let clipboard_gesture_token =
+            if allowed_clipboard_operation.is_some() && clipboard.is_some() {
+                let mut token_bytes = [0u8; 16];
+                getrandom::getrandom(&mut token_bytes)
+                    .ok()
+                    .map(|()| u128::from_le_bytes(token_bytes))
+            } else {
+                None
+            };
         let timeout = self.base_timeout;
         let entry = self.renderers.get_mut(&tab_id).unwrap();
         let pid = entry.child.as_ref().map(ConfinedChild::pid).unwrap_or(0);
@@ -856,6 +949,7 @@ impl TabRendererPool {
             width,
             height,
             return_pixels,
+            gesture_token: clipboard_gesture_token,
         }) {
             return Err(Self::fail_entry(entry, err));
         }
@@ -930,6 +1024,57 @@ impl TabRendererPool {
                         url,
                         entries,
                     }));
+                }
+                Ok(RendererToBroker::ClipboardRequest {
+                    tab_id: got_tab,
+                    operation,
+                    gesture_token: got_token,
+                    text,
+                }) => {
+                    if clipboard_request_seen
+                        || allowed_clipboard_operation != Some(operation)
+                        || Some(got_token) != clipboard_gesture_token
+                        || got_tab != tab_id
+                        || got_tab != ctx.tab_id
+                    {
+                        return Err(Self::fail_entry(
+                            entry,
+                            IpcError::UnauthorizedMessage(crate::ipc::MSG_CLIPBOARD_REQUEST),
+                        ));
+                    }
+                    clipboard_request_seen = true;
+                    let (accepted, response_text) = match operation {
+                        ClipboardOperation::Copy | ClipboardOperation::Cut => {
+                            let accepted = text.as_deref().is_some_and(|value| {
+                                value.len() <= MAX_IPC_CLIPBOARD_TEXT_BYTES
+                                    && clipboard
+                                        .as_deref_mut()
+                                        .is_some_and(|access| access.set_text(value))
+                            });
+                            (accepted, None)
+                        }
+                        ClipboardOperation::Paste => {
+                            let value = clipboard
+                                .as_deref_mut()
+                                .and_then(|access| access.get_text());
+                            match value {
+                                Some(value) if value.len() <= MAX_IPC_CLIPBOARD_TEXT_BYTES => {
+                                    (true, Some(value))
+                                }
+                                _ => (false, None),
+                            }
+                        }
+                    };
+                    let response = BrokerToRenderer::ClipboardResponse {
+                        tab_id,
+                        operation,
+                        gesture_token: got_token,
+                        accepted,
+                        text: response_text,
+                    };
+                    if let Err(err) = child.send(&response) {
+                        return Err(Self::fail_entry(entry, err));
+                    }
                 }
                 Ok(req @ RendererToBroker::RequestSubresource { .. }) => {
                     let reply = match mediator {

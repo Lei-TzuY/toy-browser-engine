@@ -40,8 +40,8 @@ flowchart TB
         W2 --- C2
     end
 
-    Pool <-->|"TBIP v1 Framed Pipe + TimedFrameReader (<= 4 MiB ctrl / 16 MiB px)"| W1
-    Pool <-->|"TBIP v1 Framed Pipe + TimedFrameReader (<= 4 MiB ctrl / 16 MiB px)"| W2
+    Pool <-->|"TBIP v6 Framed Pipe + TimedFrameReader (<= 4 MiB ctrl / 16 MiB px)"| W1
+    Pool <-->|"TBIP v6 Framed Pipe + TimedFrameReader (<= 4 MiB ctrl / 16 MiB px)"| W2
     Med <-->|"Mediated RequestSubresource / SubresourceResponse"| W1
     Med <-->|"Mediated RequestSubresource / SubresourceResponse"| W2
 ```
@@ -58,7 +58,7 @@ sequenceDiagram
     participant R2 as "Tab 2 Confined Renderer"
 
     UI->>Pool: "render_tab(tab_id=1, TabSecurityContext, html, css, 800x600)"
-    Pool->>R1: "RenderDocument (TBIP v1 frame)"
+    Pool->>R1: "RenderDocument (TBIP v6 frame)"
     R1-->>Pool: "RequestSubresource(tab_id=1, forged Cookie/Origin)"
     Pool->>Pool: "Verify tab_id==1, strip forbidden headers, check local_root/CORS/CORP/SRI"
     alt "Policy Denied / Cross-Tab Spoof / Traversal"
@@ -94,7 +94,7 @@ sequenceDiagram
 
 Every pipe frame uses the binary `TBIP` v1 envelope:
 
-`[MAGIC = "TBIP" (4B)] [VERSION = 1 (u16 LE)] [MSG_TYPE (u16 LE)] [PAYLOAD_LEN (u32 LE)] [PAYLOAD]`
+`[MAGIC = "TBIP" (4B)] [VERSION = 6 (u16 LE)] [MSG_TYPE (u16 LE)] [PAYLOAD_LEN (u32 LE)] [PAYLOAD]`
 
 Security invariants enforced prior to and during decoding:
 1. **Pre-Allocation Caps:** Control frames are capped at `MAX_IPC_CONTROL_FRAME_BYTES = 4 MiB`; `MSG_RENDER_RESULT` pixel payloads are capped at `MAX_IPC_FRAMEBUFFER_BYTES = 16 MiB` (`2048 x 2048 x 4` checked via `checked_rgba_len` with `u32::checked_mul`). Oversized length headers (e.g., `0xFFFF_FFFF`) are rejected **before** allocation.
@@ -195,11 +195,13 @@ See [m3-r3-stateful-renderer-input.md](m3-r3-stateful-renderer-input.md) for imp
 
 M3-R4 connects the existing window chrome to the persistent per-tab confined Renderer and advances the versioned IPC protocol to v3. The Broker's renderer-only Browser facade retains top-level response bytes and navigation state but does not parse page markup into its shadow Document. The window loop sends keyboard, IME preedit, scroll, and click events through Renderer IPC; the Worker owns page input and DOM mutation. Anchor activation returns a bounded navigation request to the Broker, which performs the actual top-level fetch under the existing navigation policy.
 
-See [m3-r4-sandboxed-window.md](m3-r4-sandboxed-window.md) for implementation evidence and explicit limitations. Form submission, clipboard mediation, full pointer event fidelity, page timers/rAF, and cross-origin iframe Site Isolation remain unimplemented. Untrusted-Web HOLD and Production HOLD remain active.
+See [m3-r4-sandboxed-window.md](m3-r4-sandboxed-window.md) for implementation evidence and explicit limitations. Full pointer event fidelity, page timers/rAF, and cross-origin iframe Site Isolation remain unimplemented. Untrusted-Web HOLD and Production HOLD remain active.
 
 
 ## M3-R5 Addendum — Broker-Mediated Form Submission
 
 M3-R5 advances the Renderer IPC protocol to v4 and adds a bounded `FormSubmission` response. The confined Worker owns form DOM, successful-control calculation, interactive validation and submit-event dispatch. The Broker validates the responding tab and user-input turn, parses the action URL, and executes GET/POST through the existing Browser navigation/network stack. GET query serialization and POST URL-encoded body construction remain Broker-side.
 
-The initial increment supports submit-button click, implicit Enter, Enter/Space on submit controls, and programmatic `form.submit()` during user input. Implicit Enter follows the default-button rule (a disabled default button suppresses submission) and, without a default button, suppresses submission when multiple blocking input fields exist. CAT-11 adversarial coverage rejects forged FormSubmission responses after non-gesture input and cross-tab identity spoofing, terminating the offending Worker. See [m3-r5-form-submission.md](m3-r5-form-submission.md) for tests and limitations. Multipart/file uploads, form target contexts, complete form policy enforcement, full pointer events and clipboard mediation remain out of scope. Untrusted-Web HOLD and Production HOLD remain active.
+The initial increment supports submit-button click, implicit Enter, Enter/Space on submit controls, and programmatic `form.submit()` during user input. Implicit Enter follows the default-button rule (a disabled default button suppresses submission) and, without a default button, suppresses submission when multiple blocking input fields exist. CAT-11 adversarial coverage rejects forged FormSubmission responses after non-gesture input and cross-tab identity spoofing, terminating the offending Worker. See [m3-r5-form-submission.md](m3-r5-form-submission.md) for tests and limitations. Multipart/file uploads, form target contexts, complete form policy enforcement, full pointer-event fidelity, general document selection, `contenteditable`, and cross-origin iframe Site Isolation remain out of scope. Untrusted-Web HOLD and Production HOLD remain active.
+
+M3-R6 advances the Renderer IPC protocol to v6 and adds a Broker-mediated clipboard request/response. Each clipboard-capable input dispatch receives a fresh 128-bit token from the OS CSPRNG; the Renderer must echo it, and the Broker validates token, operation, tab identity, event modifiers and one-request-per-input before touching the OS clipboard. Stale, prequeued and late requests cannot reuse a later gesture; missing entropy fails closed. Clipboard text is bounded to 256 KiB. Cut mutates the DOM only after the Broker confirms the clipboard write succeeded. Password selections are never copied or cut. This increment supports selections in focused `input` and `textarea` controls only; general document text selection, `contenteditable`, the Async Clipboard API and clipboard event objects remain out of scope.

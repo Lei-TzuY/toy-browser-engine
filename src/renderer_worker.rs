@@ -18,7 +18,7 @@ use crate::document::{Document, PointerState};
 use crate::input::{Key, KeyEvent, Modifiers};
 use crate::ipc::{
     checked_rgba_len, decode_broker_message, encode_hex, read_raw_frame, send_renderer_message,
-    BrokerToRenderer, IpcError, RendererInputEvent, RendererToBroker,
+    BrokerToRenderer, ClipboardOperation, IpcError, RendererInputEvent, RendererToBroker,
 };
 use crate::net::{LoadError, Resource, ResourceLoader, SubresourceRequest, Url};
 use crate::sandbox::{apply_worker_lockdown_at_startup, ConfinementReport};
@@ -232,10 +232,67 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
                 width,
                 height,
                 return_pixels,
+                gesture_token,
             } => {
                 let reply = match session.as_mut() {
                     Some(current) if current.tab_id == tab_id => {
-                        current.dispatch_input(&event, &rpc, width, height, return_pixels)
+                        match current.dispatch_input(
+                            &event,
+                            &rpc,
+                            width,
+                            height,
+                            return_pixels,
+                            gesture_token,
+                        ) {
+                            RendererToBroker::ClipboardRequest {
+                                tab_id: request_tab,
+                                operation,
+                                gesture_token: request_token,
+                                text,
+                            } if request_tab == tab_id && Some(request_token) == gesture_token => {
+                                let request = RendererToBroker::ClipboardRequest {
+                                    tab_id: request_tab,
+                                    operation,
+                                    gesture_token: request_token,
+                                    text,
+                                };
+                                rpc.send_message(&request).map_err(io::Error::from)?;
+                                match rpc.recv_broker_message().map_err(io::Error::from)? {
+                                    BrokerToRenderer::ClipboardResponse {
+                                        tab_id: response_tab,
+                                        operation: response_operation,
+                                        gesture_token: response_token,
+                                        accepted,
+                                        text,
+                                    } if response_tab == tab_id
+                                        && response_operation == operation
+                                        && response_token == request_token =>
+                                    {
+                                        current.finish_clipboard(
+                                            operation,
+                                            accepted,
+                                            text,
+                                            &rpc,
+                                            width,
+                                            height,
+                                            return_pixels,
+                                        )
+                                    }
+                                    other => RendererToBroker::Error {
+                                        code: 7,
+                                        message: format!(
+                                            "Broker clipboard response did not match tab {tab_id}, operation {operation:?}, and input token: {other:?}"
+                                        ),
+                                    },
+                                }
+                            }
+                            RendererToBroker::ClipboardRequest { .. } => RendererToBroker::Error {
+                                code: 7,
+                                message: "clipboard request carried a mismatched tab identity"
+                                    .into(),
+                            },
+                            other => other,
+                        }
                     }
                     _ => RendererToBroker::Error {
                         code: 6,
@@ -244,7 +301,8 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
                 };
                 rpc.send_message(&reply).map_err(io::Error::from)?;
             }
-            BrokerToRenderer::SubresourceResponse { .. }
+            BrokerToRenderer::ClipboardResponse { .. }
+            | BrokerToRenderer::SubresourceResponse { .. }
             | BrokerToRenderer::SubresourceDenied { .. } => {
                 rpc.send_message(&RendererToBroker::Error {
                     code: 3,
@@ -301,6 +359,7 @@ impl RendererSession {
         width: u32,
         height: u32,
         return_pixels: bool,
+        gesture_token: Option<u128>,
     ) -> RendererToBroker {
         match event {
             RendererInputEvent::KeyDown {
@@ -326,7 +385,7 @@ impl RendererSession {
                         return self.form_submission(submission);
                     }
                 } else {
-                    let (action, _) = self.document.key_down_outcome(&event);
+                    let (action, prevented) = self.document.key_down_outcome(&event);
                     let requested = self.document.apply_pending_actions();
                     self.document.run_microtask_checkpoint();
                     if let Some(submission) = requested {
@@ -334,6 +393,12 @@ impl RendererSession {
                     }
                     if let crate::document::PageAction::Submit(submission) = action {
                         return self.form_submission(submission);
+                    }
+                    if !prevented {
+                        if let Some(request) = self.clipboard_request_for_key(&event, gesture_token)
+                        {
+                            return request;
+                        }
                     }
                 }
             }
@@ -443,6 +508,75 @@ impl RendererSession {
             }
             RendererInputEvent::Scroll { delta_y } => {
                 self.scroll_y = (self.scroll_y + *delta_y as f32).max(0.0);
+            }
+        }
+        self.document.refresh_images(loader);
+        self.render(width, height, return_pixels)
+    }
+
+    fn clipboard_request_for_key(
+        &self,
+        event: &KeyEvent,
+        gesture_token: Option<u128>,
+    ) -> Option<RendererToBroker> {
+        let gesture_token = gesture_token?;
+        if !event.modifiers.ctrl || event.modifiers.alt || event.modifiers.shift {
+            return None;
+        }
+        let (operation, text) = match event.key {
+            Key::Character('c' | 'C') => (
+                ClipboardOperation::Copy,
+                Some(self.document.copy_selection()?),
+            ),
+            Key::Character('x' | 'X') => (
+                ClipboardOperation::Cut,
+                Some(self.document.copy_selection()?),
+            ),
+            Key::Character('v' | 'V') if self.document.can_paste() => {
+                (ClipboardOperation::Paste, None)
+            }
+            _ => return None,
+        };
+        if text
+            .as_ref()
+            .is_some_and(|value| value.len() > crate::ipc::MAX_IPC_CLIPBOARD_TEXT_BYTES)
+        {
+            return None;
+        }
+        Some(RendererToBroker::ClipboardRequest {
+            tab_id: self.tab_id,
+            operation,
+            gesture_token,
+            text,
+        })
+    }
+
+    fn finish_clipboard(
+        &mut self,
+        operation: ClipboardOperation,
+        accepted: bool,
+        text: Option<String>,
+        loader: &dyn ResourceLoader,
+        width: u32,
+        height: u32,
+        return_pixels: bool,
+    ) -> RendererToBroker {
+        if accepted {
+            match operation {
+                ClipboardOperation::Copy => {}
+                ClipboardOperation::Cut => {
+                    let _ = self.document.cut_selection();
+                }
+                ClipboardOperation::Paste => {
+                    if let Some(value) = text {
+                        self.document.insert_text(&value);
+                    }
+                }
+            }
+            let requested = self.document.apply_pending_actions();
+            self.document.run_microtask_checkpoint();
+            if let Some(submission) = requested {
+                return self.form_submission(submission);
             }
         }
         self.document.refresh_images(loader);

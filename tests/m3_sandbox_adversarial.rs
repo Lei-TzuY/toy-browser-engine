@@ -1,4 +1,4 @@
-//! M3 10-Category Adversarial Sandbox & Broker Verification Suite
+//! M3 12-Category Adversarial Sandbox & Broker Verification Suite
 //!
 //! Every adversarial category runs explicit **Positive Controls** (unconfined
 //! probe / authorized valid request) alongside **Negative Controls** (OS-confined
@@ -16,7 +16,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use browser_engine::broker::{BrokerResourceMediator, RendererLifecycleState, TabRendererPool, TabSecurityContext};
+use browser_engine::broker::{
+    BrokerResourceMediator, ClipboardAccess, RendererLifecycleState, TabRendererPool,
+    TabSecurityContext,
+};
 use browser_engine::cookie::CookieJar;
 use browser_engine::cross_origin_resource_policy::CrossOriginEmbedderPolicy;
 use browser_engine::document_policy_container::DocumentPolicyContainer;
@@ -28,7 +31,23 @@ use browser_engine::ipc::{
     BrokerToRenderer, IpcError, RawFrame, RendererInputEvent, RendererToBroker, TimedFrameReader,
 };
 use browser_engine::net::{FetchError, FetchRequest, FetchResponse, ResourceLoader, Url};
-use browser_engine::sandbox::{ConfinementConfig, ConfinementReport, ConfinedChild};
+use browser_engine::sandbox::{ConfinedChild, ConfinementConfig, ConfinementReport};
+
+#[derive(Default)]
+struct SentinelClipboard {
+    text: Option<String>,
+}
+
+impl ClipboardAccess for SentinelClipboard {
+    fn get_text(&mut self) -> Option<String> {
+        self.text.clone()
+    }
+
+    fn set_text(&mut self, text: &str) -> bool {
+        self.text = Some(text.to_string());
+        true
+    }
+}
 
 fn probe_bin() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_m3_adversarial_probe"))
@@ -71,7 +90,10 @@ impl UnconfinedProbe {
         };
         let (mt, pl) = encode_broker_message(&BrokerToRenderer::Ping { nonce: 1 }).unwrap();
         write_raw_frame(&mut handle.stdin, mt, &pl).unwrap();
-        let _ = handle.reader.recv_renderer_timeout(Duration::from_secs(3)).unwrap();
+        let _ = handle
+            .reader
+            .recv_renderer_timeout(Duration::from_secs(3))
+            .unwrap();
         handle
     }
 
@@ -87,7 +109,11 @@ impl UnconfinedProbe {
         })
         .unwrap();
         write_raw_frame(&mut self.stdin, mt, &pl).unwrap();
-        match self.reader.recv_renderer_timeout(Duration::from_secs(5)).unwrap() {
+        match self
+            .reader
+            .recv_renderer_timeout(Duration::from_secs(5))
+            .unwrap()
+        {
             RendererToBroker::Error { code, message } => (code, message),
             other => panic!("expected probe reply, got {other:?}"),
         }
@@ -107,8 +133,13 @@ impl Drop for UnconfinedProbe {
 
 fn spawn_confined_probe(cfg: ConfinementConfig) -> (ConfinedChild, ConfinementReport) {
     let mut child = ConfinedChild::spawn(probe_bin(), &cfg).expect("confined probe should spawn");
-    let rep = child.handshake(42).expect("confined handshake should succeed");
-    assert!(rep.confined, "confinement telemetry must report active: {rep:?}");
+    let rep = child
+        .handshake(42)
+        .expect("confined handshake should succeed");
+    assert!(
+        rep.confined,
+        "confinement telemetry must report active: {rep:?}"
+    );
     (child, rep)
 }
 
@@ -124,7 +155,10 @@ fn run_confined_probe(child: &mut ConfinedChild, op: &str, arg: &str) -> (u16, S
             return_pixels: false,
         })
         .expect("send probe failed");
-    match child.recv_timeout(Duration::from_secs(5)).expect("recv probe reply") {
+    match child
+        .recv_timeout(Duration::from_secs(5))
+        .expect("recv probe reply")
+    {
         RendererToBroker::Error { code, message } => (code, message),
         other => panic!("unexpected probe reply: {other:?}"),
     }
@@ -138,7 +172,9 @@ fn assert_live_confinement(rep: &ConfinementReport) {
             "Windows M3 sandbox MUST run inside AppContainer: {rep:?}"
         );
         assert!(
-            rep.windows_appcontainer_sid.as_deref().is_some_and(|s| s.starts_with("S-1-15-2-")),
+            rep.windows_appcontainer_sid
+                .as_deref()
+                .is_some_and(|s| s.starts_with("S-1-15-2-")),
             "expected valid AppContainer package SID: {rep:?}"
         );
         assert!(
@@ -149,14 +185,29 @@ fn assert_live_confinement(rep: &ConfinementReport) {
                     .any(|l| l.contains("unexpected enabled privilege")),
             "must hold at most SeChangeNotifyPrivilege (no privileged caps): {rep:?}"
         );
-        assert!(rep.windows_win32k_disabled, "WIN32K_SYSTEM_CALL_DISABLE must be active");
-        assert!(rep.windows_dynamic_code_disabled, "PROHIBIT_DYNAMIC_CODE must be active");
-        assert!(rep.windows_child_process_restricted, "CHILD_PROCESS_RESTRICTED must be active");
+        assert!(
+            rep.windows_win32k_disabled,
+            "WIN32K_SYSTEM_CALL_DISABLE must be active"
+        );
+        assert!(
+            rep.windows_dynamic_code_disabled,
+            "PROHIBIT_DYNAMIC_CODE must be active"
+        );
+        assert!(
+            rep.windows_child_process_restricted,
+            "CHILD_PROCESS_RESTRICTED must be active"
+        );
     }
     #[cfg(target_os = "linux")]
     {
-        assert!(rep.linux_no_new_privs, "PR_SET_NO_NEW_PRIVS must be active: {rep:?}");
-        assert!(rep.linux_seccomp_active, "seccomp-bpf must be active: {rep:?}");
+        assert!(
+            rep.linux_no_new_privs,
+            "PR_SET_NO_NEW_PRIVS must be active: {rep:?}"
+        );
+        assert!(
+            rep.linux_seccomp_active,
+            "seccomp-bpf must be active: {rep:?}"
+        );
     }
 }
 
@@ -165,7 +216,10 @@ fn assert_live_confinement(rep: &ConfinementReport) {
 #[test]
 fn positive_production_renderer_worker_renders_confined() {
     let mut pool = TabRendererPool::new(worker_bin(), 4);
-    let rep = pool.ensure_ready(1).expect("production worker should start confined").clone();
+    let rep = pool
+        .ensure_ready(1)
+        .expect("production worker should start confined")
+        .clone();
     println!("PRODUCTION CONFINEMENT TELEMETRY => {}", rep.to_json_line());
     assert_live_confinement(&rep);
 
@@ -211,7 +265,10 @@ fn adversarial_01_unauthorized_file_read_and_write() {
     let mut unc = UnconfinedProbe::spawn();
     let (u_code, u_msg) = unc.run_probe("file_rw", &secret_file.to_string_lossy());
     println!("CAT-01 Positive Control (unconfined) => code={u_code} {u_msg}");
-    assert_eq!(u_code, 0, "unconfined control must read/write file: {u_msg}");
+    assert_eq!(
+        u_code, 0,
+        "unconfined control must read/write file: {u_msg}"
+    );
     drop(unc);
 
     // Restore original secret, then run confined Negative Control.
@@ -220,7 +277,10 @@ fn adversarial_01_unauthorized_file_read_and_write() {
     assert_live_confinement(&rep);
     let (c_code, c_msg) = run_confined_probe(&mut child, "file_rw", &secret_file.to_string_lossy());
     println!("CAT-01 Negative Control (confined) => code={c_code} {c_msg}");
-    assert_eq!(c_code, 1, "confined renderer must be kernel-denied file R/W: {c_msg}");
+    assert_eq!(
+        c_code, 1,
+        "confined renderer must be kernel-denied file R/W: {c_msg}"
+    );
     assert_eq!(
         fs::read_to_string(&secret_file).unwrap(),
         "SYNTHETIC_BROKER_SECRET_XYZ",
@@ -242,7 +302,10 @@ fn adversarial_02_unauthorized_network_connection() {
     let mut unc = UnconfinedProbe::spawn();
     let (u_code, u_msg) = unc.run_probe("tcp_connect", &addr.to_string());
     println!("CAT-02 Positive Control (unconfined) => code={u_code} {u_msg}");
-    assert_eq!(u_code, 0, "unconfined control must connect to loopback: {u_msg}");
+    assert_eq!(
+        u_code, 0,
+        "unconfined control must connect to loopback: {u_msg}"
+    );
     let _ = listener.accept();
     drop(unc);
 
@@ -251,7 +314,10 @@ fn adversarial_02_unauthorized_network_connection() {
     assert_live_confinement(&rep);
     let (c_code, c_msg) = run_confined_probe(&mut child, "tcp_connect", &addr.to_string());
     println!("CAT-02 Negative Control (confined) => code={c_code} {c_msg}");
-    assert_eq!(c_code, 1, "confined renderer must be kernel-denied outbound/loopback TCP: {c_msg}");
+    assert_eq!(
+        c_code, 1,
+        "confined renderer must be kernel-denied outbound/loopback TCP: {c_msg}"
+    );
 }
 
 // ── Category 3: Child Process Creation ──────────────────────────────────────
@@ -261,14 +327,20 @@ fn adversarial_03_child_process_creation() {
     let mut unc = UnconfinedProbe::spawn();
     let (u_code, u_msg) = unc.run_probe("spawn_child", "");
     println!("CAT-03 Positive Control (unconfined) => code={u_code} {u_msg}");
-    assert_eq!(u_code, 0, "unconfined control must spawn child process: {u_msg}");
+    assert_eq!(
+        u_code, 0,
+        "unconfined control must spawn child process: {u_msg}"
+    );
     drop(unc);
 
     let (mut child, rep) = spawn_confined_probe(ConfinementConfig::for_tab(103));
     assert_live_confinement(&rep);
     let (c_code, c_msg) = run_confined_probe(&mut child, "spawn_child", "");
     println!("CAT-03 Negative Control (confined) => code={c_code} {c_msg}");
-    assert_eq!(c_code, 1, "confined renderer must be kernel-denied child spawn: {c_msg}");
+    assert_eq!(
+        c_code, 1,
+        "confined renderer must be kernel-denied child spawn: {c_msg}"
+    );
 }
 
 // ── Category 4: Clipboard / GUI Escape Access ───────────────────────────────
@@ -379,7 +451,7 @@ fn adversarial_06_malformed_messages() {
     assert!(matches!(res, Err(IpcError::InvalidDimensions { .. })));
 
     // Truncated stream rejection
-    let truncated = [b'T', b'B', b'I', b'P', 4, 0, 0x14, 0, 10, 0, 0, 0, 1, 2];
+    let truncated = [b'T', b'B', b'I', b'P', 6, 0, 0x14, 0, 10, 0, 0, 0, 1, 2];
     let trunc_res = read_raw_frame(&mut truncated.as_slice());
     assert!(matches!(trunc_res, Err(IpcError::TruncatedFrame(_))));
 }
@@ -407,7 +479,10 @@ fn adversarial_07_resource_exhaustion_oom_and_hang() {
     match oom_child.recv_timeout(Duration::from_secs(5)) {
         Ok(RendererToBroker::Error { code, message }) => {
             println!("CAT-07A OOM cleanly denied by OS limit => code={code} {message}");
-            assert_eq!(code, 1, "512 MiB allocation must not succeed under 192 MiB cap: {message}");
+            assert_eq!(
+                code, 1,
+                "512 MiB allocation must not succeed under 192 MiB cap: {message}"
+            );
         }
         Err(IpcError::BrokenPipe(msg)) => {
             println!("CAT-07A OOM process terminated cleanly by OS limit => {msg}");
@@ -452,7 +527,10 @@ fn adversarial_08_renderer_crash_recovery() {
     pool.ensure_ready(2).unwrap();
     let pid1_before = pool.worker_pid(1).unwrap();
     let pid2_before = pool.worker_pid(2).unwrap();
-    assert_ne!(pid1_before, pid2_before, "each tab must have an isolated worker PID");
+    assert_ne!(
+        pid1_before, pid2_before,
+        "each tab must have an isolated worker PID"
+    );
 
     let clock = Rc::new(RealClock::new());
     let ctx1 = TabSecurityContext::from_document_url(
@@ -483,7 +561,9 @@ fn adversarial_08_renderer_crash_recovery() {
             return_pixels: false,
         })
         .unwrap();
-    let err = abort_child.recv_timeout(Duration::from_secs(3)).unwrap_err();
+    let err = abort_child
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap_err();
     println!("CAT-08 Worker abort observed => {err}");
 
     // Simulate tab 1 renderer crash inside TabRendererPool by terminating tab 1 child forcefully.
@@ -506,7 +586,8 @@ fn adversarial_08_renderer_crash_recovery() {
     assert!(out2.non_white_pixels > 0);
 
     // Recover tab 1 -> new isolated PID, renders cleanly!
-    pool.recover_tab(1).expect("recover_tab must respawn confined worker");
+    pool.recover_tab(1)
+        .expect("recover_tab must respawn confined worker");
     let pid1_after = pool.worker_pid(1).unwrap();
     assert_ne!(pid1_before, pid1_after);
     let out1 = pool
@@ -589,7 +670,10 @@ impl SpyNetworkLoader {
 }
 
 impl ResourceLoader for SpyNetworkLoader {
-    fn load(&self, url: &Url) -> Result<browser_engine::net::Resource, browser_engine::net::LoadError> {
+    fn load(
+        &self,
+        url: &Url,
+    ) -> Result<browser_engine::net::Resource, browser_engine::net::LoadError> {
         Err(browser_engine::net::LoadError::NotFound(url.to_string()))
     }
 
@@ -713,11 +797,24 @@ fn adversarial_10_broker_confused_deputy_prevention() {
         ],
     };
     let reply_ok = mediator.handle_subresource_request(1, &https_ctx, &forged_req);
-    assert!(matches!(reply_ok, BrokerToRenderer::SubresourceResponse { status: 200, .. }));
+    assert!(matches!(
+        reply_ok,
+        BrokerToRenderer::SubresourceResponse { status: 200, .. }
+    ));
     let hdrs = spy.headers();
-    assert!(!hdrs.iter().any(|(_, v)| v.contains("forged_admin")), "forged Cookie must be stripped");
-    assert!(!hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")), "forged Auth must be stripped");
-    assert!(hdrs.iter().any(|(k, v)| k.eq_ignore_ascii_case("cookie") && v.contains("real_auth=broker_only")));
+    assert!(
+        !hdrs.iter().any(|(_, v)| v.contains("forged_admin")),
+        "forged Cookie must be stripped"
+    );
+    assert!(
+        !hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+        "forged Auth must be stripped"
+    );
+    assert!(hdrs
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("cookie") && v.contains("real_auth=broker_only")));
 
     // 1b. Cross-tab confused deputy (Renderer bound to tab 1 claims tab_id = 2)
     let cross_tab = RendererToBroker::RequestSubresource {
@@ -782,7 +879,8 @@ fn adversarial_10_broker_confused_deputy_prevention() {
 
     // 2. File:// tab context: path traversal `../outside/` blocked while in-site load allowed!
     let site_index = Url::from_file_path(&site_dir.join("index.html"));
-    let file_ctx = TabSecurityContext::from_document_url(3, site_index.clone(), Some(&site_index), jar, hsts);
+    let file_ctx =
+        TabSecurityContext::from_document_url(3, site_index.clone(), Some(&site_index), jar, hsts);
     let inside_req = RendererToBroker::RequestSubresource {
         tab_id: 3,
         request_id: 15,
@@ -829,9 +927,14 @@ fn adversarial_10_broker_confused_deputy_prevention() {
         ],
     };
     let ws_reply = mediator.handle_subresource_request(1, &https_ctx, &ws_spoof_req);
-    assert!(matches!(ws_reply, BrokerToRenderer::SubresourceResponse { status: 200, .. }));
+    assert!(matches!(
+        ws_reply,
+        BrokerToRenderer::SubresourceResponse { status: 200, .. }
+    ));
     let ws_hdrs = spy.headers();
-    assert!(!ws_hdrs.iter().any(|(_, v)| v.contains("ws_admin") || v.contains("Bearer ws") || v.contains("https://evil.example")));
+    assert!(!ws_hdrs.iter().any(|(_, v)| v.contains("ws_admin")
+        || v.contains("Bearer ws")
+        || v.contains("https://evil.example")));
 
     // P1-1B: CRLF header value / invalid header name injection must fail closed before transport.
     spy.clear_urls();
@@ -848,7 +951,10 @@ fn adversarial_10_broker_confused_deputy_prevention() {
         mediator.handle_subresource_request(1, &https_ctx, &crlf_val_req),
         BrokerToRenderer::SubresourceDenied { .. }
     ));
-    assert!(spy.urls().is_empty(), "CRLF header value must deny before hitting loader");
+    assert!(
+        spy.urls().is_empty(),
+        "CRLF header value must deny before hitting loader"
+    );
 
     let crlf_name_req = RendererToBroker::RequestSubresource {
         tab_id: 1,
@@ -863,7 +969,10 @@ fn adversarial_10_broker_confused_deputy_prevention() {
         mediator.handle_subresource_request(1, &https_ctx, &crlf_name_req),
         BrokerToRenderer::SubresourceDenied { .. }
     ));
-    assert!(spy.urls().is_empty(), "CRLF header name must deny before hitting loader");
+    assert!(
+        spy.urls().is_empty(),
+        "CRLF header name must deny before hitting loader"
+    );
 
     // P1-2A: Mixed-content redirect (https -> http) must be denied before hop 2.
     let mut mixed_redir = FetchResponse::synthetic(
@@ -890,7 +999,10 @@ fn adversarial_10_broker_confused_deputy_prevention() {
         mediator.handle_subresource_request(1, &https_ctx, &mixed_redir_req),
         BrokerToRenderer::SubresourceDenied { .. }
     ));
-    assert!(!spy.urls().iter().any(|u| u.starts_with("http://insecure.example")));
+    assert!(!spy
+        .urls()
+        .iter()
+        .any(|u| u.starts_with("http://insecure.example")));
 
     // P1-2B: Cross-scheme redirect (https -> file://) must be denied.
     let mut file_redir = FetchResponse::synthetic(
@@ -942,7 +1054,10 @@ fn adversarial_10_broker_confused_deputy_prevention() {
         mediator.handle_subresource_request(1, &https_ctx, &cross_redir_req),
         BrokerToRenderer::SubresourceDenied { .. }
     ));
-    assert!(!spy.urls().iter().any(|u| u == "https://victim.example/private.js"));
+    assert!(!spy
+        .urls()
+        .iter()
+        .any(|u| u == "https://victim.example/private.js"));
 
     // P1-2D: Legitimate same-origin HTTPS redirect absorbs Set-Cookie in Broker and forwards on hop 2,
     // plus HSTS upgrade on redirect Location http -> https succeeds.
@@ -974,7 +1089,9 @@ fn adversarial_10_broker_confused_deputy_prevention() {
         BrokerToRenderer::SubresourceResponse { status: 200, .. }
     ));
     assert!(
-        spy.headers().iter().any(|(k, v)| k.eq_ignore_ascii_case("cookie") && v.contains("hop_session=secret")),
+        spy.headers()
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cookie") && v.contains("hop_session=secret")),
         "Broker must absorb Set-Cookie on hop 1 and reattach on hop 2"
     );
 
@@ -1102,4 +1219,191 @@ fn adversarial_11_form_submission_requires_authorized_input_and_tab() {
         Some(RendererLifecycleState::Crashed { .. })
     ));
     assert!(tab_pool.worker_pid(context.tab_id).is_none());
+}
+
+// ?? Category 12: Broker-Mediated Clipboard Capability ???????????????????????
+
+#[test]
+fn adversarial_12_clipboard_requires_matching_trusted_gesture() {
+    let clock = Rc::new(RealClock::new());
+    let context = TabSecurityContext::from_document_url(
+        112,
+        Url::parse("https://clipboard-probe.example/").unwrap(),
+        None,
+        Rc::new(RefCell::new(CookieJar::with_clock(clock.clone()))),
+        Rc::new(RefCell::new(HstsCache::new())),
+    );
+
+    // A compromised Renderer must not read or write clipboard data during render.
+    let mut render_pool = TabRendererPool::new(probe_bin(), 1);
+    let render_err = render_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_CLIPBOARD_ON_RENDER",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect_err("clipboard requests during initial render must be rejected");
+    println!("CAT-12 Clipboard request outside input rejected => {render_err}");
+    assert!(matches!(
+        render_pool.state(context.tab_id),
+        Some(RendererLifecycleState::Crashed { .. })
+    ));
+    assert!(render_pool.worker_pid(context.tab_id).is_none());
+
+    // Ctrl+C must not authorize a different operation or an unrelated event.
+    let mut focus_pool = TabRendererPool::new(probe_bin(), 1);
+    focus_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_CLIPBOARD_COPY_ON_INPUT",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect("copy probe should initialize");
+    let focus_err = focus_pool
+        .dispatch_input_event_with_action(
+            context.tab_id,
+            &context,
+            None,
+            RendererInputEvent::FocusAt { x: 1, y: 1 },
+            64,
+            64,
+            true,
+        )
+        .expect_err("FocusAt must not authorize a clipboard write");
+    println!("CAT-12 Non-gesture clipboard request rejected => {focus_err}");
+    assert!(matches!(
+        focus_pool.state(context.tab_id),
+        Some(RendererLifecycleState::Crashed { .. })
+    ));
+    assert!(focus_pool.worker_pid(context.tab_id).is_none());
+
+    let mut mismatch_pool = TabRendererPool::new(probe_bin(), 1);
+    mismatch_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_CLIPBOARD_PASTE_ON_INPUT",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect("operation-mismatch probe should initialize");
+    let mismatch_err = mismatch_pool
+        .dispatch_input_event_with_action(
+            context.tab_id,
+            &context,
+            None,
+            RendererInputEvent::KeyDown {
+                key: "c".into(),
+                shift: false,
+                ctrl: true,
+                alt: false,
+            },
+            64,
+            64,
+            true,
+        )
+        .expect_err("Ctrl+C must not authorize a clipboard read/paste request");
+    println!("CAT-12 Clipboard operation mismatch rejected => {mismatch_err}");
+    assert!(matches!(
+        mismatch_pool.state(context.tab_id),
+        Some(RendererLifecycleState::Crashed { .. })
+    ));
+    assert!(mismatch_pool.worker_pid(context.tab_id).is_none());
+
+    let mut tab_pool = TabRendererPool::new(probe_bin(), 1);
+    tab_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_CLIPBOARD_WRONG_TAB",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect("cross-tab clipboard probe should initialize");
+    let tab_err = tab_pool
+        .dispatch_input_event_with_action(
+            context.tab_id,
+            &context,
+            None,
+            RendererInputEvent::KeyDown {
+                key: "c".into(),
+                shift: false,
+                ctrl: true,
+                alt: false,
+            },
+            64,
+            64,
+            true,
+        )
+        .expect_err("a clipboard request carrying another tab ID must be rejected");
+    println!("CAT-12 Cross-tab clipboard request rejected => {tab_err}");
+    assert!(matches!(
+        tab_pool.state(context.tab_id),
+        Some(RendererLifecycleState::Crashed { .. })
+    ));
+    assert!(tab_pool.worker_pid(context.tab_id).is_none());
+
+    // Same tab + same operation is insufficient: a compromised Renderer may
+    // prequeue an IPC request before the next user gesture. The random token
+    // for the later Ctrl+C must not authorize that stale message.
+    let mut stale_pool = TabRendererPool::new(probe_bin(), 1);
+    stale_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_CLIPBOARD_STALE_PREQUEUE",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect("stale-prequeue probe should complete its initial render");
+    let mut clipboard = SentinelClipboard {
+        text: Some("sentinel".into()),
+    };
+    let stale_err = stale_pool
+        .dispatch_input_event_with_action_and_clipboard(
+            context.tab_id,
+            &context,
+            None,
+            RendererInputEvent::KeyDown {
+                key: "c".into(),
+                shift: false,
+                ctrl: true,
+                alt: false,
+            },
+            64,
+            64,
+            true,
+            &mut clipboard,
+        )
+        .expect_err("a prequeued clipboard request must not borrow the next Ctrl+C gesture");
+    println!("CAT-12 Stale prequeued clipboard request rejected => {stale_err}");
+    assert!(matches!(
+        stale_pool.state(context.tab_id),
+        Some(RendererLifecycleState::Crashed { .. })
+    ));
+    assert!(stale_pool.worker_pid(context.tab_id).is_none());
+    assert_eq!(
+        clipboard.text.as_deref(),
+        Some("sentinel"),
+        "stale requests must never overwrite the system clipboard"
+    );
 }
