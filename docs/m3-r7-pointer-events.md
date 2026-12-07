@@ -2,7 +2,7 @@
 
 **Branch:** m3/r7-pointer-events-20261207
 **Base:** M3-R6 Broker-mediated clipboard (m3/r6-clipboard-mediation-20261207)
-**Status:** Local implementation and complete post-change Rust validation pass; hosted GUI CI pending.
+**Status:** Local validation PASS; GitHub Actions #2006 PASS on exact head 44842670840541ad0da9248ea5cae987dff70765; independent security review pending.
 
 ## Objective
 
@@ -23,17 +23,19 @@ Replace the sandboxed window's click-only bridge with a bounded, Broker-authenti
 
 ## Validation evidence
 
-- Confined Worker pointer tests selected by the pointer_ filter: **7/7 PASS** ? hover/active paint, click-on-release, release-target mismatch, input drag selection, pointer/mouse event order and coordinates, and link/form activation.
-- Cancelled pointerdown regression: **PASS** in the complete 997-test library suite ? compatibility mousedown and focus are suppressed.
+- Confined Worker pointer tests: **7/7 PASS** ? hover/active paint, click-on-release, release-target mismatch, input drag selection, pointer/mouse event order and coordinates, and link/form activation.
+- Cancelled pointerdown regression: **PASS** in the complete library suite ? compatibility mousedown and focus are suppressed.
 - CAT-11 adversarial suite: **13/13 PASS**, including pointer-down submission forgery ? Broker rejects opcode 0x0017 and terminates the Worker.
-- Full post-R7 cargo test --locked: **PASS** ? 997 library tests, 105 browser-binary tests, all integration targets, and doc tests; zero failures.
+- Full local cargo test --locked: **PASS** ? 997 library tests, 105 browser-binary tests, all integration targets and doc tests; zero failures.
 - cargo check --locked --all-targets: **PASS**.
 - cargo build --locked --bins: **PASS**.
-- Python syntax compilation, workflow YAML parse, rustfmt check, and git diff --check: **PASS**.
-- The first hosted Windows GUI pointer attempt exposed a test-oracle mismatch: the native window caption is Broker-owned chrome metadata and does not mirror the Worker-owned document.title. The sandboxed pointer test now validates a visible DOM status marker and actual screenshot pixels instead of reading the native caption.
-- The first revised hosted run passed the existing Windows GUI suite (**24/24**) and synthetic clipboard smoke, then exposed a pixel-probe issue: the target sample intersected antialiased button-label glyphs. The probe now samples the blank right side of the target; no browser input logic was changed for this test-only correction.
-- The final hosted Windows GUI pointer smoke rerun is pending.
-- Existing Untrusted-Web HOLD and Production HOLD remain active.
+- Python syntax, workflow YAML parse, rustfmt and git diff --check: **PASS**.
+- GitHub Actions run #2006 on the exact R7 head: **SUCCESS** ? native Windows tests/CLI, native Ubuntu tests/CLI, Windows GUI and Linux X11 GUI jobs all completed successfully.
+- Windows GUI evidence: **24/24 PASS**, synthetic Unicode clipboard **PASS**, Sandboxed Renderer Win32 pointer smoke **PASS**.
+- The pointer receipt confirms the actual Worker DOM event order and fields, with pixel evidence: base (204,51,51), hover (0,0,255), active (0,170,0), final DOM marker (0,170,0). See the [Windows GUI artifact](https://github.com/Lei-TzuY/toy-browser-engine/actions/runs/47882847734/artifacts/16087634414).
+- Linux X11 evidence: **24 PASS, U11 PARTIAL, U24 BLOCKED**. Shortcut routing: 11 scenarios / **62 trials / 0 failures**. U11's screenshot shows missing CJK glyph boxes because the runner has DejaVu but no CJK fallback font; the documented Linux font prerequisite remains. U24 is not an actual OS IME test and remains blocked because no composition adapter is present. See the [Linux X11 artifact](https://github.com/Lei-TzuY/toy-browser-engine/actions/runs/47882847734/artifacts/16088512186).
+- The Windows GUI result is not an IME result: the hosted runner reports native_ime_composition=false; actual Windows Bopomofo composition remains untested.
+- Existing Untrusted-Web HOLD and Production HOLD remain active. PR #301 remains Draft pending independent security review.
 
 ## Explicit limitations / non-claims
 

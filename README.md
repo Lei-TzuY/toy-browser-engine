@@ -97,21 +97,24 @@ still require platform-specific validation; the patch is not a general IME fix.
 
 ## Architecture
 
-`ResourceLoader` supplies bytes to HTML/CSS/script/image loading. The default
-`Browser::open` / `--window` path builds and executes its Document in the Broker
-process. The M3 draft's explicit headless `--sandboxed-renderer` path instead
-fetches top-level bytes in the Broker, then moves initial HTML parsing, DOM,
-inline/external scripts, linked stylesheets, `img src` loading, layout and paint
-into an OS-confined Renderer worker. CSS/script/image requests return through
-Broker mediation. This headless path is experimental: JavaScript Fetch/XHR,
-cookie/localStorage bridges, dynamic page-input events and interactive
-`--window` rendering are not yet migrated. It is not process-wide site isolation.
+ResourceLoader supplies bytes to HTML/CSS/script/image loading. The default
+Browser::open / --window path still builds and executes its Document in the
+Broker process. The explicit M3 --sandboxed-renderer path supports both
+headless rendering and an experimental interactive --sandboxed-renderer --window
+mode: the Broker fetches top-level bytes, while an OS-confined Renderer worker
+owns HTML parsing, DOM, inline/external scripts, linked stylesheets, img src
+loading, layout, paint and page input. The Broker mediates static subresources,
+top-level navigation, form submission and clipboard operations. The interactive
+path also routes keyboard/scroll input and primary-mouse pointer events through
+versioned Renderer IPC. This remains an experimental opt-in path, not process-wide
+site isolation or a safe arbitrary-web boundary.
 
-A browser turn routes input, settles network completions, starts queued requests,
-runs timers and animation frames, and drains microtasks at checkpoints. Tests
-use a manual clock or loopback synchronization. GUI tests deliberately wait for
-OS frames/events; the historical claim that no tests sleep is no longer accurate.
-
+The default in-process browser turn routes input, settles network completions,
+starts queued requests, runs timers and animation frames, and drains microtasks
+at checkpoints. The confined Worker does not yet have a complete timer/rAF and
+dynamic Fetch/XHR completion event loop. Tests use a manual clock or loopback
+synchronization. GUI tests deliberately wait for OS frames/events; the historical
+claim that no tests sleep is no longer accurate.
 ## CLI
 
 ```text
@@ -128,7 +131,7 @@ browser_engine [options] [<url-or-file> [<out.ppm>]]
   --dump-css      active stylesheets
   --benchmark     pipeline stress/timing experiment
   --sandboxed-renderer
-                  experimental headless confined Renderer (not --window)
+                  experimental confined Renderer (optionally with --window)
   --help          full command help
 ```
 
@@ -138,14 +141,16 @@ not comparisons against commercial browsers.
 
 ## Known limitations and security assumptions
 
-- The default application and interactive renderer share one process (`main`
-  Trusted-Content Research Preview). The M3 draft headless `--sandboxed-renderer`
-  path confines initial document parsing/JS/CSS/image rendering and mediates
-  subresources, but it is not wired into `--window`; that combination fails
-  closed. No complete site isolation or safe arbitrary-content boundary is
-  provided (**Untrusted-Web HOLD** and **Production HOLD** remain active; OS
-  sandbox work is tracked in Issue #293). Local navigation can access files
-  available to the user account; script file-containment tests do not replace
+- The default application path remains in-process (main Trusted-Content
+  Research Preview). The explicit M3 --sandboxed-renderer --window path uses
+  an OS-confined Renderer and Broker-mediated page input, forms, clipboard and
+  primary-mouse events, but remains experimental and opt-in. Dynamic Fetch/XHR,
+  cookie/localStorage bridges, Worker timers/rAF, full document selection,
+  contenteditable, pointer capture, touch/pen and cross-origin iframe Site
+  Isolation remain incomplete. No complete site isolation or safe arbitrary-
+  content boundary is provided (Untrusted-Web HOLD and Production HOLD remain
+  active; OS sandbox work is tracked in Issue #293). Local navigation can access
+  files available to the process; script file-containment tests do not replace
   OS isolation.
 - JavaScript, CSS, DOM and URL handling are incomplete. Modules, async/await,
   WebSocket/XMLHttpRequest, service workers and many modern Web APIs are not
