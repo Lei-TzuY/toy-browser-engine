@@ -939,7 +939,11 @@ fn run_window(
     // Per-tab rendered frames are cached; input IPC refreshes the target tab,
     // and a new Browser document generation causes a fresh RenderDocument.
     let mut sandbox_frames: HashMap<u64, (u64, usize, usize, Vec<u32>)> = HashMap::new();
+    // Track Worker processes separately from which document generation is
+    // currently loaded; a navigation can invalidate the document while the
+    // same Worker process remains alive.
     let mut renderer_tabs: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut renderer_workers: std::collections::HashSet<u64> = std::collections::HashSet::new();
 
     while window.is_open() {
         window_height = sync_window_size(
@@ -1095,6 +1099,7 @@ fn run_window(
                 }
 
                 if !renderer_tabs.contains(&tab_id) {
+                    renderer_workers.insert(tab_id);
                     match render_sandboxed_tab(pool, tab, width, height) {
                         Ok(pixels) => {
                             sandbox_frames.insert(
@@ -1161,13 +1166,14 @@ fn run_window(
             }
 
             let live_tabs: std::collections::HashSet<u64> = tabs.ids().collect();
-            let closed: Vec<u64> = renderer_tabs
+            let closed: Vec<u64> = renderer_workers
                 .iter()
                 .filter(|id| !live_tabs.contains(id))
                 .copied()
                 .collect();
             for id in closed {
                 pool.close_tab(id);
+                renderer_workers.remove(&id);
                 renderer_tabs.remove(&id);
                 sandbox_frames.remove(&id);
             }
@@ -1239,6 +1245,7 @@ fn run_window(
             );
 
             if !cached_exact_viewport {
+                renderer_workers.insert(tab_id);
                 renderer_tabs.insert(tab_id);
                 let rendered = if cached_same_generation {
                     match dispatch_sandboxed_input(
