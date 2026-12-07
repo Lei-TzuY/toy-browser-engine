@@ -15,9 +15,10 @@ use sha2::{Digest, Sha256};
 
 use crate::broker::u32_pixels_to_rgba;
 use crate::document::{Document, PointerState};
+use crate::input::{Key, KeyEvent, Modifiers};
 use crate::ipc::{
     checked_rgba_len, decode_broker_message, encode_hex, read_raw_frame, send_renderer_message,
-    BrokerToRenderer, IpcError, RendererToBroker,
+    BrokerToRenderer, IpcError, RendererInputEvent, RendererToBroker,
 };
 use crate::net::{LoadError, Resource, ResourceLoader, SubresourceRequest, Url};
 use crate::sandbox::{apply_worker_lockdown_at_startup, ConfinementReport};
@@ -179,6 +180,7 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
     let confinement: ConfinementReport = apply_worker_lockdown_at_startup(enable_seccomp);
     let confinement_json = confinement.to_json_line();
     let rpc = BrokerRpcResourceLoader::new();
+    let mut session: Option<RendererSession> = None;
 
     loop {
         let msg = match rpc.recv_broker_message() {
@@ -212,16 +214,34 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
                 return_pixels,
             } => {
                 rpc.set_tab_id(tab_id).map_err(io::Error::from)?;
-                let reply = render_document_ipc(
-                    tab_id,
-                    &url,
-                    &html,
-                    &css,
-                    width,
-                    height,
-                    return_pixels,
-                    &rpc,
-                );
+                match RendererSession::new(tab_id, &url, &html, &css, &rpc) {
+                    Ok(new_session) => {
+                        let reply = new_session.render(width, height, return_pixels);
+                        session = Some(new_session);
+                        rpc.send_message(&reply).map_err(io::Error::from)?;
+                    }
+                    Err(message) => {
+                        rpc.send_message(&RendererToBroker::Error { code: 5, message })
+                            .map_err(io::Error::from)?;
+                    }
+                }
+            }
+            BrokerToRenderer::DispatchInput {
+                tab_id,
+                event,
+                width,
+                height,
+                return_pixels,
+            } => {
+                let reply = match session.as_mut() {
+                    Some(current) if current.tab_id == tab_id => {
+                        current.dispatch_input(&event, &rpc, width, height, return_pixels)
+                    }
+                    _ => RendererToBroker::Error {
+                        code: 6,
+                        message: format!("no initialized Renderer session for tab {tab_id}"),
+                    },
+                };
                 rpc.send_message(&reply).map_err(io::Error::from)?;
             }
             BrokerToRenderer::SubresourceResponse { .. }
@@ -240,6 +260,164 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
     }
 }
 
+struct RendererSession {
+    tab_id: u64,
+    document: Document,
+    scroll_y: f32,
+}
+
+impl RendererSession {
+    fn new(
+        tab_id: u64,
+        url: &str,
+        html: &str,
+        css: &str,
+        loader: &dyn ResourceLoader,
+    ) -> Result<Self, String> {
+        let document_url =
+            Url::parse(url).map_err(|error| format!("invalid document URL: {error}"))?;
+        let mut document = Document::from_html_in_site_with_quiet_console(
+            html,
+            &document_url,
+            loader,
+            None,
+            Some(&document_url),
+            true,
+        );
+        if !css.trim().is_empty() {
+            document.append_stylesheet_text(css);
+        }
+        Ok(Self {
+            tab_id,
+            document,
+            scroll_y: 0.0,
+        })
+    }
+
+    fn dispatch_input(
+        &mut self,
+        event: &RendererInputEvent,
+        loader: &dyn ResourceLoader,
+        width: u32,
+        height: u32,
+        return_pixels: bool,
+    ) -> RendererToBroker {
+        match event {
+            RendererInputEvent::KeyDown {
+                key,
+                shift,
+                ctrl,
+                alt,
+            } => {
+                let event = KeyEvent::with_modifiers(
+                    key_from_dom_value(key),
+                    Modifiers {
+                        shift: *shift,
+                        ctrl: *ctrl,
+                        alt: *alt,
+                    },
+                );
+                let _unhandled_page_action = self.document.key_down_outcome(&event);
+            }
+            RendererInputEvent::KeyUp {
+                key,
+                shift,
+                ctrl,
+                alt,
+            } => {
+                let event = KeyEvent::with_modifiers(
+                    key_from_dom_value(key),
+                    Modifiers {
+                        shift: *shift,
+                        ctrl: *ctrl,
+                        alt: *alt,
+                    },
+                );
+                self.document.key_up(&event);
+            }
+            RendererInputEvent::ImePreedit { text, cursor } => {
+                self.document.set_ime_preedit(text, *cursor as usize);
+            }
+            RendererInputEvent::ImeCommit { text } => {
+                self.document.insert_text(text);
+            }
+            RendererInputEvent::FocusAt { x, y } => {
+                if let Some(target) = self.document.hit_test(*x as f32, *y as f32, width as f32) {
+                    // Hit-testing and caret placement do not change the
+                    // Document's active element. Focus explicitly first so
+                    // keyboard and IME events target the clicked control.
+                    if self.document.focus_path(&target) {
+                        self.document.place_caret_from_point(
+                            &target,
+                            *x as f32,
+                            *y as f32,
+                            width as f32,
+                            false,
+                        );
+                    }
+                }
+            }
+            RendererInputEvent::Scroll { delta_y } => {
+                self.scroll_y = (self.scroll_y + *delta_y as f32).max(0.0);
+            }
+        }
+        self.document.refresh_images(loader);
+        self.render(width, height, return_pixels)
+    }
+
+    fn render(&self, width: u32, height: u32, return_pixels: bool) -> RendererToBroker {
+        if let Err(error) = checked_rgba_len(width, height) {
+            return RendererToBroker::Error {
+                code: 4,
+                message: error.to_string(),
+            };
+        }
+        let canvas = self.document.render(
+            width as usize,
+            height as usize,
+            self.scroll_y,
+            &PointerState::default(),
+        );
+        let pixels = canvas.to_u32_buffer();
+        let non_white = pixels
+            .iter()
+            .filter(|&&pixel| (pixel & 0x00FF_FFFF) != 0x00FF_FFFF)
+            .count() as u32;
+        let rgba = u32_pixels_to_rgba(&pixels);
+        let hash = Sha256::digest(&rgba);
+        RendererToBroker::RenderResult {
+            tab_id: self.tab_id,
+            width,
+            height,
+            non_white_pixels: non_white,
+            sha256_hex: encode_hex(&hash),
+            rgba_pixels: if return_pixels { rgba } else { Vec::new() },
+        }
+    }
+}
+
+fn key_from_dom_value(value: &str) -> Key {
+    match value {
+        " " => Key::Character(' '),
+        "Enter" => Key::Enter,
+        "Tab" => Key::Tab,
+        "Backspace" => Key::Backspace,
+        "Delete" => Key::Delete,
+        "Escape" => Key::Escape,
+        "ArrowLeft" => Key::ArrowLeft,
+        "ArrowRight" => Key::ArrowRight,
+        "ArrowUp" => Key::ArrowUp,
+        "ArrowDown" => Key::ArrowDown,
+        "Home" => Key::Home,
+        "End" => Key::End,
+        "PageUp" => Key::PageUp,
+        "PageDown" => Key::PageDown,
+        other if other.chars().count() == 1 => Key::Character(other.chars().next().unwrap()),
+        other => Key::Other(other.to_string()),
+    }
+}
+
+#[cfg(test)]
 fn render_document_ipc(
     tab_id: u64,
     url: &str,
@@ -250,55 +428,9 @@ fn render_document_ipc(
     return_pixels: bool,
     loader: &dyn ResourceLoader,
 ) -> RendererToBroker {
-    if let Err(error) = checked_rgba_len(width, height) {
-        return RendererToBroker::Error {
-            code: 4,
-            message: error.to_string(),
-        };
-    }
-
-    let document_url = match Url::parse(url) {
-        Ok(url) => url,
-        Err(error) => {
-            return RendererToBroker::Error {
-                code: 5,
-                message: format!("invalid document URL: {error}"),
-            }
-        }
-    };
-
-    let mut document = Document::from_html_in_site_with_quiet_console(
-        html,
-        &document_url,
-        loader,
-        None,
-        Some(&document_url),
-        true,
-    );
-    if !css.trim().is_empty() {
-        document.append_stylesheet_text(css);
-    }
-    let canvas = document.render(
-        width as usize,
-        height as usize,
-        0.0,
-        &PointerState::default(),
-    );
-    let pixels = canvas.to_u32_buffer();
-    let non_white = pixels
-        .iter()
-        .filter(|&&pixel| (pixel & 0x00FF_FFFF) != 0x00FF_FFFF)
-        .count() as u32;
-    let rgba = u32_pixels_to_rgba(&pixels);
-    let hash = Sha256::digest(&rgba);
-
-    RendererToBroker::RenderResult {
-        tab_id,
-        width,
-        height,
-        non_white_pixels: non_white,
-        sha256_hex: encode_hex(&hash),
-        rgba_pixels: if return_pixels { rgba } else { Vec::new() },
+    match RendererSession::new(tab_id, url, html, css, loader) {
+        Ok(session) => session.render(width, height, return_pixels),
+        Err(message) => RendererToBroker::Error { code: 5, message },
     }
 }
 

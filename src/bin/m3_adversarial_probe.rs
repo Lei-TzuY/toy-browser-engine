@@ -90,7 +90,7 @@ fn main() {
                     if op == "send_raw_huge" {
                         let mut hdr = [0u8; 12];
                         hdr[0..4].copy_from_slice(b"TBIP");
-                        hdr[4..6].copy_from_slice(&1u16.to_le_bytes());
+                        hdr[4..6].copy_from_slice(&2u16.to_le_bytes());
                         hdr[6..8].copy_from_slice(&0x0014u16.to_le_bytes());
                         hdr[8..12].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
                         let _ = writer.write_all(&hdr);
@@ -144,6 +144,16 @@ fn main() {
             BrokerToRenderer::Shutdown => {
                 let _ = send_renderer_message(&mut writer, &RendererToBroker::ShutdownAck);
                 return;
+            }
+            BrokerToRenderer::DispatchInput { .. } => {
+                let _ = send_renderer_message(
+                    &mut writer,
+                    &RendererToBroker::Error {
+                        code: 98,
+                        message: "input dispatch is not part of the adversarial probe protocol"
+                            .into(),
+                    },
+                );
             }
             BrokerToRenderer::SubresourceResponse { .. }
             | BrokerToRenderer::SubresourceDenied { .. } => {}
