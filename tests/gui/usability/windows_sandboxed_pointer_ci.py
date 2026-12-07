@@ -133,7 +133,8 @@ target.addEventListener("click", function () {
         # chrome metadata, not the Worker-owned document.title.
         time.sleep(0.2)
         status_point = (170, 68 + 20)
-        target_point = (40, 68 + 70)
+        # Sample the far-right side of the target, away from antialiased label glyphs.
+        target_point = (170, 68 + 70)
         baseline = pixel(toy, output / "baseline.png", status_point)
         result["baseline_status_pixel"] = list(baseline)
         if baseline != (204, 51, 51):
