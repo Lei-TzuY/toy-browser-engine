@@ -902,10 +902,15 @@ impl TabRendererPool {
         // A page may request top-level navigation only as the response to an
         // explicit user click. Other input types must never become a navigation
         // capability merely because a compromised Worker emits that message.
-        let navigation_allowed = matches!(&event, RendererInputEvent::ClickAt { .. });
+        let navigation_allowed = matches!(
+            &event,
+            RendererInputEvent::ClickAt { .. } | RendererInputEvent::PointerUp { button: 0, .. }
+        );
         let submission_allowed = matches!(
             &event,
-            RendererInputEvent::ClickAt { .. } | RendererInputEvent::KeyDown { .. }
+            RendererInputEvent::ClickAt { .. }
+                | RendererInputEvent::PointerUp { button: 0, .. }
+                | RendererInputEvent::KeyDown { .. }
         );
         let allowed_clipboard_operation = match &event {
             RendererInputEvent::KeyDown {

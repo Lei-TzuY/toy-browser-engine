@@ -468,7 +468,19 @@ impl Document {
 
     /// The DOM path of the node at a point in page coordinates.
     pub fn hit_test(&self, x: f32, y: f32, viewport_width: f32) -> Option<NodePath> {
-        let styled = self.style_tree(viewport_width, &PointerState::default());
+        self.hit_test_with_pointer(x, y, viewport_width, &PointerState::default())
+    }
+
+    /// Hit-test against the current pointer state so :hover/:active layout
+    /// changes are reflected in the Worker-owned page.
+    pub fn hit_test_with_pointer(
+        &self,
+        x: f32,
+        y: f32,
+        viewport_width: f32,
+        pointer: &PointerState,
+    ) -> Option<NodePath> {
+        let styled = self.style_tree(viewport_width, pointer);
         let layout = self.layout(&styled, viewport_width);
         let node = layout.hit_test(x, y)?;
         dom_api::path_of(&self.dom, node)

@@ -136,6 +136,11 @@ jobs:
         run: |
           python tests/gui/usability/windows_clipboard_ci.py
           if ($LASTEXITCODE -ne 0) { throw "WIN_CLIPBOARD_FAILED_OR_BLOCKED; inspect ci-windows-native-clipboard receipt" }
+      - name: Sandboxed Renderer actual Win32 pointer event smoke
+        shell: pwsh
+        run: |
+          python tests/gui/usability/windows_sandboxed_pointer_ci.py --binary target/release/browser_engine.exe --output ci-windows-sandboxed-pointer
+          if ($LASTEXITCODE -ne 0) { throw "WIN_SANDBOXED_POINTER_FAILED_OR_BLOCKED; inspect ci-windows-sandboxed-pointer/receipt.json" }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -146,4 +151,5 @@ jobs:
             ci-windows-native-gui/
             ci-windows-native-gui-desktop-preflight.json
             ci-windows-native-clipboard/
+            ci-windows-sandboxed-pointer/
             ci-windows-ime-probe/

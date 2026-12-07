@@ -933,6 +933,7 @@ fn run_window(
     // Whether the button went down over the page, so dragging in from the
     // chrome does not paint page elements as :active.
     let mut press_on_page = false;
+    let mut last_page_pointer: Option<(u64, i32, i32)> = None;
     let mut ime_composing = false;
     let mut title = String::new();
     let mut text_cursor = false;
@@ -1001,6 +1002,30 @@ fn run_window(
         let is_middle_down = window.get_mouse_down(minifb::MouseButton::Middle);
         let position = window.get_mouse_pos(minifb::MouseMode::Pass);
         let point = position.map(|(x, y)| route_window(&tab.toolbar, x, y, height, tab.scroll_y));
+        if tab.browser.is_renderer_only() {
+            match point {
+                Some(WindowPoint::Page { x, y }) => {
+                    let pointer = (tab.id, x.round() as i32, y.round() as i32);
+                    if last_page_pointer != Some(pointer) {
+                        let buttons = if is_mouse_down && press_on_page { 1 } else { 0 };
+                        tab.queue_renderer_input_event(RendererInputEvent::PointerMove {
+                            x: pointer.1,
+                            y: pointer.2,
+                            buttons,
+                        });
+                        last_page_pointer = Some(pointer);
+                    }
+                }
+                _ => {
+                    if last_page_pointer.is_some_and(|(tab_id, _, _)| tab_id == tab.id) {
+                        tab.queue_renderer_input_event(RendererInputEvent::PointerLeave);
+                        last_page_pointer = None;
+                    }
+                }
+            }
+        } else {
+            last_page_pointer = None;
+        }
         match position {
             Some((x, y)) => {
                 strip.pointer_moved(x, y, count);
@@ -1036,9 +1061,10 @@ fn run_window(
                     } else {
                         press_on_page = true;
                         if tab.browser.is_renderer_only() {
-                            tab.queue_renderer_input_event(RendererInputEvent::ClickAt {
+                            tab.queue_renderer_input_event(RendererInputEvent::PointerDown {
                                 x: x.round() as i32,
                                 y: y.round() as i32,
+                                button: 0,
                                 shift,
                             });
                         } else {
@@ -1058,6 +1084,18 @@ fn run_window(
             }
         }
         if !is_mouse_down && was_mouse_down {
+            if press_on_page && tab.browser.is_renderer_only() {
+                let (x, y) = match point {
+                    Some(WindowPoint::Page { x, y }) => (x.round() as i32, y.round() as i32),
+                    _ => (-1, -1),
+                };
+                tab.queue_renderer_input_event(RendererInputEvent::PointerUp {
+                    x,
+                    y,
+                    button: 0,
+                    shift,
+                });
+            }
             let (x, y) = position.unwrap_or((-1.0, -1.0));
             tab_click = tab_click.or(strip.release(x, y, count));
             let navigation = tab.navigation();
