@@ -232,6 +232,9 @@ fn confined_renderer_click_dispatches_script_and_broker_navigation_request() {
                 frame.sha256_hex
             )
         }
+        TabInputOutcome::FormSubmission(_) => {
+            panic!("link click unexpectedly returned a form submission")
+        }
     };
     assert_eq!(request.tab_id, 19);
     assert_eq!(request.url, Url::parse("demo:///two.html").unwrap());

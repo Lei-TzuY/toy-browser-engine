@@ -61,6 +61,7 @@ pub struct RendererNavigationRequest {
 pub enum TabInputOutcome {
     Rendered(TabRenderOutcome),
     NavigationRequested(RendererNavigationRequest),
+    FormSubmission(crate::forms::Submission),
 }
 
 /// Per-tab lifecycle state tracked inside [`TabRendererPool`].
@@ -766,6 +767,12 @@ impl TabRendererPool {
                         IpcError::UnauthorizedMessage(0x0016),
                     ));
                 }
+                Ok(RendererToBroker::FormSubmission { .. }) => {
+                    return Err(Self::fail_entry(
+                        entry,
+                        IpcError::UnauthorizedMessage(crate::ipc::MSG_FORM_SUBMISSION),
+                    ));
+                }
                 Ok(RendererToBroker::Error { code, message }) => {
                     return Err(format!("renderer error ({code}): {message}"));
                 }
@@ -813,6 +820,9 @@ impl TabRendererPool {
             TabInputOutcome::NavigationRequested(_) => {
                 Err("renderer requested top-level navigation; caller must handle it".into())
             }
+            TabInputOutcome::FormSubmission(_) => {
+                Err("renderer requested form submission; caller must handle it".into())
+            }
         }
     }
 
@@ -831,6 +841,10 @@ impl TabRendererPool {
         // explicit user click. Other input types must never become a navigation
         // capability merely because a compromised Worker emits that message.
         let navigation_allowed = matches!(&event, RendererInputEvent::ClickAt { .. });
+        let submission_allowed = matches!(
+            &event,
+            RendererInputEvent::ClickAt { .. } | RendererInputEvent::KeyDown { .. }
+        );
         let timeout = self.base_timeout;
         let entry = self.renderers.get_mut(&tab_id).unwrap();
         let pid = entry.child.as_ref().map(ConfinedChild::pid).unwrap_or(0);
@@ -895,6 +909,27 @@ impl TabRendererPool {
                             rel,
                         },
                     ));
+                }
+                Ok(RendererToBroker::FormSubmission {
+                    tab_id: got_tab,
+                    method,
+                    url,
+                    entries,
+                }) => {
+                    if !submission_allowed || got_tab != tab_id || got_tab != ctx.tab_id {
+                        return Err(Self::fail_entry(
+                            entry,
+                            IpcError::UnauthorizedMessage(crate::ipc::MSG_FORM_SUBMISSION),
+                        ));
+                    }
+                    let url = Url::parse(&url).map_err(|error| {
+                        format!("Renderer returned invalid form action URL: {error}")
+                    })?;
+                    return Ok(TabInputOutcome::FormSubmission(crate::forms::Submission {
+                        method,
+                        url,
+                        entries,
+                    }));
                 }
                 Ok(req @ RendererToBroker::RequestSubresource { .. }) => {
                     let reply = match mediator {

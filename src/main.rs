@@ -61,8 +61,8 @@ Options:
   --sandboxed-renderer
                   render pages in a confined Worker; --window routes page
                   keyboard, IME, click and scroll events through Renderer IPC.
-                  Form submission, clipboard mediation and drag selection remain
-                  unsupported in this increment.
+                  URL-encoded GET/POST form submission is Broker-mediated.
+                  Clipboard mediation and full pointer/drag events remain unsupported.
   --quiet         skip the DOM and layout tree dumps
   --help          show this message";
 
@@ -1154,6 +1154,17 @@ fn run_window(
                             }
                             break;
                         }
+                        Ok(TabInputOutcome::FormSubmission(submission)) => {
+                            let previous_generation = tab.browser.renderer_generation();
+                            let outcome = tab.browser.submit_renderer_form(submission);
+                            tab.report_page_outcome(outcome);
+                            if tab.browser.renderer_generation() != previous_generation {
+                                tab.toolbar.navigation_succeeded();
+                                sandbox_frames.remove(&tab_id);
+                                renderer_tabs.remove(&tab_id);
+                            }
+                            break;
+                        }
                         Err(error) => {
                             notice = Some(format!("Sandboxed renderer input failed: {error}"));
                             let _ = pool.recover_tab(tab_id);
@@ -1260,6 +1271,9 @@ fn run_window(
                         }
                         Ok(TabInputOutcome::NavigationRequested(_)) => {
                             Err("unexpected navigation request during viewport repaint".into())
+                        }
+                        Ok(TabInputOutcome::FormSubmission(_)) => {
+                            Err("unexpected form submission during viewport repaint".into())
                         }
                         Err(error) => Err(error),
                     }
