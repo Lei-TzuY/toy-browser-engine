@@ -21,19 +21,19 @@ use crate::cookie_same_site::SameSiteRequestContext;
 use crate::cross_origin_resource_policy::CorpOriginRelation;
 use crate::document_policy_container::DocumentPolicyContainer;
 use crate::fetch_metadata::{
-    apply_fetch_metadata_headers, FetchMetadataDestination, FetchMetadataMode,
-    FetchMetadataSite,
+    apply_fetch_metadata_headers, FetchMetadataDestination, FetchMetadataMode, FetchMetadataSite,
 };
 use crate::hsts_network::HstsCacheRef;
 use crate::integrity_policy::{IntegrityPolicyDestination, IntegrityPolicyRequestMode};
 use crate::integrity_policy_headers::IntegrityPolicyContainer;
 use crate::ipc::{
-    checked_rgba_len, BrokerToRenderer, IpcError, RendererToBroker, MAX_IPC_SUBRESOURCE_BYTES,
+    checked_rgba_len, BrokerToRenderer, IpcError, RendererInputEvent, RendererToBroker,
+    MAX_IPC_SUBRESOURCE_BYTES,
 };
 use crate::net::scope::Requester;
 use crate::net::{FetchRequest, FetchResponse, HeaderMap, Method, Origin, ResourceLoader, Url};
 use crate::redirect_policy::RedirectPlanner;
-use crate::sandbox::{ConfinementConfig, ConfinementReport, ConfinedChild};
+use crate::sandbox::{ConfinedChild, ConfinementConfig, ConfinementReport};
 use crate::subresource_cors::validate_subresource_cors_response_with_origin;
 use crate::subresource_integrity_policy::enforce_subresource_integrity;
 
@@ -201,7 +201,10 @@ impl BrokerResourceMediator {
             "cors-credentials" => Some("use-credentials"),
             _ => None,
         };
-        let include_creds = matches!(mode.as_str(), "same-origin" | "cors-credentials" | "no-cors");
+        let include_creds = matches!(
+            mode.as_str(),
+            "same-origin" | "cors-credentials" | "no-cors"
+        );
 
         let mut planner = RedirectPlanner::default();
         let mut hop_url = parsed_url;
@@ -219,7 +222,10 @@ impl BrokerResourceMediator {
             } else if !matches!(hop_url.scheme(), "http" | "https") {
                 return BrokerToRenderer::SubresourceDenied {
                     request_id: *request_id,
-                    reason: format!("unsupported redirect subresource scheme: {}", hop_url.scheme()),
+                    reason: format!(
+                        "unsupported redirect subresource scheme: {}",
+                        hop_url.scheme()
+                    ),
                 };
             }
 
@@ -281,7 +287,12 @@ impl BrokerResourceMediator {
                 FetchMetadataSite::CrossSite
             };
 
-            let mut req = FetchRequest::new(effective_url.clone(), Method::Get, base_sanitized.clone(), None);
+            let mut req = FetchRequest::new(
+                effective_url.clone(),
+                Method::Get,
+                base_sanitized.clone(),
+                None,
+            );
             if mode == "same-origin" {
                 req.initiator = Some(ctx.committed_origin.clone());
             }
@@ -581,7 +592,12 @@ impl TabRendererPool {
     pub fn active_count(&self) -> usize {
         self.renderers
             .values()
-            .filter(|r| matches!(r.state, RendererLifecycleState::Ready | RendererLifecycleState::Starting))
+            .filter(|r| {
+                matches!(
+                    r.state,
+                    RendererLifecycleState::Ready | RendererLifecycleState::Starting
+                )
+            })
             .count()
     }
 
@@ -596,7 +612,9 @@ impl TabRendererPool {
     }
 
     pub fn confinement(&self, tab_id: u64) -> Option<&ConfinementReport> {
-        self.renderers.get(&tab_id).and_then(|r| r.confinement.as_ref())
+        self.renderers
+            .get(&tab_id)
+            .and_then(|r| r.confinement.as_ref())
     }
 
     /// Ensure tab `tab_id` has a live, handshake-verified confined Renderer.
@@ -732,12 +750,107 @@ impl TabRendererPool {
                     return Err(format!("renderer error ({code}): {message}"));
                 }
                 Ok(_) => {
-                    return Err(Self::fail_entry(
-                        entry,
-                        IpcError::UnknownMessageType(0),
-                    ));
+                    return Err(Self::fail_entry(entry, IpcError::UnknownMessageType(0)));
                 }
-                Err(err) => return Err(Self::fail_entry(entry, err)),
+                Err(err) => {
+                    let exit_code = child.try_exit_code();
+                    let diagnostic = match exit_code {
+                        Some(code) => IpcError::BrokenPipe(format!(
+                            "{err}; worker exited with code 0x{:08X}",
+                            code as u32
+                        )),
+                        None => err,
+                    };
+                    return Err(Self::fail_entry(entry, diagnostic));
+                }
+            }
+        }
+    }
+
+    /// Dispatch a stateful input event to an already initialized Renderer
+    /// session, servicing any Broker-mediated resource requests before returning
+    /// the next frame.
+    pub fn dispatch_input_event(
+        &mut self,
+        tab_id: u64,
+        ctx: &TabSecurityContext,
+        mediator: Option<&BrokerResourceMediator>,
+        event: RendererInputEvent,
+        width: u32,
+        height: u32,
+        return_pixels: bool,
+    ) -> Result<TabRenderOutcome, String> {
+        let _ = self.ensure_ready(tab_id)?;
+        let timeout = self.base_timeout;
+        let entry = self.renderers.get_mut(&tab_id).unwrap();
+        let pid = entry.child.as_ref().map(ConfinedChild::pid).unwrap_or(0);
+        let child = entry.child.as_mut().expect("ready entry must have child");
+
+        if let Err(err) = child.send(&BrokerToRenderer::DispatchInput {
+            tab_id,
+            event,
+            width,
+            height,
+            return_pixels,
+        }) {
+            return Err(Self::fail_entry(entry, err));
+        }
+
+        loop {
+            match child.recv_timeout(timeout) {
+                Ok(RendererToBroker::RenderResult {
+                    tab_id: got_tab,
+                    width: rw,
+                    height: rh,
+                    non_white_pixels,
+                    sha256_hex,
+                    rgba_pixels,
+                }) => {
+                    if got_tab != tab_id || rw != width || rh != height {
+                        return Err(Self::fail_entry(
+                            entry,
+                            IpcError::UnauthorizedMessage(0x0013),
+                        ));
+                    }
+                    return Ok(TabRenderOutcome {
+                        tab_id,
+                        worker_pid: pid,
+                        width: rw,
+                        height: rh,
+                        non_white_pixels,
+                        sha256_hex,
+                        rgba_pixels,
+                    });
+                }
+                Ok(req @ RendererToBroker::RequestSubresource { .. }) => {
+                    let reply = match mediator {
+                        Some(m) => m.handle_subresource_request(tab_id, ctx, &req),
+                        None => BrokerToRenderer::SubresourceDenied {
+                            request_id: 0,
+                            reason: "no BrokerResourceMediator wired".into(),
+                        },
+                    };
+                    if let Err(err) = child.send(&reply) {
+                        return Err(Self::fail_entry(entry, err));
+                    }
+                }
+                Ok(RendererToBroker::Error { code, message }) => {
+                    return Err(format!("renderer error ({code}): {message}"));
+                }
+                Ok(_) => {
+                    return Err(Self::fail_entry(entry, IpcError::UnknownMessageType(0)));
+                }
+                Err(err) => {
+                    let exit_code = child.try_exit_code();
+                    let diagnostic = match exit_code {
+                        Some(code) => IpcError::BrokenPipe(format!(
+                            "{err}; worker exited with code 0x{:08X}",
+                            code as u32
+                        )),
+                        None => err,
+                    };
+                    return Err(Self::fail_entry(entry, diagnostic));
+                }
             }
         }
     }
@@ -769,7 +882,9 @@ impl TabRendererPool {
     /// Borrow mutable handle to raw child (strictly for integration/adversarial tests).
     #[doc(hidden)]
     pub fn child_mut_for_test(&mut self, tab_id: u64) -> Option<&mut ConfinedChild> {
-        self.renderers.get_mut(&tab_id).and_then(|r| r.child.as_mut())
+        self.renderers
+            .get_mut(&tab_id)
+            .and_then(|r| r.child.as_mut())
     }
 
     /// Mark a tab Crashed cleanly when a test forces termination on raw child handle.

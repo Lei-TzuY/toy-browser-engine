@@ -180,3 +180,12 @@ This establishes initial-document rendering parity for the tested fixture; it is
 - Mediate JavaScript Fetch/XHR, dynamic resource requests, CSS `url()`/`@import`, response headers/final URLs, and cookie/localStorage APIs.
 - Add cross-origin iframe Site Isolation, adversarial parser/JS fuzzing, and independent Windows/Linux review.
 - Keep PR #295 and the R2 stack in Draft/HOLD until the full integration candidate and Reviewer C pass their gates.
+
+
+## M3-R3 Addendum — Stateful Renderer Input
+
+M3-R3 adds IPC protocol v2 and a persistent per-tab `RendererSession`. The confined Worker now retains its Document across input messages and supports key down/up, IME preedit/commit, focus/caret placement, and vertical scroll. Input messages remain bounded and tab-scoped; the Broker continues to mediate subresource requests and enforce the existing security context.
+
+The first end-to-end input test exposed that hit-testing and caret placement did not activate the target control. The Worker now calls `Document::focus_path` before placing the caret. A second failure showed that the previous fallback order loaded symbol/emoji fonts before CJK fonts and could exceed the existing 256 MiB Worker cap. Script-aware fallback prioritization fixes CJK/IME rendering without raising the cap or changing the 15-second CPU limit.
+
+See [m3-r3-stateful-renderer-input.md](m3-r3-stateful-renderer-input.md) for implementation details, validation evidence, and explicit non-claims. Untrusted-Web HOLD and Production HOLD remain active.

@@ -21,7 +21,7 @@ use std::time::Duration;
 /// Magic header identifying every Toy Browser IPC frame.
 pub const IPC_MAGIC: [u8; 4] = *b"TBIP";
 /// Current wire format version.
-pub const IPC_PROTOCOL_VERSION: u16 = 1;
+pub const IPC_PROTOCOL_VERSION: u16 = 2;
 /// Frame header length: `magic(4) + version(2) + msg_type(2) + payload_len(4)`.
 pub const IPC_HEADER_BYTES: usize = 12;
 
@@ -37,6 +37,8 @@ pub const MAX_IPC_URL_BYTES: usize = 4096;
 pub const MAX_IPC_HTML_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum subresource body size relayed across IPC.
 pub const MAX_IPC_SUBRESOURCE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_IPC_INPUT_TEXT_BYTES: usize = 64 * 1024;
+pub const MAX_IPC_KEY_VALUE_BYTES: usize = 64;
 /// Maximum extra headers per subresource request.
 pub const MAX_IPC_HEADER_COUNT: usize = 32;
 /// Maximum total size allowed on wire for `MSG_RENDER_RESULT` (pixels + metadata).
@@ -51,6 +53,7 @@ pub const MSG_RENDER_DOCUMENT: u16 = 0x0002;
 pub const MSG_SUBRESOURCE_RESPONSE: u16 = 0x0003;
 pub const MSG_SUBRESOURCE_DENIED: u16 = 0x0004;
 pub const MSG_SHUTDOWN: u16 = 0x0005;
+pub const MSG_DISPATCH_INPUT: u16 = 0x0006;
 
 pub const MSG_PONG: u16 = 0x0011;
 pub const MSG_REQUEST_SUBRESOURCE: u16 = 0x0012;
@@ -66,16 +69,30 @@ pub const MSG_PRIVILEGED_MIN: u16 = 0xFF00;
 pub enum IpcError {
     InvalidMagic([u8; 4]),
     UnsupportedVersion(u16),
-    FrameTooLarge { msg_type: u16, len: usize, max: usize },
+    FrameTooLarge {
+        msg_type: u16,
+        len: usize,
+        max: usize,
+    },
     UnknownMessageType(u16),
     UnauthorizedMessage(u16),
     TruncatedFrame(String),
     TrailingBytes(usize),
     InvalidUtf8,
-    InvalidDimensions { width: u32, height: u32 },
-    PixelDimensionMismatch { expected: usize, actual: usize },
-    StringTooLong { len: usize, max: usize },
+    InvalidDimensions {
+        width: u32,
+        height: u32,
+    },
+    PixelDimensionMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    StringTooLong {
+        len: usize,
+        max: usize,
+    },
     TooManyHeaders(usize),
+    InvalidInputEvent(String),
     TimedOut(Duration),
     BrokenPipe(String),
 }
@@ -107,7 +124,12 @@ impl fmt::Display for IpcError {
                 write!(f, "IPC field length {len} exceeds maximum {max}")
             }
             IpcError::TooManyHeaders(n) => write!(f, "too many IPC headers: {n}"),
-            IpcError::TimedOut(d) => write!(f, "IPC operation timed out after {} ms", d.as_millis()),
+            IpcError::InvalidInputEvent(message) => {
+                write!(f, "invalid Renderer input event: {message}")
+            }
+            IpcError::TimedOut(d) => {
+                write!(f, "IPC operation timed out after {} ms", d.as_millis())
+            }
             IpcError::BrokenPipe(msg) => write!(f, "IPC pipe broken: {msg}"),
         }
     }
@@ -128,6 +150,36 @@ impl From<IpcError> for io::Error {
 
 /// Messages sent from the trusted Broker to a confined Renderer worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RendererInputEvent {
+    KeyDown {
+        key: String,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    },
+    KeyUp {
+        key: String,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    },
+    ImePreedit {
+        text: String,
+        cursor: u32,
+    },
+    ImeCommit {
+        text: String,
+    },
+    FocusAt {
+        x: i32,
+        y: i32,
+    },
+    Scroll {
+        delta_y: i32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrokerToRenderer {
     Ping {
         nonce: u64,
@@ -137,6 +189,13 @@ pub enum BrokerToRenderer {
         url: String,
         html: String,
         css: String,
+        width: u32,
+        height: u32,
+        return_pixels: bool,
+    },
+    DispatchInput {
+        tab_id: u64,
+        event: RendererInputEvent,
         width: u32,
         height: u32,
         return_pixels: bool,
@@ -330,6 +389,11 @@ impl<'a> ReaderCursor<'a> {
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
+    fn read_i32(&mut self) -> Result<i32, IpcError> {
+        let s = self.take(4)?;
+        Ok(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
     fn read_u64(&mut self) -> Result<u64, IpcError> {
         let s = self.take(8)?;
         Ok(u64::from_le_bytes([
@@ -366,6 +430,130 @@ fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 
 fn write_str(out: &mut Vec<u8>, s: &str) {
     write_bytes(out, s.as_bytes());
+}
+
+fn encode_renderer_input_event(
+    out: &mut Vec<u8>,
+    event: &RendererInputEvent,
+) -> Result<(), IpcError> {
+    match event {
+        RendererInputEvent::KeyDown {
+            key,
+            shift,
+            ctrl,
+            alt,
+        }
+        | RendererInputEvent::KeyUp {
+            key,
+            shift,
+            ctrl,
+            alt,
+        } => {
+            if key.is_empty() || key.len() > MAX_IPC_KEY_VALUE_BYTES {
+                return Err(IpcError::StringTooLong {
+                    len: key.len(),
+                    max: MAX_IPC_KEY_VALUE_BYTES,
+                });
+            }
+            out.push(if matches!(event, RendererInputEvent::KeyDown { .. }) {
+                1
+            } else {
+                2
+            });
+            write_str(out, key);
+            out.push(u8::from(*shift));
+            out.push(u8::from(*ctrl));
+            out.push(u8::from(*alt));
+        }
+        RendererInputEvent::ImePreedit { text, cursor } => {
+            if text.len() > MAX_IPC_INPUT_TEXT_BYTES {
+                return Err(IpcError::StringTooLong {
+                    len: text.len(),
+                    max: MAX_IPC_INPUT_TEXT_BYTES,
+                });
+            }
+            out.push(3);
+            write_str(out, text);
+            out.extend_from_slice(&cursor.to_le_bytes());
+        }
+        RendererInputEvent::ImeCommit { text } => {
+            if text.len() > MAX_IPC_INPUT_TEXT_BYTES {
+                return Err(IpcError::StringTooLong {
+                    len: text.len(),
+                    max: MAX_IPC_INPUT_TEXT_BYTES,
+                });
+            }
+            out.push(4);
+            write_str(out, text);
+        }
+        RendererInputEvent::FocusAt { x, y } => {
+            out.push(5);
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+        }
+        RendererInputEvent::Scroll { delta_y } => {
+            out.push(6);
+            out.extend_from_slice(&delta_y.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
+fn decode_renderer_input_event(cur: &mut ReaderCursor<'_>) -> Result<RendererInputEvent, IpcError> {
+    let read_bool = |cur: &mut ReaderCursor<'_>| -> Result<bool, IpcError> {
+        match cur.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(IpcError::InvalidInputEvent(
+                "boolean flag must be 0 or 1".into(),
+            )),
+        }
+    };
+    match cur.read_u8()? {
+        tag @ (1 | 2) => {
+            let key = cur.read_str(MAX_IPC_KEY_VALUE_BYTES)?;
+            if key.is_empty() {
+                return Err(IpcError::InvalidInputEvent("key value is empty".into()));
+            }
+            let shift = read_bool(cur)?;
+            let ctrl = read_bool(cur)?;
+            let alt = read_bool(cur)?;
+            if tag == 1 {
+                Ok(RendererInputEvent::KeyDown {
+                    key,
+                    shift,
+                    ctrl,
+                    alt,
+                })
+            } else {
+                Ok(RendererInputEvent::KeyUp {
+                    key,
+                    shift,
+                    ctrl,
+                    alt,
+                })
+            }
+        }
+        3 => {
+            let text = cur.read_str(MAX_IPC_INPUT_TEXT_BYTES)?;
+            let cursor = cur.read_u32()?;
+            Ok(RendererInputEvent::ImePreedit { text, cursor })
+        }
+        4 => {
+            let text = cur.read_str(MAX_IPC_INPUT_TEXT_BYTES)?;
+            Ok(RendererInputEvent::ImeCommit { text })
+        }
+        5 => Ok(RendererInputEvent::FocusAt {
+            x: cur.read_i32()?,
+            y: cur.read_i32()?,
+        }),
+        6 => Ok(RendererInputEvent::Scroll {
+            delta_y: cur.read_i32()?,
+        }),
+        tag => Err(IpcError::InvalidInputEvent(format!(
+            "unknown event tag {tag}"
+        ))),
+    }
 }
 
 // ── Serialization & Deserialization ─────────────────────────────────────────
@@ -429,6 +617,21 @@ pub fn encode_broker_message(msg: &BrokerToRenderer) -> Result<(u16, Vec<u8>), I
             out.extend_from_slice(&height.to_le_bytes());
             out.push(u8::from(*return_pixels));
             Ok((MSG_RENDER_DOCUMENT, out))
+        }
+        BrokerToRenderer::DispatchInput {
+            tab_id,
+            event,
+            width,
+            height,
+            return_pixels,
+        } => {
+            let _ = checked_rgba_len(*width, *height)?;
+            out.extend_from_slice(&tab_id.to_le_bytes());
+            encode_renderer_input_event(&mut out, event)?;
+            out.extend_from_slice(&width.to_le_bytes());
+            out.extend_from_slice(&height.to_le_bytes());
+            out.push(u8::from(*return_pixels));
+            Ok((MSG_DISPATCH_INPUT, out))
         }
         BrokerToRenderer::SubresourceResponse {
             request_id,
@@ -494,6 +697,25 @@ pub fn decode_broker_message(frame: &RawFrame) -> Result<BrokerToRenderer, IpcEr
                 url,
                 html,
                 css,
+                width,
+                height,
+                return_pixels,
+            }
+        }
+        MSG_DISPATCH_INPUT => {
+            let tab_id = cur.read_u64()?;
+            let event = decode_renderer_input_event(&mut cur)?;
+            let width = cur.read_u32()?;
+            let height = cur.read_u32()?;
+            let _ = checked_rgba_len(width, height)?;
+            let return_pixels = match cur.read_u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(IpcError::TruncatedFrame("invalid boolean flag".into())),
+            };
+            BrokerToRenderer::DispatchInput {
+                tab_id,
+                event,
                 width,
                 height,
                 return_pixels,
@@ -827,6 +1049,80 @@ mod tests {
     }
 
     #[test]
+    fn roundtrip_stateful_renderer_input_events() {
+        let events = [
+            RendererInputEvent::KeyDown {
+                key: "a".into(),
+                shift: false,
+                ctrl: false,
+                alt: false,
+            },
+            RendererInputEvent::KeyUp {
+                key: "a".into(),
+                shift: false,
+                ctrl: false,
+                alt: false,
+            },
+            RendererInputEvent::ImePreedit {
+                text: "ㄊㄧ".into(),
+                cursor: 2,
+            },
+            RendererInputEvent::ImeCommit {
+                text: "測試".into(),
+            },
+            RendererInputEvent::FocusAt { x: 24, y: 36 },
+            RendererInputEvent::Scroll { delta_y: -120 },
+        ];
+
+        for event in events {
+            let message = BrokerToRenderer::DispatchInput {
+                tab_id: 7,
+                event,
+                width: 320,
+                height: 240,
+                return_pixels: true,
+            };
+            let (msg_type, payload) = encode_broker_message(&message).unwrap();
+            assert_eq!(msg_type, MSG_DISPATCH_INPUT);
+            let raw = RawFrame { msg_type, payload };
+            assert_eq!(decode_broker_message(&raw).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_input_event_and_non_boolean_flags() {
+        let mut unknown = Vec::new();
+        unknown.extend_from_slice(&7u64.to_le_bytes());
+        unknown.push(0x7F);
+        unknown.extend_from_slice(&320u32.to_le_bytes());
+        unknown.extend_from_slice(&240u32.to_le_bytes());
+        unknown.push(1);
+        assert!(matches!(
+            decode_broker_message(&RawFrame {
+                msg_type: MSG_DISPATCH_INPUT,
+                payload: unknown,
+            }),
+            Err(IpcError::InvalidInputEvent(_))
+        ));
+
+        let mut invalid_bool = Vec::new();
+        invalid_bool.extend_from_slice(&7u64.to_le_bytes());
+        invalid_bool.push(1);
+        write_str(&mut invalid_bool, "a");
+        invalid_bool.extend_from_slice(&[2, 0, 0]);
+        invalid_bool.extend_from_slice(&320u32.to_le_bytes());
+        invalid_bool.extend_from_slice(&240u32.to_le_bytes());
+        invalid_bool.push(1);
+        assert!(matches!(
+            decode_broker_message(&RawFrame {
+                msg_type: MSG_DISPATCH_INPUT,
+                payload: invalid_bool,
+            }),
+            Err(IpcError::InvalidInputEvent(_))
+        ));
+    }
+
+    #[test]
     fn rejects_invalid_magic_version_oversize_privileged_and_mismatch() {
         // Invalid magic
         let bad_magic = [b'B', b'A', b'D', b'!', 1, 0, 0x11, 0, 0, 0, 0, 0];
@@ -843,14 +1139,16 @@ mod tests {
         ));
 
         // Over-privileged opcode 0xFF01
-        let priv_op = [b'T', b'B', b'I', b'P', 1, 0, 0x01, 0xFF, 0, 0, 0, 0];
+        let priv_op = [b'T', b'B', b'I', b'P', 2, 0, 0x01, 0xFF, 0, 0, 0, 0];
         assert!(matches!(
             read_raw_frame(&mut priv_op.as_slice()),
             Err(IpcError::UnauthorizedMessage(0xFF01))
         ));
 
         // Oversized control payload 0xFFFF_FFFF rejected BEFORE allocation
-        let huge = [b'T', b'B', b'I', b'P', 1, 0, 0x14, 0, 0xFF, 0xFF, 0xFF, 0xFF];
+        let huge = [
+            b'T', b'B', b'I', b'P', 2, 0, 0x14, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
         assert!(matches!(
             read_raw_frame(&mut huge.as_slice()),
             Err(IpcError::FrameTooLarge { .. })
