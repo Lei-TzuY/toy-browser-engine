@@ -2,7 +2,7 @@
 //! process and confined Renderer worker processes.
 //!
 //! Security invariants enforced at deserialization time:
-//! - Explicit magic (`TBIP`) and protocol version (`1`) check.
+//! - Explicit magic (`TBIP`) and protocol version check (currently `3`).
 //! - Separate control-frame (`4 MiB`) and framebuffer (`16 MiB`) size caps
 //!   validated *before* buffer allocation.
 //! - `checked_mul` verification of viewport dimensions against `rgba_pixels.len()`.
@@ -21,7 +21,7 @@ use std::time::Duration;
 /// Magic header identifying every Toy Browser IPC frame.
 pub const IPC_MAGIC: [u8; 4] = *b"TBIP";
 /// Current wire format version.
-pub const IPC_PROTOCOL_VERSION: u16 = 2;
+pub const IPC_PROTOCOL_VERSION: u16 = 3;
 /// Frame header length: `magic(4) + version(2) + msg_type(2) + payload_len(4)`.
 pub const IPC_HEADER_BYTES: usize = 12;
 
@@ -60,6 +60,7 @@ pub const MSG_REQUEST_SUBRESOURCE: u16 = 0x0012;
 pub const MSG_RENDER_RESULT: u16 = 0x0013;
 pub const MSG_ERROR: u16 = 0x0014;
 pub const MSG_SHUTDOWN_ACK: u16 = 0x0015;
+pub const MSG_NAVIGATION_REQUEST: u16 = 0x0016;
 
 /// First reserved over-privileged opcode (always rejected by Broker).
 pub const MSG_PRIVILEGED_MIN: u16 = 0xFF00;
@@ -174,6 +175,11 @@ pub enum RendererInputEvent {
         x: i32,
         y: i32,
     },
+    ClickAt {
+        x: i32,
+        y: i32,
+        shift: bool,
+    },
     Scroll {
         delta_y: i32,
     },
@@ -229,6 +235,12 @@ pub enum RendererToBroker {
         mode: String,
         integrity: Option<String>,
         extra_headers: Vec<(String, String)>,
+    },
+    NavigationRequest {
+        tab_id: u64,
+        url: String,
+        referrerpolicy: Option<String>,
+        rel: Option<String>,
     },
     RenderResult {
         tab_id: u64,
@@ -495,6 +507,12 @@ fn encode_renderer_input_event(
             out.push(6);
             out.extend_from_slice(&delta_y.to_le_bytes());
         }
+        RendererInputEvent::ClickAt { x, y, shift } => {
+            out.push(7);
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            out.push(u8::from(*shift));
+        }
     }
     Ok(())
 }
@@ -549,6 +567,11 @@ fn decode_renderer_input_event(cur: &mut ReaderCursor<'_>) -> Result<RendererInp
         }),
         6 => Ok(RendererInputEvent::Scroll {
             delta_y: cur.read_i32()?,
+        }),
+        7 => Ok(RendererInputEvent::ClickAt {
+            x: cur.read_i32()?,
+            y: cur.read_i32()?,
+            shift: read_bool(cur)?,
         }),
         tag => Err(IpcError::InvalidInputEvent(format!(
             "unknown event tag {tag}"
@@ -802,6 +825,37 @@ pub fn encode_renderer_message(msg: &RendererToBroker) -> Result<(u16, Vec<u8>),
             }
             Ok((MSG_REQUEST_SUBRESOURCE, out))
         }
+        RendererToBroker::NavigationRequest {
+            tab_id,
+            url,
+            referrerpolicy,
+            rel,
+        } => {
+            if url.len() > MAX_IPC_URL_BYTES {
+                return Err(IpcError::StringTooLong {
+                    len: url.len(),
+                    max: MAX_IPC_URL_BYTES,
+                });
+            }
+            out.extend_from_slice(&tab_id.to_le_bytes());
+            write_str(&mut out, url);
+            for value in [referrerpolicy, rel] {
+                match value {
+                    Some(value) => {
+                        if value.len() > 1024 {
+                            return Err(IpcError::StringTooLong {
+                                len: value.len(),
+                                max: 1024,
+                            });
+                        }
+                        out.push(1);
+                        write_str(&mut out, value);
+                    }
+                    None => out.push(0),
+                }
+            }
+            Ok((MSG_NAVIGATION_REQUEST, out))
+        }
         RendererToBroker::RenderResult {
             tab_id,
             width,
@@ -887,6 +941,25 @@ pub fn decode_renderer_message(frame: &RawFrame) -> Result<RendererToBroker, Ipc
                 mode,
                 integrity,
                 extra_headers,
+            }
+        }
+        MSG_NAVIGATION_REQUEST => {
+            let tab_id = cur.read_u64()?;
+            let url = cur.read_str(MAX_IPC_URL_BYTES)?;
+            let read_optional = |cur: &mut ReaderCursor<'_>| -> Result<Option<String>, IpcError> {
+                match cur.read_u8()? {
+                    0 => Ok(None),
+                    1 => Ok(Some(cur.read_str(1024)?)),
+                    _ => Err(IpcError::TruncatedFrame("invalid Option tag".into())),
+                }
+            };
+            let referrerpolicy = read_optional(&mut cur)?;
+            let rel = read_optional(&mut cur)?;
+            RendererToBroker::NavigationRequest {
+                tab_id,
+                url,
+                referrerpolicy,
+                rel,
             }
         }
         MSG_RENDER_RESULT => {
@@ -1046,6 +1119,21 @@ mod tests {
         send_renderer_message(&mut r_wire, &r_msg).unwrap();
         let r_raw = read_raw_frame(&mut r_wire.as_slice()).unwrap();
         assert_eq!(decode_renderer_message(&r_raw).unwrap(), r_msg);
+
+        let navigation = RendererToBroker::NavigationRequest {
+            tab_id: 7,
+            url: "https://example.test/next".into(),
+            referrerpolicy: Some("strict-origin-when-cross-origin".into()),
+            rel: Some("noopener noreferrer".into()),
+        };
+        let mut navigation_wire = Vec::new();
+        send_renderer_message(&mut navigation_wire, &navigation).unwrap();
+        let navigation_raw = read_raw_frame(&mut navigation_wire.as_slice()).unwrap();
+        assert_eq!(navigation_raw.msg_type, MSG_NAVIGATION_REQUEST);
+        assert_eq!(
+            decode_renderer_message(&navigation_raw).unwrap(),
+            navigation
+        );
     }
 
     #[test]
@@ -1071,6 +1159,11 @@ mod tests {
                 text: "測試".into(),
             },
             RendererInputEvent::FocusAt { x: 24, y: 36 },
+            RendererInputEvent::ClickAt {
+                x: 24,
+                y: 36,
+                shift: true,
+            },
             RendererInputEvent::Scroll { delta_y: -120 },
         ];
 
@@ -1139,7 +1232,7 @@ mod tests {
         ));
 
         // Over-privileged opcode 0xFF01
-        let priv_op = [b'T', b'B', b'I', b'P', 2, 0, 0x01, 0xFF, 0, 0, 0, 0];
+        let priv_op = [b'T', b'B', b'I', b'P', 3, 0, 0x01, 0xFF, 0, 0, 0, 0];
         assert!(matches!(
             read_raw_frame(&mut priv_op.as_slice()),
             Err(IpcError::UnauthorizedMessage(0xFF01))
@@ -1147,7 +1240,7 @@ mod tests {
 
         // Oversized control payload 0xFFFF_FFFF rejected BEFORE allocation
         let huge = [
-            b'T', b'B', b'I', b'P', 2, 0, 0x14, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+            b'T', b'B', b'I', b'P', 3, 0, 0x14, 0, 0xFF, 0xFF, 0xFF, 0xFF,
         ];
         assert!(matches!(
             read_raw_frame(&mut huge.as_slice()),

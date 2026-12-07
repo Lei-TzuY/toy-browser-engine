@@ -16,6 +16,7 @@ use browser_engine::{
     async_nav::{AsyncNavOutcome, AsyncNavigationState},
     browser::{Browser, ClickOutcome},
     input::KeyEvent,
+    ipc::RendererInputEvent,
     net::{url_from_argument, LoadError},
 };
 
@@ -45,6 +46,7 @@ pub(crate) struct Tab {
     pub scroll_y: f32,
     pending_navigation: Option<AsyncNavigationState>,
     next_nav_id: u64,
+    renderer_input_events: Vec<RendererInputEvent>,
 }
 
 impl Tab {
@@ -57,6 +59,7 @@ impl Tab {
             scroll_y: 0.0,
             pending_navigation: None,
             next_nav_id: 1,
+            renderer_input_events: Vec::new(),
         }
     }
 
@@ -97,11 +100,27 @@ impl Tab {
         chrome_only: bool,
         clipboard: &mut dyn crate::clipboard::Clipboard,
     ) -> Option<Command> {
-        let dispatch = self
-            .toolbar
-            .dispatch_keys_with_clipboard(events, clipboard);
+        let dispatch = self.toolbar.dispatch_keys_with_clipboard(events, clipboard);
         if !chrome_only {
             for event in dispatch.page {
+                if self.browser.is_renderer_only() {
+                    let key = event.key.key_value();
+                    let modifiers = event.modifiers;
+                    self.renderer_input_events
+                        .push(RendererInputEvent::KeyDown {
+                            key: key.clone(),
+                            shift: modifiers.shift,
+                            ctrl: modifiers.ctrl,
+                            alt: modifiers.alt,
+                        });
+                    self.renderer_input_events.push(RendererInputEvent::KeyUp {
+                        key,
+                        shift: modifiers.shift,
+                        ctrl: modifiers.ctrl,
+                        alt: modifiers.alt,
+                    });
+                    continue;
+                }
                 let (outcome, prevented) = self.browser.key_down_with_default_check(&event);
                 if !prevented
                     && !matches!(outcome, ClickOutcome::Navigated(_))
@@ -141,21 +160,29 @@ impl Tab {
     /// Clear any uncommitted IME preedit on both the address bar and the DOM.
     pub(crate) fn clear_ime_preedit(&mut self) {
         self.toolbar.set_ime_preedit("", 0);
-        self.browser.document_mut().set_ime_preedit("", 0);
+        if self.browser.is_renderer_only() {
+            self.renderer_input_events
+                .push(RendererInputEvent::ImePreedit {
+                    text: String::new(),
+                    cursor: 0,
+                });
+        } else {
+            self.browser.document_mut().set_ime_preedit("", 0);
+        }
     }
 
     /// Focus the address bar (`Ctrl+L`) and drop any stale DOM IME preedit.
     pub(crate) fn focus_address(&mut self) {
         let current = self.browser.url().to_string();
         self.toolbar.focus_address(&current);
-        self.browser.document_mut().set_ime_preedit("", 0);
+        self.clear_page_ime_preedit();
     }
 
     /// Deliver a toolbar pointer press and drop stale DOM preedit if editing began.
     pub(crate) fn press_toolbar(&mut self, x: f32, y: f32, shift: bool) {
         let current = self.browser.url().to_string();
         self.toolbar.press(x, y, &current, shift);
-        self.browser.document_mut().set_ime_preedit("", 0);
+        self.clear_page_ime_preedit();
     }
 
     /// Route an uncommitted IME composition to whichever surface has focus
@@ -164,10 +191,38 @@ impl Tab {
     pub(crate) fn set_ime_preedit(&mut self, text: &str, cursor: usize) {
         if self.toolbar.is_editing() {
             self.toolbar.set_ime_preedit(text, cursor);
-            self.browser.document_mut().set_ime_preedit("", 0);
+            self.clear_page_ime_preedit();
+        } else if self.browser.is_renderer_only() {
+            self.renderer_input_events
+                .push(RendererInputEvent::ImePreedit {
+                    text: text.to_string(),
+                    cursor: cursor.min(u32::MAX as usize) as u32,
+                });
         } else {
             self.browser.document_mut().set_ime_preedit(text, cursor);
         }
+    }
+
+    fn clear_page_ime_preedit(&mut self) {
+        if self.browser.is_renderer_only() {
+            self.renderer_input_events
+                .push(RendererInputEvent::ImePreedit {
+                    text: String::new(),
+                    cursor: 0,
+                });
+        } else {
+            self.browser.document_mut().set_ime_preedit("", 0);
+        }
+    }
+
+    pub(crate) fn queue_renderer_input_event(&mut self, event: RendererInputEvent) {
+        if self.browser.is_renderer_only() {
+            self.renderer_input_events.push(event);
+        }
+    }
+
+    pub(crate) fn take_renderer_input_events(&mut self) -> Vec<RendererInputEvent> {
+        std::mem::take(&mut self.renderer_input_events)
     }
 
     /// Window-client caret rectangle `(x, y, line_height)` for positioning
@@ -179,6 +234,9 @@ impl Tab {
         toolbar_height: usize,
         width: usize,
     ) -> Option<(i32, i32, i32)> {
+        if self.browser.is_renderer_only() && !self.toolbar.is_editing() {
+            return None;
+        }
         if self.toolbar.is_editing() {
             let (x, y, h) = self.toolbar.caret_rect()?;
             Some((
@@ -187,10 +245,7 @@ impl Tab {
                 h.ceil().max(1.0) as i32,
             ))
         } else {
-            let (x, y, h) = self
-                .browser
-                .document()
-                .focused_caret_rect(width as f32)?;
+            let (x, y, h) = self.browser.document().focused_caret_rect(width as f32)?;
             let client_y = y - self.scroll_y + (tab_strip_height + toolbar_height) as f32;
             Some((
                 x.round() as i32,
@@ -405,6 +460,10 @@ impl Tabs {
 
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Tab> {
         self.tabs.iter_mut()
+    }
+
+    pub(crate) fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.tabs.iter().map(|tab| tab.id)
     }
 
     pub(crate) fn labels(&self) -> Vec<String> {

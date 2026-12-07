@@ -87,18 +87,3 @@ fn confined_renderer_owns_full_document_and_matches_reference_pixels() {
         "confined HTML/DOM/JS/CSS/image pipeline must match the trusted reference pixels"
     );
 }
-
-#[test]
-fn sandboxed_renderer_window_combination_fails_closed() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_browser_engine"))
-        .args(["--sandboxed-renderer", "--window", "--quiet"])
-        .output()
-        .expect("browser_engine binary should start");
-
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("headless rendering only"),
-        "unexpected fail-closed diagnostic: {stderr}"
-    );
-}

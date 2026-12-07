@@ -7,14 +7,18 @@
 //  Everything else — loading, parsing, styling, layout, paint, navigation —
 //  lives in the library.
 
-use std::{env, fs, process};
+use std::{collections::HashMap, env, fs, process};
 
 use browser_engine::{
-    broker::{BrokerResourceMediator, rgba_to_u32_pixels, TabRendererPool, TabSecurityContext},
+    broker::{
+        rgba_to_u32_pixels, BrokerResourceMediator, TabInputOutcome, TabRendererPool,
+        TabSecurityContext,
+    },
     browser::Browser,
     css::parser::Color,
     document::PointerState,
     dom::NodeType,
+    ipc::RendererInputEvent,
     layout::{BoxType, LayoutBox},
     net::{url_from_argument, DefaultLoader, LoadError, Url},
     paint::Canvas,
@@ -55,9 +59,10 @@ Options:
   --dump-html     serialize and print the DOM tree as HTML markup
   --dump-css      dump all active CSS stylesheet rules
   --sandboxed-renderer
-                  headless rendering: Broker supplies top-level bytes; the
-                  worker owns HTML/DOM/scripts/CSS/images. --window remains
-                  HOLD until page-input IPC is implemented
+                  render pages in a confined Worker; --window routes page
+                  keyboard, IME, click and scroll events through Renderer IPC.
+                  Form submission, clipboard mediation and drag selection remain
+                  unsupported in this increment.
   --quiet         skip the DOM and layout tree dumps
   --help          show this message";
 
@@ -77,6 +82,19 @@ struct Options {
     quiet: bool,
 }
 
+fn sandboxed_options_error(options: &Options) -> Option<&'static str> {
+    (options.sandboxed_renderer
+        && (options.show_stats
+            || options.show_inspect
+            || options.show_benchmark
+            || options.show_json_stats
+            || options.show_dump_html
+            || options.show_dump_css))
+        .then_some(
+            "--sandboxed-renderer supports the isolated headless and --window paths; Broker-side DOM inspection and statistics remain unavailable",
+        )
+}
+
 fn main() {
     let options = match parse_options(env::args().skip(1)) {
         Ok(options) => options,
@@ -86,18 +104,8 @@ fn main() {
         }
     };
 
-    if options.sandboxed_renderer
-        && (options.show_window
-            || options.show_stats
-            || options.show_inspect
-            || options.show_benchmark
-            || options.show_json_stats
-            || options.show_dump_html
-            || options.show_dump_css)
-    {
-        eprintln!(
-            "--sandboxed-renderer currently supports headless rendering only; page-input IPC and Broker-side DOM inspection remain HOLD"
-        );
+    if let Some(message) = sandboxed_options_error(&options) {
+        eprintln!("{message}");
         process::exit(2);
     }
 
@@ -127,8 +135,8 @@ fn main() {
 
     if !options.quiet {
         if options.sandboxed_renderer {
-            println!("Sandboxed headless load: {url}");
-            println!("HTML parsing, scripts, styles and images run in renderer_worker.");
+            println!("Sandboxed renderer load: {url}");
+            println!("Page DOM, scripts, layout and paint run in renderer_worker; the Broker owns navigation and subresource policy.");
         } else {
             print_document(&browser, options.width);
         }
@@ -176,7 +184,15 @@ fn main() {
         // Every new tab starts its own session at the page the window opened
         // with, through a loader of its own.
         let home = url.clone();
-        let open_tab = move || Browser::open(Box::new(loader(demo_site)), &home);
+        let sandboxed = options.sandboxed_renderer;
+        let open_tab = move || {
+            let tab_loader = Box::new(loader(demo_site));
+            if sandboxed {
+                Browser::open_sandboxed(tab_loader, &home)
+            } else {
+                Browser::open(tab_loader, &home)
+            }
+        };
         // The CLI output that follows describes the tab that was active when
         // the window closed.
         browser = match run_window(
@@ -203,7 +219,12 @@ fn main() {
     }
 
     if options.show_benchmark {
-        run_benchmark(&browser, options.width, options.height, sandbox_pool.as_mut());
+        run_benchmark(
+            &browser,
+            options.width,
+            options.height,
+            sandbox_pool.as_mut(),
+        );
     }
 
     if options.show_json_stats {
@@ -696,9 +717,11 @@ fn dispatch_frame_actions_with_mode(
                     }
                     ChromeShortcut::ScrollDown if !tab.toolbar.is_editing() => {
                         tab.scroll_y += 40.0;
+                        tab.queue_renderer_input_event(RendererInputEvent::Scroll { delta_y: 40 });
                     }
                     ChromeShortcut::ScrollUp if !tab.toolbar.is_editing() => {
-                        tab.scroll_y -= 40.0;
+                        tab.scroll_y = (tab.scroll_y - 40.0).max(0.0);
+                        tab.queue_renderer_input_event(RendererInputEvent::Scroll { delta_y: -40 });
                     }
                     _ => {}
                 }
@@ -732,9 +755,7 @@ fn dispatch_frame_actions_with_mode(
                     run_or_start(tabs.active_mut(), cmd);
                 }
                 let tab = tabs.active_mut();
-                if let Some(cmd) =
-                    tab.handle_keys_with_clipboard(vec![event], false, clipboard)
-                {
+                if let Some(cmd) = tab.handle_keys_with_clipboard(vec![event], false, clipboard) {
                     if was_editing {
                         run_or_start(tab, cmd);
                         toolbar_exited = true;
@@ -776,6 +797,61 @@ fn sync_window_size(
     chrome_height + *height
 }
 
+fn sandboxed_tab_context(tab: &tabs::Tab) -> (TabSecurityContext, BrokerResourceMediator) {
+    let ctx = TabSecurityContext::from_document_url(
+        tab.id,
+        tab.browser.url().clone(),
+        Some(tab.browser.site()),
+        tab.browser.cookie_jar(),
+        tab.browser.hsts_cache(),
+    );
+    let mediator = BrokerResourceMediator::new(tab.browser.loader_arc());
+    (ctx, mediator)
+}
+
+fn render_sandboxed_tab(
+    pool: &mut TabRendererPool,
+    tab: &tabs::Tab,
+    width: usize,
+    height: usize,
+) -> Result<Vec<u32>, String> {
+    let html = tab
+        .browser
+        .renderer_source_html()
+        .ok_or_else(|| "tab is not in renderer-only mode".to_string())?;
+    let (ctx, mediator) = sandboxed_tab_context(tab);
+    let outcome = pool.render_tab(
+        tab.id,
+        &ctx,
+        Some(&mediator),
+        html,
+        "",
+        width as u32,
+        height as u32,
+        true,
+    )?;
+    Ok(rgba_to_u32_pixels(&outcome.rgba_pixels))
+}
+
+fn dispatch_sandboxed_input(
+    pool: &mut TabRendererPool,
+    tab: &tabs::Tab,
+    event: RendererInputEvent,
+    width: usize,
+    height: usize,
+) -> Result<TabInputOutcome, String> {
+    let (ctx, mediator) = sandboxed_tab_context(tab);
+    pool.dispatch_input_event_with_action(
+        tab.id,
+        &ctx,
+        Some(&mediator),
+        event,
+        width as u32,
+        height as u32,
+        true,
+    )
+}
+
 /// Render the original response inside an OS-confined Renderer. The Broker
 /// Document is intentionally empty; page HTML is never parsed in this process.
 fn render_browser_sandboxed(
@@ -807,7 +883,11 @@ fn render_browser_sandboxed(
         true,
     )?;
     let mut canvas = Canvas::new(width, height, Color::rgb(255, 255, 255));
-    for (dst, src) in canvas.pixels.chunks_exact_mut(3).zip(outcome.rgba_pixels.chunks_exact(4)) {
+    for (dst, src) in canvas
+        .pixels
+        .chunks_exact_mut(3)
+        .zip(outcome.rgba_pixels.chunks_exact(4))
+    {
         dst[0] = src[0];
         dst[1] = src[1];
         dst[2] = src[2];
@@ -856,6 +936,14 @@ fn run_window(
     // A window-level message, such as a new tab that failed to load. It
     // leads the title until the next tab action.
     let mut notice: Option<String> = None;
+    // Per-tab rendered frames are cached; input IPC refreshes the target tab,
+    // and a new Browser document generation causes a fresh RenderDocument.
+    let mut sandbox_frames: HashMap<u64, (u64, usize, usize, Vec<u32>)> = HashMap::new();
+    // Track Worker processes separately from which document generation is
+    // currently loaded; a navigation can invalidate the document while the
+    // same Worker process remains alive.
+    let mut renderer_tabs: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut renderer_workers: std::collections::HashSet<u64> = std::collections::HashSet::new();
 
     while window.is_open() {
         window_height = sync_window_size(
@@ -872,7 +960,10 @@ fn run_window(
 
         if let Some((_, wheel_y)) = window.get_scroll_wheel() {
             if wheel_y != 0.0 {
-                tabs.active_mut().scroll_y -= wheel_y * 30.0;
+                let delta_y = (-wheel_y * 30.0).round() as i32;
+                let tab = tabs.active_mut();
+                tab.scroll_y = (tab.scroll_y + delta_y as f32).max(0.0);
+                tab.queue_renderer_input_event(RendererInputEvent::Scroll { delta_y });
             }
         }
 
@@ -941,16 +1032,26 @@ fn run_window(
                         tab.toolbar.cancel();
                     } else {
                         press_on_page = true;
-                        let outcome =
-                            tab.browser.click_at_with_shift(x, y, width as f32, shift);
-                        tab.report_page_outcome(outcome);
+                        if tab.browser.is_renderer_only() {
+                            tab.queue_renderer_input_event(RendererInputEvent::ClickAt {
+                                x: x.round() as i32,
+                                y: y.round() as i32,
+                                shift,
+                            });
+                        } else {
+                            let outcome =
+                                tab.browser.click_at_with_shift(x, y, width as f32, shift);
+                            tab.report_page_outcome(outcome);
+                        }
                     }
                 }
                 _ => {}
             }
         } else if is_mouse_down && was_mouse_down && press_on_page {
             if let Some(WindowPoint::Page { x, y }) = point {
-                tab.browser.drag_selection_to(x, y, width as f32);
+                if !tab.browser.is_renderer_only() {
+                    tab.browser.drag_selection_to(x, y, width as f32);
+                }
             }
         }
         if !is_mouse_down && was_mouse_down {
@@ -983,13 +1084,109 @@ fn run_window(
             press_on_page = false;
         }
 
+        // Page events are delivered only to the active tab's persistent
+        // confined Worker. The Broker shadow Document is never used as a
+        // fallback for sandboxed pages.
+        if let Some(pool) = sandbox_pool.as_deref_mut() {
+            // Drain every tab's queued input, not only the final active tab:
+            // actions are captured chronologically, and a tab switch later in
+            // the same frame must not postpone earlier keystrokes indefinitely.
+            for tab in tabs.iter_mut() {
+                let tab_id = tab.id;
+                let events = tab.take_renderer_input_events();
+                if events.is_empty() {
+                    continue;
+                }
+
+                if !renderer_tabs.contains(&tab_id) {
+                    renderer_workers.insert(tab_id);
+                    match render_sandboxed_tab(pool, tab, width, height) {
+                        Ok(pixels) => {
+                            sandbox_frames.insert(
+                                tab_id,
+                                (tab.browser.renderer_generation(), width, height, pixels),
+                            );
+                            renderer_tabs.insert(tab_id);
+                        }
+                        Err(error) => {
+                            notice = Some(format!("Sandboxed renderer startup failed: {error}"));
+                            continue;
+                        }
+                    }
+                }
+
+                for event in events {
+                    match dispatch_sandboxed_input(pool, tab, event, width, height) {
+                        Ok(TabInputOutcome::Rendered(rendered)) => {
+                            sandbox_frames.insert(
+                                tab_id,
+                                (
+                                    tab.browser.renderer_generation(),
+                                    width,
+                                    height,
+                                    rgba_to_u32_pixels(&rendered.rgba_pixels),
+                                ),
+                            );
+                        }
+                        Ok(TabInputOutcome::NavigationRequested(request)) => {
+                            if request.tab_id != tab_id {
+                                notice = Some(
+                                    "Renderer navigation rejected: tab identity mismatch".into(),
+                                );
+                                break;
+                            }
+                            let target = request.url.clone();
+                            match tab.browser.follow_link_with_policy(
+                                &request.url,
+                                request.referrerpolicy,
+                                request.rel,
+                            ) {
+                                Ok(()) => {
+                                    tab.scroll_y = 0.0;
+                                    tab.toolbar.navigation_succeeded();
+                                    sandbox_frames.remove(&tab_id);
+                                    renderer_tabs.remove(&tab_id);
+                                    println!("→ {target}");
+                                }
+                                Err(error) => {
+                                    notice = Some(format!("Could not open {target}: {error}"));
+                                }
+                            }
+                            break;
+                        }
+                        Err(error) => {
+                            notice = Some(format!("Sandboxed renderer input failed: {error}"));
+                            let _ = pool.recover_tab(tab_id);
+                            sandbox_frames.remove(&tab_id);
+                            renderer_tabs.remove(&tab_id);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let live_tabs: std::collections::HashSet<u64> = tabs.ids().collect();
+            let closed: Vec<u64> = renderer_workers
+                .iter()
+                .filter(|id| !live_tabs.contains(id))
+                .copied()
+                .collect();
+            for id in closed {
+                pool.close_tab(id);
+                renderer_workers.remove(&id);
+                renderer_tabs.remove(&id);
+                sandbox_frames.remove(&id);
+            }
+        }
         // ── Async navigation poll & Event loop ────────────────────────────
         // Poll pending non-blocking top-level navigations on every frame before
         // ticking timers/rAF so completed navigations paint cleanly without
         // blocking the 60 Hz UI thread on slow or unreachable endpoints.
         for tab in tabs.iter_mut() {
             tab.poll_async_navigation();
-            tab.browser.tick();
+            if !tab.browser.is_renderer_only() {
+                tab.browser.tick();
+            }
         }
 
         // ── Draw ──────────────────────────────────────────────────────────
@@ -998,9 +1195,11 @@ fn run_window(
             .to_u32_buffer();
         let tab = tabs.active_mut();
         let tab_id = tab.id;
-        let max_scroll =
-            (tab.browser.document().content_height(width as f32) - height as f32).max(0.0);
-        tab.scroll_y = tab.scroll_y.clamp(0.0, max_scroll);
+        if !tab.browser.is_renderer_only() {
+            let max_scroll =
+                (tab.browser.document().content_height(width as f32) - height as f32).max(0.0);
+            tab.scroll_y = tab.scroll_y.clamp(0.0, max_scroll);
+        }
 
         // Hover is worked out against the tab on screen now, which may not
         // be the one the pointer was routed to earlier in the frame.
@@ -1010,8 +1209,11 @@ fn run_window(
                 _ => None,
             }
         });
-        let hovered =
-            page_point.and_then(|(x, y)| tab.browser.document().hit_test(x, y, width as f32));
+        let hovered = if tab.browser.is_renderer_only() {
+            None
+        } else {
+            page_point.and_then(|(x, y)| tab.browser.document().hit_test(x, y, width as f32))
+        };
         let active = (is_mouse_down && press_on_page)
             .then(|| hovered.clone())
             .flatten();
@@ -1022,9 +1224,7 @@ fn run_window(
         };
 
         #[cfg(target_os = "windows")]
-        if let Some((cx, cy, ch)) =
-            tab.ime_cursor_area(TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, width)
-        {
+        if let Some((cx, cy, ch)) = tab.ime_cursor_area(TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, width) {
             window.set_ime_cursor_area(cx, cy, ch);
         }
         let navigation = tab.navigation();
@@ -1032,36 +1232,59 @@ fn run_window(
             .toolbar
             .paint(&tab.browser.url().to_string(), navigation);
         if let Some(pool) = sandbox_pool.as_deref_mut() {
-            let html = browser_engine::script::dom_api::outer_html(&tab.browser.document().dom);
-            let hsts = std::rc::Rc::new(std::cell::RefCell::new(
-                browser_engine::hsts::HstsCache::new(),
-            ));
-            let ctx = TabSecurityContext::from_document_url(
-                tab_id,
-                tab.browser.url().clone(),
-                None,
-                tab.browser.cookie_jar(),
-                hsts,
+            let current_generation = tab.browser.renderer_generation();
+            let cached_same_generation = sandbox_frames
+                .get(&tab_id)
+                .is_some_and(|(generation, _, _, _)| *generation == current_generation);
+            let cached_exact_viewport = sandbox_frames.get(&tab_id).is_some_and(
+                |(generation, cached_width, cached_height, _)| {
+                    *generation == current_generation
+                        && *cached_width == width
+                        && *cached_height == height
+                },
             );
-            match pool.render_tab(
-                tab_id,
-                &ctx,
-                None,
-                &html,
-                "",
-                width as u32,
-                height as u32,
-                true,
-            ) {
-                Ok(out) => {
-                    frame.extend(bar.to_u32_buffer());
-                    frame.extend(rgba_to_u32_pixels(&out.rgba_pixels));
+
+            if !cached_exact_viewport {
+                renderer_workers.insert(tab_id);
+                renderer_tabs.insert(tab_id);
+                let rendered = if cached_same_generation {
+                    match dispatch_sandboxed_input(
+                        pool,
+                        tab,
+                        RendererInputEvent::Scroll { delta_y: 0 },
+                        width,
+                        height,
+                    ) {
+                        Ok(TabInputOutcome::Rendered(outcome)) => {
+                            Ok(rgba_to_u32_pixels(&outcome.rgba_pixels))
+                        }
+                        Ok(TabInputOutcome::NavigationRequested(_)) => {
+                            Err("unexpected navigation request during viewport repaint".into())
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    render_sandboxed_tab(pool, tab, width, height)
+                };
+
+                match rendered {
+                    Ok(pixels) => {
+                        sandbox_frames.insert(tab_id, (current_generation, width, height, pixels));
+                    }
+                    Err(error) => {
+                        notice = Some(format!("Sandboxed renderer failed: {error}"));
+                        let _ = pool.recover_tab(tab_id);
+                        sandbox_frames.remove(&tab_id);
+                        renderer_tabs.remove(&tab_id);
+                    }
                 }
-                Err(_) => {
-                    let _ = pool.recover_tab(tab_id);
-                    let page = tab.browser.render(width, height, tab.scroll_y, &pointer);
-                    frame.extend(compose(&bar, &page));
-                }
+            }
+
+            frame.extend(bar.to_u32_buffer());
+            if let Some((_, _, _, pixels)) = sandbox_frames.get(&tab_id) {
+                frame.extend(pixels.iter().copied());
+            } else {
+                frame.extend(Canvas::new(width, height, Color::rgb(255, 255, 255)).to_u32_buffer());
             }
         } else {
             let page = tab.browser.render(width, height, tab.scroll_y, &pointer);
@@ -1117,6 +1340,31 @@ mod tests {
         layout::Rect,
         net::{MemoryLoader, Url},
     };
+
+    #[test]
+    fn sandboxed_renderer_window_options_are_accepted() {
+        let options = parse_options(
+            vec![
+                "--sandboxed-renderer".to_string(),
+                "--window".to_string(),
+                "--quiet".to_string(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        assert!(options.sandboxed_renderer);
+        assert!(options.show_window);
+        assert_eq!(sandboxed_options_error(&options), None);
+    }
+
+    #[test]
+    fn sandboxed_renderer_still_rejects_broker_dom_diagnostics() {
+        let options = parse_options(
+            vec!["--sandboxed-renderer".to_string(), "--stats".to_string()].into_iter(),
+        )
+        .unwrap();
+        assert!(sandboxed_options_error(&options).is_some());
+    }
 
     const WIDTH: usize = 800;
 

@@ -357,6 +357,51 @@ impl RendererSession {
                     }
                 }
             }
+            RendererInputEvent::ClickAt { x, y, shift } => {
+                if let Some(target) = self.document.hit_test(*x as f32, *y as f32, width as f32) {
+                    self.document.focus_from_click(&target);
+                    if let Some(focused) = self.document.focused_path() {
+                        self.document.place_caret_from_point(
+                            &focused,
+                            *x as f32,
+                            *y as f32,
+                            width as f32,
+                            *shift,
+                        );
+                    }
+                    let click = {
+                        let document = &mut self.document;
+                        document
+                            .runtime
+                            .dispatch_event(&mut document.dom, &target, "click")
+                    };
+                    let submitted = self.document.apply_pending_actions();
+                    self.document.run_microtask_checkpoint();
+                    if submitted.is_some() {
+                        return RendererToBroker::Error {
+                            code: 7,
+                            message: "programmatic form submission is not yet routed by the Broker"
+                                .into(),
+                        };
+                    }
+                    if !click.default_prevented {
+                        if matches!(
+                            self.document.activate(&target),
+                            crate::document::PageAction::Submit(_)
+                        ) {
+                            return RendererToBroker::Error {
+                                code: 8,
+                                message: "form submission is not yet routed by the Broker".into(),
+                            };
+                        }
+                        if let Some(request) =
+                            renderer_navigation_request(&self.document, self.tab_id, &target)
+                        {
+                            return request;
+                        }
+                    }
+                }
+            }
             RendererInputEvent::Scroll { delta_y } => {
                 self.scroll_y = (self.scroll_y + *delta_y as f32).max(0.0);
             }
@@ -394,6 +439,31 @@ impl RendererSession {
             rgba_pixels: if return_pixels { rgba } else { Vec::new() },
         }
     }
+}
+
+fn renderer_navigation_request(
+    document: &Document,
+    tab_id: u64,
+    path: &[usize],
+) -> Option<RendererToBroker> {
+    for ancestor in crate::script::dom_api::ancestor_paths(path) {
+        let node = crate::script::dom_api::node_at(&document.dom, &ancestor)?;
+        let Some(element) = node.as_element() else {
+            continue;
+        };
+        if element.tag_name != "a" {
+            continue;
+        }
+        let href = element.get_attr("href")?;
+        let url = document.resolve(href)?;
+        return Some(RendererToBroker::NavigationRequest {
+            tab_id,
+            url: url.to_string(),
+            referrerpolicy: element.get_attr("referrerpolicy").map(str::to_string),
+            rel: element.get_attr("rel").map(str::to_string),
+        });
+    }
+    None
 }
 
 fn key_from_dom_value(value: &str) -> Key {

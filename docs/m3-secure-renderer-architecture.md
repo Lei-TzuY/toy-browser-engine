@@ -189,3 +189,10 @@ M3-R3 adds IPC protocol v2 and a persistent per-tab `RendererSession`. The confi
 The first end-to-end input test exposed that hit-testing and caret placement did not activate the target control. The Worker now calls `Document::focus_path` before placing the caret. A second failure showed that the previous fallback order loaded symbol/emoji fonts before CJK fonts and could exceed the existing 256 MiB Worker cap. Script-aware fallback prioritization fixes CJK/IME rendering without raising the cap or changing the 15-second CPU limit.
 
 See [m3-r3-stateful-renderer-input.md](m3-r3-stateful-renderer-input.md) for implementation details, validation evidence, and explicit non-claims. Untrusted-Web HOLD and Production HOLD remain active.
+
+
+## M3-R4 Addendum — Sandboxed Interactive Window
+
+M3-R4 connects the existing window chrome to the persistent per-tab confined Renderer and advances the versioned IPC protocol to v3. The Broker's renderer-only Browser facade retains top-level response bytes and navigation state but does not parse page markup into its shadow Document. The window loop sends keyboard, IME preedit, scroll, and click events through Renderer IPC; the Worker owns page input and DOM mutation. Anchor activation returns a bounded navigation request to the Broker, which performs the actual top-level fetch under the existing navigation policy.
+
+See [m3-r4-sandboxed-window.md](m3-r4-sandboxed-window.md) for implementation evidence and explicit limitations. Form submission, clipboard mediation, full pointer event fidelity, page timers/rAF, and cross-origin iframe Site Isolation remain unimplemented. Untrusted-Web HOLD and Production HOLD remain active.
