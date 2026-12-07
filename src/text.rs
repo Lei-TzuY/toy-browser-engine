@@ -340,16 +340,16 @@ mod tests {
         let cjk = '中';
         let emoji = '😀';
         assert!(
-            fallback_priority(Path::new(r"C:\Windows\Fonts\msjh.ttc"), cjk)
-                < fallback_priority(Path::new(r"C:\Windows\Fonts\seguisym.ttf"), cjk)
+            fallback_priority(Path::new("msjh.ttc"), cjk)
+                < fallback_priority(Path::new("seguisym.ttf"), cjk)
         );
         assert!(
-            fallback_priority(Path::new(r"C:\Windows\Fonts\msjh.ttc"), cjk)
-                < fallback_priority(Path::new(r"C:\Windows\Fonts\seguiemj.ttf"), cjk)
+            fallback_priority(Path::new("msjh.ttc"), cjk)
+                < fallback_priority(Path::new("seguiemj.ttf"), cjk)
         );
         assert!(
-            fallback_priority(Path::new(r"C:\Windows\Fonts\seguiemj.ttf"), emoji)
-                < fallback_priority(Path::new(r"C:\Windows\Fonts\msjh.ttc"), emoji)
+            fallback_priority(Path::new("seguiemj.ttf"), emoji)
+                < fallback_priority(Path::new("msjh.ttc"), emoji)
         );
     }
 
