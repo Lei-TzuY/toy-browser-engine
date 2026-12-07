@@ -30,7 +30,8 @@ Replace the sandboxed window's click-only bridge with a bounded, Broker-authenti
 - cargo check --locked --all-targets: **PASS**.
 - cargo build --locked --bins: **PASS**.
 - Python syntax compilation, workflow YAML parse, rustfmt check, and git diff --check: **PASS**.
-- The hosted Windows GUI pointer smoke is now wired into GitHub Actions and awaits its first run on this branch.
+- The first hosted Windows GUI pointer attempt exposed a test-oracle mismatch: the native window caption is Broker-owned chrome metadata and does not mirror the Worker-owned document.title. The sandboxed pointer test now validates a visible DOM status marker and actual screenshot pixels instead of reading the native caption.
+- The revised hosted Windows GUI pointer smoke is wired into GitHub Actions; its rerun is pending.
 - Existing Untrusted-Web HOLD and Production HOLD remain active.
 
 ## Explicit limitations / non-claims
