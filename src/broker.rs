@@ -827,6 +827,10 @@ impl TabRendererPool {
         return_pixels: bool,
     ) -> Result<TabInputOutcome, String> {
         let _ = self.ensure_ready(tab_id)?;
+        // A page may request top-level navigation only as the response to an
+        // explicit user click. Other input types must never become a navigation
+        // capability merely because a compromised Worker emits that message.
+        let navigation_allowed = matches!(&event, RendererInputEvent::ClickAt { .. });
         let timeout = self.base_timeout;
         let entry = self.renderers.get_mut(&tab_id).unwrap();
         let pid = entry.child.as_ref().map(ConfinedChild::pid).unwrap_or(0);
@@ -874,7 +878,7 @@ impl TabRendererPool {
                     referrerpolicy,
                     rel,
                 }) => {
-                    if got_tab != tab_id || got_tab != ctx.tab_id {
+                    if !navigation_allowed || got_tab != tab_id || got_tab != ctx.tab_id {
                         return Err(Self::fail_entry(
                             entry,
                             IpcError::UnauthorizedMessage(0x0016),

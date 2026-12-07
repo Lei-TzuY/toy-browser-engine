@@ -97,6 +97,8 @@ pub struct Browser {
     pub local_storage_pool: Rc<RefCell<HashMap<String, StorageRef>>>,
     /// Original top-level bytes for the confined Renderer path.
     renderer_source_html: Option<String>,
+    /// Monotonic document identity used to invalidate per-tab Renderer frames.
+    renderer_generation: u64,
 }
 
 impl Browser {
@@ -271,6 +273,7 @@ impl Browser {
             site: url.clone(),
             local_storage_pool: pool,
             renderer_source_html,
+            renderer_generation: if renderer_only { 1 } else { 0 },
         })
     }
 
@@ -302,6 +305,12 @@ impl Browser {
     /// Broker's shadow Document.
     pub fn is_renderer_only(&self) -> bool {
         self.renderer_source_html.is_some()
+    }
+
+    /// Changes only when a new top-level document is committed, including
+    /// reloads of the same URL. Same-document fragment changes keep identity.
+    pub fn renderer_generation(&self) -> u64 {
+        self.renderer_generation
     }
 
     pub fn site(&self) -> &Url {
@@ -726,6 +735,9 @@ impl Browser {
         self.document = document;
         self.document_referrer = document_referrer;
         self.renderer_source_html = renderer_source_html;
+        if self.renderer_source_html.is_some() {
+            self.renderer_generation = self.renderer_generation.wrapping_add(1);
+        }
         self.document_epoch_ms = self.clock.now_ms();
     }
 

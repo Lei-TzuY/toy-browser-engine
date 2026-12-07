@@ -936,9 +936,9 @@ fn run_window(
     // A window-level message, such as a new tab that failed to load. It
     // leads the title until the next tab action.
     let mut notice: Option<String> = None;
-    // Per-tab rendered frames are cached; input IPC refreshes only the active
-    // tab, and a URL change causes a fresh RenderDocument in that tab's Worker.
-    let mut sandbox_frames: HashMap<u64, (String, usize, usize, Vec<u32>)> = HashMap::new();
+    // Per-tab rendered frames are cached; input IPC refreshes the target tab,
+    // and a new Browser document generation causes a fresh RenderDocument.
+    let mut sandbox_frames: HashMap<u64, (u64, usize, usize, Vec<u32>)> = HashMap::new();
     let mut renderer_tabs: std::collections::HashSet<u64> = std::collections::HashSet::new();
 
     while window.is_open() {
@@ -1099,7 +1099,7 @@ fn run_window(
                         Ok(pixels) => {
                             sandbox_frames.insert(
                                 tab_id,
-                                (tab.browser.url().to_string(), width, height, pixels),
+                                (tab.browser.renderer_generation(), width, height, pixels),
                             );
                             renderer_tabs.insert(tab_id);
                         }
@@ -1116,7 +1116,7 @@ fn run_window(
                             sandbox_frames.insert(
                                 tab_id,
                                 (
-                                    tab.browser.url().to_string(),
+                                    tab.browser.renderer_generation(),
                                     width,
                                     height,
                                     rgba_to_u32_pixels(&rendered.rgba_pixels),
@@ -1226,20 +1226,21 @@ fn run_window(
             .toolbar
             .paint(&tab.browser.url().to_string(), navigation);
         if let Some(pool) = sandbox_pool.as_deref_mut() {
-            let current_url = tab.browser.url().to_string();
-            let cached_same_document = sandbox_frames
+            let current_generation = tab.browser.renderer_generation();
+            let cached_same_generation = sandbox_frames
                 .get(&tab_id)
-                .is_some_and(|(url, _, _, _)| url == &current_url);
-            let cached_exact_viewport =
-                sandbox_frames
-                    .get(&tab_id)
-                    .is_some_and(|(url, cached_width, cached_height, _)| {
-                        url == &current_url && *cached_width == width && *cached_height == height
-                    });
+                .is_some_and(|(generation, _, _, _)| *generation == current_generation);
+            let cached_exact_viewport = sandbox_frames.get(&tab_id).is_some_and(
+                |(generation, cached_width, cached_height, _)| {
+                    *generation == current_generation
+                        && *cached_width == width
+                        && *cached_height == height
+                },
+            );
 
             if !cached_exact_viewport {
                 renderer_tabs.insert(tab_id);
-                let rendered = if cached_same_document {
+                let rendered = if cached_same_generation {
                     match dispatch_sandboxed_input(
                         pool,
                         tab,
@@ -1261,7 +1262,7 @@ fn run_window(
 
                 match rendered {
                     Ok(pixels) => {
-                        sandbox_frames.insert(tab_id, (current_url.clone(), width, height, pixels));
+                        sandbox_frames.insert(tab_id, (current_generation, width, height, pixels));
                     }
                     Err(error) => {
                         notice = Some(format!("Sandboxed renderer failed: {error}"));

@@ -34,6 +34,8 @@ fn sandboxed_browser_keeps_initial_and_navigated_html_out_of_broker_dom() {
     let one = Url::parse("demo:///one.html").unwrap();
     let two = Url::parse("demo:///two.html").unwrap();
     let mut browser = Browser::open_sandboxed(Box::new(sandbox_site()), &one).unwrap();
+    let initial_generation = browser.renderer_generation();
+    assert_eq!(initial_generation, 1);
 
     assert_eq!(
         browser.renderer_source_html(),
@@ -43,6 +45,8 @@ fn sandboxed_browser_keeps_initial_and_navigated_html_out_of_broker_dom() {
 
     browser.navigate(&two).unwrap();
     assert_eq!(browser.url(), &two);
+    let two_generation = browser.renderer_generation();
+    assert!(two_generation > initial_generation);
     assert!(browser
         .renderer_source_html()
         .unwrap()
@@ -51,6 +55,8 @@ fn sandboxed_browser_keeps_initial_and_navigated_html_out_of_broker_dom() {
 
     assert!(browser.back());
     assert_eq!(browser.url(), &one);
+    let back_generation = browser.renderer_generation();
+    assert!(back_generation > two_generation);
     assert!(browser
         .renderer_source_html()
         .unwrap()
@@ -59,6 +65,8 @@ fn sandboxed_browser_keeps_initial_and_navigated_html_out_of_broker_dom() {
 
     assert!(browser.forward());
     assert_eq!(browser.url(), &two);
+    let forward_generation = browser.renderer_generation();
+    assert!(forward_generation > back_generation);
     assert!(browser
         .renderer_source_html()
         .unwrap()
@@ -66,6 +74,7 @@ fn sandboxed_browser_keeps_initial_and_navigated_html_out_of_broker_dom() {
     assert_shadow_document_is_empty(&browser, "TWO_SHOULD_STAY_IN_RENDERER");
 
     browser.reload().unwrap();
+    assert!(browser.renderer_generation() > forward_generation);
     assert_shadow_document_is_empty(&browser, "TWO_SHOULD_STAY_IN_RENDERER");
 }
 
@@ -74,6 +83,7 @@ fn sandboxed_async_navigation_commits_source_without_parsing_in_broker() {
     let one = Url::parse("demo:///one.html").unwrap();
     let two = Url::parse("demo:///two.html").unwrap();
     let mut browser = Browser::open_sandboxed(Box::new(sandbox_site()), &one).unwrap();
+    let initial_generation = browser.renderer_generation();
     let mut navigation = browser
         .begin_async_navigate(&two, 77)
         .unwrap()
@@ -94,6 +104,7 @@ fn sandboxed_async_navigation_commits_source_without_parsing_in_broker() {
     }
 
     assert_eq!(browser.url(), &two);
+    assert!(browser.renderer_generation() > initial_generation);
     assert!(browser
         .renderer_source_html()
         .unwrap()

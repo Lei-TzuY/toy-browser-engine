@@ -11,11 +11,12 @@ Make `--sandboxed-renderer --window` use the persistent confined Renderer as the
 ## Implemented
 
 - `Browser::open_sandboxed` now preserves renderer-only ownership across synchronous navigation, hyperlink navigation, reload, back/forward, and asynchronous address-bar navigation. It retains response bytes for the Worker while keeping the Broker shadow Document empty.
-- The sandboxed window path no longer serializes the Broker shadow DOM every frame. Each tab has a persistent Worker and a cached frame; input IPC refreshes the active tab's frame.
+- The sandboxed window path no longer serializes the Broker shadow DOM every frame. Each tab has a persistent Worker and a cached frame; input IPC refreshes the target tab's frame.
+- A monotonic Renderer document generation invalidates cached frames on reload and history navigation even when the URL string stays the same.
 - Keyboard events, IME preedit, scroll wheel/shortcuts, and page clicks are routed through Renderer IPC.
 - IPC wire protocol is bumped to v3 so older Workers cannot silently accept the new click and navigation semantics.
 - A page click dispatches a DOM `click` event inside the Worker. JavaScript event handlers can mutate the page there.
-- Anchor activation returns a bounded `NavigationRequest` IPC message with URL, `rel`, and `referrerpolicy`. The Broker validates tab identity and URL syntax, then performs top-level navigation through its existing navigation/security stack.
+- Anchor activation returns a bounded `NavigationRequest` IPC message with URL, `rel`, and `referrerpolicy`. The Broker validates tab identity and URL syntax, accepts navigation requests only as responses to explicit click IPC, then performs top-level navigation through its existing navigation/security stack.
 - New-tab creation uses `Browser::open_sandboxed`; closed tabs have their Worker shut down.
 - Input queues are drained per tab, preserving events captured before a tab switch.
 - The CLI now accepts `--sandboxed-renderer --window`. Broker-side DOM inspection/statistics remain rejected in renderer-only mode.
