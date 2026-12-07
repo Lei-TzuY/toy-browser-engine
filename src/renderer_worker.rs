@@ -317,7 +317,25 @@ impl RendererSession {
                         alt: *alt,
                     },
                 );
-                let _unhandled_page_action = self.document.key_down_outcome(&event);
+                if let Some(result) = self.handle_implicit_key_submission(&event) {
+                    if let Some(submission) = result {
+                        return self.form_submission(submission);
+                    }
+                } else if let Some(result) = self.handle_keyboard_submitter(&event) {
+                    if let Some(submission) = result {
+                        return self.form_submission(submission);
+                    }
+                } else {
+                    let (action, _) = self.document.key_down_outcome(&event);
+                    let requested = self.document.apply_pending_actions();
+                    self.document.run_microtask_checkpoint();
+                    if let Some(submission) = requested {
+                        return self.form_submission(submission);
+                    }
+                    if let crate::document::PageAction::Submit(submission) = action {
+                        return self.form_submission(submission);
+                    }
+                }
             }
             RendererInputEvent::KeyUp {
                 key,
@@ -377,27 +395,48 @@ impl RendererSession {
                     };
                     let submitted = self.document.apply_pending_actions();
                     self.document.run_microtask_checkpoint();
-                    if submitted.is_some() {
-                        return RendererToBroker::Error {
-                            code: 7,
-                            message: "programmatic form submission is not yet routed by the Broker"
-                                .into(),
-                        };
+                    if let Some(submission) = submitted {
+                        return self.form_submission(submission);
                     }
                     if !click.default_prevented {
-                        if matches!(
-                            self.document.activate(&target),
-                            crate::document::PageAction::Submit(_)
-                        ) {
-                            return RendererToBroker::Error {
-                                code: 8,
-                                message: "form submission is not yet routed by the Broker".into(),
-                            };
-                        }
-                        if let Some(request) =
-                            renderer_navigation_request(&self.document, self.tab_id, &target)
-                        {
-                            return request;
+                        let submit_context = self.submitter_for_activation(&target);
+                        let valid =
+                            submit_context
+                                .as_ref()
+                                .is_none_or(|(form_path, submitter_path)| {
+                                    let skips_validation =
+                                        crate::forms::submission_skips_validation(
+                                            &self.document.dom,
+                                            form_path,
+                                            Some(submitter_path),
+                                        );
+                                    skips_validation || self.report_constraint_violations(form_path)
+                                });
+                        if valid {
+                            let action = self.document.activate(&target);
+                            let requested = self.document.apply_pending_actions();
+                            self.document.run_microtask_checkpoint();
+                            if let Some(submission) = requested {
+                                return self.form_submission(submission);
+                            }
+                            if let crate::document::PageAction::Submit(fallback) = action {
+                                let submission = submit_context
+                                    .and_then(|(form_path, submitter_path)| {
+                                        crate::forms::prepare_submission_with_submitter(
+                                            &self.document.dom,
+                                            &form_path,
+                                            Some(&submitter_path),
+                                            &self.document.base_url,
+                                        )
+                                    })
+                                    .unwrap_or(fallback);
+                                return self.form_submission(submission);
+                            }
+                            if let Some(request) =
+                                renderer_navigation_request(&self.document, self.tab_id, &target)
+                            {
+                                return request;
+                            }
                         }
                     }
                 }
@@ -408,6 +447,181 @@ impl RendererSession {
         }
         self.document.refresh_images(loader);
         self.render(width, height, return_pixels)
+    }
+
+    fn form_submission(&self, submission: crate::forms::Submission) -> RendererToBroker {
+        RendererToBroker::FormSubmission {
+            tab_id: self.tab_id,
+            method: submission.method,
+            url: submission.url.to_string(),
+            entries: submission.entries,
+        }
+    }
+
+    fn submitter_for_activation(
+        &self,
+        target: &[usize],
+    ) -> Option<(
+        crate::script::dom_api::NodePath,
+        crate::script::dom_api::NodePath,
+    )> {
+        let element = crate::script::dom_api::node_at(&self.document.dom, target)?.as_element()?;
+        if !crate::forms::is_submit_control(element) {
+            return None;
+        }
+        let form = crate::forms::owning_form(&self.document.dom, target)?;
+        Some((form, target.to_vec()))
+    }
+
+    fn report_constraint_violations(&mut self, form_path: &[usize]) -> bool {
+        let invalid = crate::validation::invalid_controls(&self.document.dom, form_path);
+        if invalid.is_empty() {
+            return true;
+        }
+
+        for path in &invalid {
+            let document = &mut self.document;
+            document.runtime.dispatch_event_init(
+                &mut document.dom,
+                path,
+                "invalid",
+                crate::script::interp::EventInit::non_bubbling(),
+            );
+            document.apply_pending_actions();
+            document.run_microtask_checkpoint();
+        }
+        if let Some(first) = invalid.first() {
+            self.document.focus_path(first);
+        }
+        false
+    }
+
+    /// Return None when this key is not an implicit-submit gesture. Some(None)
+    /// means it was handled but cancelled/invalid; Some(Some(_)) carries the
+    /// prepared submission to the Broker.
+    fn handle_implicit_key_submission(
+        &mut self,
+        event: &KeyEvent,
+    ) -> Option<Option<crate::forms::Submission>> {
+        if event.key != Key::Enter {
+            return None;
+        }
+        let target = self.document.focused_path()?;
+        let element = crate::script::dom_api::node_at(&self.document.dom, &target)?.as_element()?;
+        if element.tag_name != "input" || !element.is_text_entry() {
+            return None;
+        }
+        let form_path = crate::forms::owning_form(&self.document.dom, &target)?;
+        if !crate::forms::allows_implicit_submission(&self.document.dom, &form_path) {
+            return None;
+        }
+        let submitter = crate::forms::implicit_submitter(&self.document.dom, &form_path);
+
+        let key_prevented = self.document.dispatch_keydown_at(&target, event);
+        let requested = self.document.apply_pending_actions();
+        self.document.run_microtask_checkpoint();
+        if let Some(submission) = requested {
+            return Some(Some(submission));
+        }
+        if key_prevented {
+            return Some(None);
+        }
+
+        let skips_validation = crate::forms::submission_skips_validation(
+            &self.document.dom,
+            &form_path,
+            submitter.as_deref(),
+        );
+        if !skips_validation && !self.report_constraint_violations(&form_path) {
+            return Some(None);
+        }
+
+        let submit_outcome = {
+            let document = &mut self.document;
+            document.runtime.dispatch_event_init(
+                &mut document.dom,
+                &form_path,
+                "submit",
+                crate::script::interp::EventInit::bubbling(),
+            )
+        };
+        let requested = self.document.apply_pending_actions();
+        self.document.run_microtask_checkpoint();
+        if let Some(submission) = requested {
+            return Some(Some(submission));
+        }
+        if submit_outcome.default_prevented {
+            return Some(None);
+        }
+
+        Some(crate::forms::prepare_submission_with_submitter(
+            &self.document.dom,
+            &form_path,
+            submitter.as_deref(),
+            &self.document.base_url,
+        ))
+    }
+
+    /// Handle Enter/Space on an actual submit control with the same
+    /// keydown → validation → submit → navigation ordering as pointer submit.
+    fn handle_keyboard_submitter(
+        &mut self,
+        event: &KeyEvent,
+    ) -> Option<Option<crate::forms::Submission>> {
+        if !matches!(event.key, Key::Enter | Key::Character(' ')) {
+            return None;
+        }
+        let target = self.document.focused_path()?;
+        let element = crate::script::dom_api::node_at(&self.document.dom, &target)?.as_element()?;
+        if !crate::forms::is_submit_control(element) {
+            return None;
+        }
+        let form_path = crate::forms::owning_form(&self.document.dom, &target)?;
+        let submitter = target.clone();
+
+        let key_prevented = self.document.dispatch_keydown_at(&target, event);
+        let requested = self.document.apply_pending_actions();
+        self.document.run_microtask_checkpoint();
+        if let Some(submission) = requested {
+            return Some(Some(submission));
+        }
+        if key_prevented {
+            return Some(None);
+        }
+
+        let skips_validation = crate::forms::submission_skips_validation(
+            &self.document.dom,
+            &form_path,
+            Some(&submitter),
+        );
+        if !skips_validation && !self.report_constraint_violations(&form_path) {
+            return Some(None);
+        }
+
+        let submit_outcome = {
+            let document = &mut self.document;
+            document.runtime.dispatch_event_init(
+                &mut document.dom,
+                &form_path,
+                "submit",
+                crate::script::interp::EventInit::bubbling(),
+            )
+        };
+        let requested = self.document.apply_pending_actions();
+        self.document.run_microtask_checkpoint();
+        if let Some(submission) = requested {
+            return Some(Some(submission));
+        }
+        if submit_outcome.default_prevented {
+            return Some(None);
+        }
+
+        Some(crate::forms::prepare_submission_with_submitter(
+            &self.document.dom,
+            &form_path,
+            Some(&submitter),
+            &self.document.base_url,
+        ))
     }
 
     fn render(&self, width: u32, height: u32, return_pixels: bool) -> RendererToBroker {

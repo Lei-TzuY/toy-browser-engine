@@ -1048,6 +1048,14 @@ impl Browser {
         self.after_document_action(action)
     }
 
+    /// Carry out a form submission prepared inside the confined Renderer.
+    ///
+    /// The Renderer owns the form DOM and successful-control calculation; the
+    /// Broker still owns network dispatch, cookies, redirects and document commit.
+    pub fn submit_renderer_form(&mut self, submission: Submission) -> ClickOutcome {
+        self.perform_submission(submission)
+    }
+
     /// Carry out whatever the document asked the session to do.
     fn after_document_action(&mut self, action: PageAction) -> ClickOutcome {
         match action {

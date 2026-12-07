@@ -881,6 +881,14 @@ impl Document {
         self.key_down_outcome(event).0
     }
 
+    /// Dispatch a trusted keydown at a captured target without running its
+    /// default action. Browser/Renderer callers use this when validation must
+    /// happen before the default form-submit action.
+    pub fn dispatch_keydown_at(&mut self, target: &[usize], event: &KeyEvent) -> bool {
+        self.dispatch(target, "keydown", key_event_init(event))
+            .default_prevented
+    }
+
     /// Like [`Document::key_down`], also reporting whether a `keydown`
     /// listener called `preventDefault()`.
     pub fn key_down_outcome(&mut self, event: &KeyEvent) -> (PageAction, bool) {

@@ -2,7 +2,7 @@
 //! process and confined Renderer worker processes.
 //!
 //! Security invariants enforced at deserialization time:
-//! - Explicit magic (`TBIP`) and protocol version check (currently `3`).
+//! - Explicit magic (`TBIP`) and protocol version check (currently `4`).
 //! - Separate control-frame (`4 MiB`) and framebuffer (`16 MiB`) size caps
 //!   validated *before* buffer allocation.
 //! - `checked_mul` verification of viewport dimensions against `rgba_pixels.len()`.
@@ -18,10 +18,12 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::forms::SubmissionMethod;
+
 /// Magic header identifying every Toy Browser IPC frame.
 pub const IPC_MAGIC: [u8; 4] = *b"TBIP";
 /// Current wire format version.
-pub const IPC_PROTOCOL_VERSION: u16 = 3;
+pub const IPC_PROTOCOL_VERSION: u16 = 4;
 /// Frame header length: `magic(4) + version(2) + msg_type(2) + payload_len(4)`.
 pub const IPC_HEADER_BYTES: usize = 12;
 
@@ -39,6 +41,12 @@ pub const MAX_IPC_HTML_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_IPC_SUBRESOURCE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_IPC_INPUT_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_IPC_KEY_VALUE_BYTES: usize = 64;
+/// Maximum form controls serialized in one Renderer submission.
+pub const MAX_IPC_FORM_ENTRIES: usize = 256;
+/// Maximum UTF-8 bytes in one form field name or value.
+pub const MAX_IPC_FORM_FIELD_BYTES: usize = 16 * 1024;
+/// Maximum combined form field bytes carried by IPC.
+pub const MAX_IPC_FORM_DATA_BYTES: usize = 256 * 1024;
 /// Maximum extra headers per subresource request.
 pub const MAX_IPC_HEADER_COUNT: usize = 32;
 /// Maximum total size allowed on wire for `MSG_RENDER_RESULT` (pixels + metadata).
@@ -61,6 +69,7 @@ pub const MSG_RENDER_RESULT: u16 = 0x0013;
 pub const MSG_ERROR: u16 = 0x0014;
 pub const MSG_SHUTDOWN_ACK: u16 = 0x0015;
 pub const MSG_NAVIGATION_REQUEST: u16 = 0x0016;
+pub const MSG_FORM_SUBMISSION: u16 = 0x0017;
 
 /// First reserved over-privileged opcode (always rejected by Broker).
 pub const MSG_PRIVILEGED_MIN: u16 = 0xFF00;
@@ -93,6 +102,9 @@ pub enum IpcError {
         max: usize,
     },
     TooManyHeaders(usize),
+    TooManyFormEntries(usize),
+    FormDataTooLarge(usize),
+    InvalidSubmissionMethod(u8),
     InvalidInputEvent(String),
     TimedOut(Duration),
     BrokenPipe(String),
@@ -125,6 +137,14 @@ impl fmt::Display for IpcError {
                 write!(f, "IPC field length {len} exceeds maximum {max}")
             }
             IpcError::TooManyHeaders(n) => write!(f, "too many IPC headers: {n}"),
+            IpcError::TooManyFormEntries(n) => write!(f, "too many IPC form entries: {n}"),
+            IpcError::FormDataTooLarge(n) => write!(
+                f,
+                "IPC form data size {n} exceeds maximum {MAX_IPC_FORM_DATA_BYTES}"
+            ),
+            IpcError::InvalidSubmissionMethod(tag) => {
+                write!(f, "invalid IPC form method tag: {tag}")
+            }
             IpcError::InvalidInputEvent(message) => {
                 write!(f, "invalid Renderer input event: {message}")
             }
@@ -241,6 +261,12 @@ pub enum RendererToBroker {
         url: String,
         referrerpolicy: Option<String>,
         rel: Option<String>,
+    },
+    FormSubmission {
+        tab_id: u64,
+        method: SubmissionMethod,
+        url: String,
+        entries: Vec<(String, String)>,
     },
     RenderResult {
         tab_id: u64,
@@ -856,6 +882,57 @@ pub fn encode_renderer_message(msg: &RendererToBroker) -> Result<(u16, Vec<u8>),
             }
             Ok((MSG_NAVIGATION_REQUEST, out))
         }
+        RendererToBroker::FormSubmission {
+            tab_id,
+            method,
+            url,
+            entries,
+        } => {
+            if url.len() > MAX_IPC_URL_BYTES {
+                return Err(IpcError::StringTooLong {
+                    len: url.len(),
+                    max: MAX_IPC_URL_BYTES,
+                });
+            }
+            if entries.len() > MAX_IPC_FORM_ENTRIES {
+                return Err(IpcError::TooManyFormEntries(entries.len()));
+            }
+            let total_bytes = entries.iter().fold(0usize, |total, (name, value)| {
+                total.saturating_add(name.len()).saturating_add(value.len())
+            });
+            if total_bytes > MAX_IPC_FORM_DATA_BYTES {
+                return Err(IpcError::FormDataTooLarge(total_bytes));
+            }
+            for (name, value) in entries {
+                for field in [name, value] {
+                    if field.len() > MAX_IPC_FORM_FIELD_BYTES {
+                        return Err(IpcError::StringTooLong {
+                            len: field.len(),
+                            max: MAX_IPC_FORM_FIELD_BYTES,
+                        });
+                    }
+                }
+            }
+            out.extend_from_slice(&tab_id.to_le_bytes());
+            out.push(match method {
+                SubmissionMethod::Get => 0,
+                SubmissionMethod::Post => 1,
+            });
+            write_str(&mut out, url);
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (name, value) in entries {
+                write_str(&mut out, name);
+                write_str(&mut out, value);
+            }
+            if out.len() > MAX_IPC_CONTROL_FRAME_BYTES {
+                return Err(IpcError::FrameTooLarge {
+                    msg_type: MSG_FORM_SUBMISSION,
+                    len: out.len(),
+                    max: MAX_IPC_CONTROL_FRAME_BYTES,
+                });
+            }
+            Ok((MSG_FORM_SUBMISSION, out))
+        }
         RendererToBroker::RenderResult {
             tab_id,
             width,
@@ -960,6 +1037,38 @@ pub fn decode_renderer_message(frame: &RawFrame) -> Result<RendererToBroker, Ipc
                 url,
                 referrerpolicy,
                 rel,
+            }
+        }
+        MSG_FORM_SUBMISSION => {
+            let tab_id = cur.read_u64()?;
+            let method = match cur.read_u8()? {
+                0 => SubmissionMethod::Get,
+                1 => SubmissionMethod::Post,
+                tag => return Err(IpcError::InvalidSubmissionMethod(tag)),
+            };
+            let url = cur.read_str(MAX_IPC_URL_BYTES)?;
+            let count = cur.read_u16()? as usize;
+            if count > MAX_IPC_FORM_ENTRIES {
+                return Err(IpcError::TooManyFormEntries(count));
+            }
+            let mut entries = Vec::with_capacity(count);
+            let mut total_bytes = 0usize;
+            for _ in 0..count {
+                let name = cur.read_str(MAX_IPC_FORM_FIELD_BYTES)?;
+                let value = cur.read_str(MAX_IPC_FORM_FIELD_BYTES)?;
+                total_bytes = total_bytes
+                    .saturating_add(name.len())
+                    .saturating_add(value.len());
+                if total_bytes > MAX_IPC_FORM_DATA_BYTES {
+                    return Err(IpcError::FormDataTooLarge(total_bytes));
+                }
+                entries.push((name, value));
+            }
+            RendererToBroker::FormSubmission {
+                tab_id,
+                method,
+                url,
+                entries,
             }
         }
         MSG_RENDER_RESULT => {
@@ -1134,6 +1243,35 @@ mod tests {
             decode_renderer_message(&navigation_raw).unwrap(),
             navigation
         );
+
+        let form = RendererToBroker::FormSubmission {
+            tab_id: 7,
+            method: SubmissionMethod::Post,
+            url: "https://example.test/search".into(),
+            entries: vec![
+                ("q".into(), "toy browser".into()),
+                ("lang".into(), "zh-TW".into()),
+            ],
+        };
+        let mut form_wire = Vec::new();
+        send_renderer_message(&mut form_wire, &form).unwrap();
+        let form_raw = read_raw_frame(&mut form_wire.as_slice()).unwrap();
+        assert_eq!(form_raw.msg_type, MSG_FORM_SUBMISSION);
+        assert_eq!(decode_renderer_message(&form_raw).unwrap(), form);
+    }
+
+    #[test]
+    fn rejects_oversized_form_submission_before_encoding() {
+        let form = RendererToBroker::FormSubmission {
+            tab_id: 7,
+            method: SubmissionMethod::Get,
+            url: "https://example.test/search".into(),
+            entries: vec![("q".into(), "x".repeat(MAX_IPC_FORM_FIELD_BYTES + 1))],
+        };
+        assert!(matches!(
+            encode_renderer_message(&form),
+            Err(IpcError::StringTooLong { .. })
+        ));
     }
 
     #[test]
@@ -1232,7 +1370,7 @@ mod tests {
         ));
 
         // Over-privileged opcode 0xFF01
-        let priv_op = [b'T', b'B', b'I', b'P', 3, 0, 0x01, 0xFF, 0, 0, 0, 0];
+        let priv_op = [b'T', b'B', b'I', b'P', 4, 0, 0x01, 0xFF, 0, 0, 0, 0];
         assert!(matches!(
             read_raw_frame(&mut priv_op.as_slice()),
             Err(IpcError::UnauthorizedMessage(0xFF01))
@@ -1240,7 +1378,7 @@ mod tests {
 
         // Oversized control payload 0xFFFF_FFFF rejected BEFORE allocation
         let huge = [
-            b'T', b'B', b'I', b'P', 3, 0, 0x14, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+            b'T', b'B', b'I', b'P', 4, 0, 0x14, 0, 0xFF, 0xFF, 0xFF, 0xFF,
         ];
         assert!(matches!(
             read_raw_frame(&mut huge.as_slice()),

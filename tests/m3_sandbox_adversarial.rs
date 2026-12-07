@@ -25,7 +25,7 @@ use browser_engine::hsts::HstsCache;
 use browser_engine::integrity_policy_headers::IntegrityPolicyContainer;
 use browser_engine::ipc::{
     decode_renderer_message, encode_broker_message, read_raw_frame, write_raw_frame,
-    BrokerToRenderer, IpcError, RawFrame, RendererToBroker, TimedFrameReader,
+    BrokerToRenderer, IpcError, RawFrame, RendererInputEvent, RendererToBroker, TimedFrameReader,
 };
 use browser_engine::net::{FetchError, FetchRequest, FetchResponse, ResourceLoader, Url};
 use browser_engine::sandbox::{ConfinementConfig, ConfinementReport, ConfinedChild};
@@ -379,7 +379,7 @@ fn adversarial_06_malformed_messages() {
     assert!(matches!(res, Err(IpcError::InvalidDimensions { .. })));
 
     // Truncated stream rejection
-    let truncated = [b'T', b'B', b'I', b'P', 3, 0, 0x14, 0, 10, 0, 0, 0, 1, 2];
+    let truncated = [b'T', b'B', b'I', b'P', 4, 0, 0x14, 0, 10, 0, 0, 0, 1, 2];
     let trunc_res = read_raw_frame(&mut truncated.as_slice());
     assert!(matches!(trunc_res, Err(IpcError::TruncatedFrame(_))));
 }
@@ -1019,4 +1019,87 @@ fn adversarial_10_broker_confused_deputy_prevention() {
     let _ = fs::remove_dir_all(&dir);
     let _ = CrossOriginEmbedderPolicy::RequireCorp;
     let _ = PathBuf::new();
+}
+
+// ?? Category 11: Form Submission Capability Binding ?????????????????????????
+
+#[test]
+fn adversarial_11_form_submission_requires_authorized_input_and_tab() {
+    let clock = Rc::new(RealClock::new());
+    let context = TabSecurityContext::from_document_url(
+        111,
+        Url::parse("https://form-probe.example/").unwrap(),
+        None,
+        Rc::new(RefCell::new(CookieJar::with_clock(clock.clone()))),
+        Rc::new(RefCell::new(HstsCache::new())),
+    );
+
+    // A compromised Worker must not turn a focus-only event into a form
+    // submission capability.
+    let mut focus_pool = TabRendererPool::new(probe_bin(), 1);
+    focus_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_FORM_SUBMISSION_ON_INPUT",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect("form-submission probe should initialize");
+    let focus_err = focus_pool
+        .dispatch_input_event_with_action(
+            context.tab_id,
+            &context,
+            None,
+            RendererInputEvent::FocusAt { x: 1, y: 1 },
+            64,
+            64,
+            true,
+        )
+        .expect_err("FocusAt must not authorize a form submission response");
+    println!("CAT-11 Non-gesture form submission rejected => {focus_err}");
+    assert!(matches!(
+        focus_pool.state(context.tab_id),
+        Some(RendererLifecycleState::Crashed { .. })
+    ));
+    assert!(focus_pool.worker_pid(context.tab_id).is_none());
+
+    // A valid click gesture still cannot let one tab forge another tab's ID.
+    let mut tab_pool = TabRendererPool::new(probe_bin(), 1);
+    tab_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_FORM_SUBMISSION_WRONG_TAB",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect("wrong-tab form-submission probe should initialize");
+    let tab_err = tab_pool
+        .dispatch_input_event_with_action(
+            context.tab_id,
+            &context,
+            None,
+            RendererInputEvent::ClickAt {
+                x: 1,
+                y: 1,
+                shift: false,
+            },
+            64,
+            64,
+            true,
+        )
+        .expect_err("a form submission carrying another tab ID must be rejected");
+    println!("CAT-11 Cross-tab form submission rejected => {tab_err}");
+    assert!(matches!(
+        tab_pool.state(context.tab_id),
+        Some(RendererLifecycleState::Crashed { .. })
+    ));
+    assert!(tab_pool.worker_pid(context.tab_id).is_none());
 }
