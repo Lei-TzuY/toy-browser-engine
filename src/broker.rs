@@ -49,6 +49,20 @@ pub struct TabRenderOutcome {
     pub rgba_pixels: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RendererNavigationRequest {
+    pub tab_id: u64,
+    pub url: Url,
+    pub referrerpolicy: Option<String>,
+    pub rel: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabInputOutcome {
+    Rendered(TabRenderOutcome),
+    NavigationRequested(RendererNavigationRequest),
+}
+
 /// Per-tab lifecycle state tracked inside [`TabRendererPool`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RendererLifecycleState {
@@ -746,6 +760,12 @@ impl TabRendererPool {
                         return Err(Self::fail_entry(entry, err));
                     }
                 }
+                Ok(RendererToBroker::NavigationRequest { .. }) => {
+                    return Err(Self::fail_entry(
+                        entry,
+                        IpcError::UnauthorizedMessage(0x0016),
+                    ));
+                }
                 Ok(RendererToBroker::Error { code, message }) => {
                     return Err(format!("renderer error ({code}): {message}"));
                 }
@@ -780,6 +800,32 @@ impl TabRendererPool {
         height: u32,
         return_pixels: bool,
     ) -> Result<TabRenderOutcome, String> {
+        match self.dispatch_input_event_with_action(
+            tab_id,
+            ctx,
+            mediator,
+            event,
+            width,
+            height,
+            return_pixels,
+        )? {
+            TabInputOutcome::Rendered(outcome) => Ok(outcome),
+            TabInputOutcome::NavigationRequested(_) => {
+                Err("renderer requested top-level navigation; caller must handle it".into())
+            }
+        }
+    }
+
+    pub fn dispatch_input_event_with_action(
+        &mut self,
+        tab_id: u64,
+        ctx: &TabSecurityContext,
+        mediator: Option<&BrokerResourceMediator>,
+        event: RendererInputEvent,
+        width: u32,
+        height: u32,
+        return_pixels: bool,
+    ) -> Result<TabInputOutcome, String> {
         let _ = self.ensure_ready(tab_id)?;
         let timeout = self.base_timeout;
         let entry = self.renderers.get_mut(&tab_id).unwrap();
@@ -812,7 +858,7 @@ impl TabRendererPool {
                             IpcError::UnauthorizedMessage(0x0013),
                         ));
                     }
-                    return Ok(TabRenderOutcome {
+                    return Ok(TabInputOutcome::Rendered(TabRenderOutcome {
                         tab_id,
                         worker_pid: pid,
                         width: rw,
@@ -820,7 +866,31 @@ impl TabRendererPool {
                         non_white_pixels,
                         sha256_hex,
                         rgba_pixels,
-                    });
+                    }));
+                }
+                Ok(RendererToBroker::NavigationRequest {
+                    tab_id: got_tab,
+                    url,
+                    referrerpolicy,
+                    rel,
+                }) => {
+                    if got_tab != tab_id || got_tab != ctx.tab_id {
+                        return Err(Self::fail_entry(
+                            entry,
+                            IpcError::UnauthorizedMessage(0x0016),
+                        ));
+                    }
+                    let url = Url::parse(&url).map_err(|error| {
+                        format!("Renderer returned invalid navigation URL: {error}")
+                    })?;
+                    return Ok(TabInputOutcome::NavigationRequested(
+                        RendererNavigationRequest {
+                            tab_id,
+                            url,
+                            referrerpolicy,
+                            rel,
+                        },
+                    ));
                 }
                 Ok(req @ RendererToBroker::RequestSubresource { .. }) => {
                     let reply = match mediator {

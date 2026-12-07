@@ -132,3 +132,119 @@ fn confined_renderer_keeps_document_and_input_state_across_ipc_calls() {
         .expect("IME commit should mutate the focused input");
     assert_ne!(committed.sha256_hex, preedit.sha256_hex);
 }
+
+#[test]
+fn confined_renderer_click_dispatches_script_and_broker_navigation_request() {
+    use browser_engine::broker::TabInputOutcome;
+
+    let mut memory = MemoryLoader::new();
+    memory.insert(
+        "demo:///click.html",
+        concat!(
+            "<html><head><style>",
+            "body{margin:0}button{display:block;width:120px;height:40px}",
+            "a{display:block;margin-top:20px;height:40px}",
+            "</style></head><body>",
+            "<button id='change' type='button'>change</button>",
+            "<p id='result'>before</p>",
+            "<a id='next' href='two.html' referrerpolicy='no-referrer' rel='noreferrer'>next</a>",
+            "<script>",
+            "document.getElementById('change').addEventListener('click',function(){",
+            "document.getElementById('result').textContent='after';});",
+            "</script></body></html>"
+        ),
+    );
+    memory.insert(
+        "demo:///two.html",
+        "<title>TWO_RENDERER_OWNED</title><p>second page</p>",
+    );
+    let loader = DefaultLoader::new().with_memory(memory);
+    let click_url = Url::parse("demo:///click.html").unwrap();
+    let mut browser = Browser::open_sandboxed(Box::new(loader), &click_url).unwrap();
+    let context = TabSecurityContext::from_document_url(
+        19,
+        browser.url().clone(),
+        Some(browser.site()),
+        browser.cookie_jar(),
+        browser.hsts_cache(),
+    );
+    let mediator = BrokerResourceMediator::new(browser.loader_arc());
+    let worker = std::path::PathBuf::from(env!("CARGO_BIN_EXE_renderer_worker"));
+    let mut pool = TabRendererPool::new(worker, 1).with_timeout(Duration::from_secs(10));
+
+    let initial = pool
+        .render_tab(
+            19,
+            &context,
+            Some(&mediator),
+            browser.renderer_source_html().unwrap(),
+            "",
+            320,
+            200,
+            true,
+        )
+        .unwrap();
+
+    let button = pool
+        .dispatch_input_event_with_action(
+            19,
+            &context,
+            Some(&mediator),
+            RendererInputEvent::ClickAt {
+                x: 5,
+                y: 5,
+                shift: false,
+            },
+            320,
+            200,
+            true,
+        )
+        .expect("button click should dispatch in the confined Worker");
+    let button_frame = match button {
+        TabInputOutcome::Rendered(frame) => frame,
+        other => panic!("button click unexpectedly requested navigation: {other:?}"),
+    };
+    assert_ne!(
+        button_frame.sha256_hex, initial.sha256_hex,
+        "click listener should mutate the page inside the Worker"
+    );
+
+    let link = pool
+        .dispatch_input_event_with_action(
+            19,
+            &context,
+            Some(&mediator),
+            RendererInputEvent::ClickAt {
+                x: 5,
+                y: 120,
+                shift: false,
+            },
+            320,
+            200,
+            true,
+        )
+        .expect("link click should return a Broker navigation request");
+    let request = match link {
+        TabInputOutcome::NavigationRequested(request) => request,
+        TabInputOutcome::Rendered(frame) => {
+            panic!(
+                "link click did not navigate; resulting frame {}",
+                frame.sha256_hex
+            )
+        }
+    };
+    assert_eq!(request.tab_id, 19);
+    assert_eq!(request.url, Url::parse("demo:///two.html").unwrap());
+    assert_eq!(request.referrerpolicy.as_deref(), Some("no-referrer"));
+    assert_eq!(request.rel.as_deref(), Some("noreferrer"));
+
+    browser
+        .follow_link_with_policy(&request.url, request.referrerpolicy, request.rel)
+        .expect("Broker should perform the top-level navigation");
+    assert_eq!(browser.url(), &Url::parse("demo:///two.html").unwrap());
+    assert!(browser
+        .renderer_source_html()
+        .unwrap()
+        .contains("TWO_RENDERER_OWNED"));
+    assert!(browser.document().title().is_none());
+}
