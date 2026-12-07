@@ -75,6 +75,7 @@ pub mod select_state;
 pub mod session_network;
 mod session_redirect;
 pub mod style;
+pub mod stylesheet_mime;
 pub mod subresource_cors;
 pub mod subresource_cors_credentials;
 pub mod subresource_integrity_policy;
@@ -178,6 +179,9 @@ pub use reporting_scheduler::{
     ReportingDeliveryScheduler, MAX_IN_FLIGHT_REPORTING_DELIVERIES,
 };
 pub use session_network::SessionNetwork;
+pub use stylesheet_mime::{
+    stylesheet_mime_disposition, stylesheet_response_is_css, StylesheetMimeDisposition,
+};
 pub use subresource_cors::validate_subresource_cors_response;
 pub use subresource_integrity_policy::{
     enforce_subresource_integrity, evaluate_subresource_integrity_policy,
