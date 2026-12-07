@@ -2,7 +2,7 @@
 
 **Branch:** `m3/r4-sandboxed-window-20261207`
 **Base:** M3-R3 stateful Renderer input bridge (`782037db94d68475a319966a6949f7458f97c92a`)
-**Status:** Local Windows validation PASS; GitHub CI and independent review pending.
+**Status:** Local Windows validation PASS; GitHub Actions 4/4 PASS; independent security review pending.
 
 ## Objective
 
@@ -13,6 +13,7 @@ Make `--sandboxed-renderer --window` use the persistent confined Renderer as the
 - `Browser::open_sandboxed` now preserves renderer-only ownership across synchronous navigation, hyperlink navigation, reload, back/forward, and asynchronous address-bar navigation. It retains response bytes for the Worker while keeping the Broker shadow Document empty.
 - The sandboxed window path no longer serializes the Broker shadow DOM every frame. Each tab has a persistent Worker and a cached frame; input IPC refreshes the target tab's frame.
 - A monotonic Renderer document generation invalidates cached frames on reload and history navigation even when the URL string stays the same.
+- Worker process ownership is tracked separately from loaded document generations, so closing a tab reaps its Worker even after navigation invalidates the current document.
 - Keyboard events, IME preedit, scroll wheel/shortcuts, and page clicks are routed through Renderer IPC.
 - IPC wire protocol is bumped to v3 so older Workers cannot silently accept the new click and navigation semantics.
 - A page click dispatches a DOM `click` event inside the Worker. JavaScript event handlers can mutate the page there.
@@ -34,7 +35,7 @@ Make `--sandboxed-renderer --window` use the persistent confined Renderer as the
 - `git diff --check`: PASS.
 - Live window smoke: `--sandboxed-renderer --window --quiet --size 320x200` remained running and spawned one `renderer_worker.exe` child process. The smoke process was then terminated cleanly by the test harness.
 
-GitHub Actions for the R4 branch and independent review remain pending.
+GitHub Actions run #1990 for head `bc3d5a84af60a91dfd1e65877c7e46787e46cd3a`: **4/4 jobs PASS** — Ubuntu locked tests/Release Build/CLI fixtures; Windows locked tests/Release Build/CLI fixtures; Windows GUI keyboard/pointer and synthetic Unicode clipboard smoke (no IME claim); Linux X11 window, shortcut and trusted-local usability scenarios. Independent security review remains pending.
 
 ## Explicit limitations / non-claims
 
