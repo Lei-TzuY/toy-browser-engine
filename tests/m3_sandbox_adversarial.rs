@@ -451,7 +451,7 @@ fn adversarial_06_malformed_messages() {
     assert!(matches!(res, Err(IpcError::InvalidDimensions { .. })));
 
     // Truncated stream rejection
-    let truncated = [b'T', b'B', b'I', b'P', 6, 0, 0x14, 0, 10, 0, 0, 0, 1, 2];
+    let truncated = [b'T', b'B', b'I', b'P', 7, 0, 0x14, 0, 10, 0, 0, 0, 1, 2];
     let trunc_res = read_raw_frame(&mut truncated.as_slice());
     assert!(matches!(trunc_res, Err(IpcError::TruncatedFrame(_))));
 }
@@ -1183,6 +1183,44 @@ fn adversarial_11_form_submission_requires_authorized_input_and_tab() {
         Some(RendererLifecycleState::Crashed { .. })
     ));
     assert!(focus_pool.worker_pid(context.tab_id).is_none());
+
+    // A press is not a completed activation. A compromised Worker must not
+    // turn PointerDown into a form-submission capability before PointerUp.
+    let mut down_pool = TabRendererPool::new(probe_bin(), 1);
+    down_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_FORM_SUBMISSION_ON_POINTER_DOWN",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect("pointer-down form-submission probe should initialize");
+    let down_err = down_pool
+        .dispatch_input_event_with_action(
+            context.tab_id,
+            &context,
+            None,
+            RendererInputEvent::PointerDown {
+                x: 1,
+                y: 1,
+                button: 0,
+                shift: false,
+            },
+            64,
+            64,
+            true,
+        )
+        .expect_err("PointerDown must not authorize a form submission response");
+    println!("CAT-11 PointerDown form submission rejected => {down_err}");
+    assert!(matches!(
+        down_pool.state(context.tab_id),
+        Some(RendererLifecycleState::Crashed { .. })
+    ));
+    assert!(down_pool.worker_pid(context.tab_id).is_none());
 
     // A valid click gesture still cannot let one tab forge another tab's ID.
     let mut tab_pool = TabRendererPool::new(probe_bin(), 1);

@@ -22,6 +22,8 @@ use crate::ipc::{
 };
 use crate::net::{LoadError, Resource, ResourceLoader, SubresourceRequest, Url};
 use crate::sandbox::{apply_worker_lockdown_at_startup, ConfinementReport};
+use crate::script::interp::EventInit;
+use crate::script::JsValue;
 
 struct WorkerIpc {
     stdin: io::Stdin,
@@ -215,7 +217,7 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
             } => {
                 rpc.set_tab_id(tab_id).map_err(io::Error::from)?;
                 match RendererSession::new(tab_id, &url, &html, &css, &rpc) {
-                    Ok(new_session) => {
+                    Ok(mut new_session) => {
                         let reply = new_session.render(width, height, return_pixels);
                         session = Some(new_session);
                         rpc.send_message(&reply).map_err(io::Error::from)?;
@@ -318,10 +320,26 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
     }
 }
 
+fn pointer_button_mask(button: u8) -> u8 {
+    match button {
+        0 => 0b001, // primary / left
+        1 => 0b100, // auxiliary / middle
+        2 => 0b010, // secondary / right
+        _ => 0,
+    }
+}
+
 struct RendererSession {
     tab_id: u64,
     document: Document,
     scroll_y: f32,
+    pointer: PointerState,
+    pointer_down_target: Option<Vec<usize>>,
+    pointer_down_button: Option<u8>,
+    pointer_down_origin: Option<(i32, i32)>,
+    pointer_last_position: Option<(i32, i32)>,
+    pointer_dragged: bool,
+    pointer_selection_target: Option<Vec<usize>>,
 }
 
 impl RendererSession {
@@ -349,6 +367,13 @@ impl RendererSession {
             tab_id,
             document,
             scroll_y: 0.0,
+            pointer: PointerState::default(),
+            pointer_down_target: None,
+            pointer_down_button: None,
+            pointer_down_origin: None,
+            pointer_last_position: None,
+            pointer_dragged: false,
+            pointer_selection_target: None,
         })
     }
 
@@ -441,7 +466,12 @@ impl RendererSession {
                 }
             }
             RendererInputEvent::ClickAt { x, y, shift } => {
-                if let Some(target) = self.document.hit_test(*x as f32, *y as f32, width as f32) {
+                if let Some(target) = self.document.hit_test_with_pointer(
+                    *x as f32,
+                    *y as f32,
+                    width as f32,
+                    &self.pointer,
+                ) {
                     self.document.focus_from_click(&target);
                     if let Some(focused) = self.document.focused_path() {
                         self.document.place_caret_from_point(
@@ -452,59 +482,227 @@ impl RendererSession {
                             *shift,
                         );
                     }
-                    let click = {
-                        let document = &mut self.document;
-                        document
-                            .runtime
-                            .dispatch_event(&mut document.dom, &target, "click")
-                    };
-                    let submitted = self.document.apply_pending_actions();
-                    self.document.run_microtask_checkpoint();
-                    if let Some(submission) = submitted {
-                        return self.form_submission(submission);
+                    if let Some(reply) = self.activate_click_target(&target, *x, *y, *shift) {
+                        return reply;
                     }
-                    if !click.default_prevented {
-                        let submit_context = self.submitter_for_activation(&target);
-                        let valid =
-                            submit_context
-                                .as_ref()
-                                .is_none_or(|(form_path, submitter_path)| {
-                                    let skips_validation =
-                                        crate::forms::submission_skips_validation(
-                                            &self.document.dom,
-                                            form_path,
-                                            Some(submitter_path),
-                                        );
-                                    skips_validation || self.report_constraint_violations(form_path)
-                                });
-                        if valid {
-                            let action = self.document.activate(&target);
-                            let requested = self.document.apply_pending_actions();
-                            self.document.run_microtask_checkpoint();
-                            if let Some(submission) = requested {
-                                return self.form_submission(submission);
-                            }
-                            if let crate::document::PageAction::Submit(fallback) = action {
-                                let submission = submit_context
-                                    .and_then(|(form_path, submitter_path)| {
-                                        crate::forms::prepare_submission_with_submitter(
-                                            &self.document.dom,
-                                            &form_path,
-                                            Some(&submitter_path),
-                                            &self.document.base_url,
-                                        )
-                                    })
-                                    .unwrap_or(fallback);
-                                return self.form_submission(submission);
-                            }
-                            if let Some(request) =
-                                renderer_navigation_request(&self.document, self.tab_id, &target)
-                            {
-                                return request;
+                }
+            }
+            RendererInputEvent::PointerMove { x, y, buttons } => {
+                let target = self.document.hit_test_with_pointer(
+                    *x as f32,
+                    *y as f32,
+                    width as f32,
+                    &self.pointer,
+                );
+                let old_target = self.pointer.hovered.clone();
+                self.pointer.hovered = target.clone();
+                self.dispatch_pointer_transition(
+                    old_target,
+                    target.clone(),
+                    *x,
+                    *y,
+                    -1,
+                    *buttons,
+                    false,
+                );
+                self.pointer_last_position = Some((*x, *y));
+                self.pointer.active = if buttons & 1 != 0
+                    && self.pointer_down_button == Some(0)
+                    && target == self.pointer_down_target
+                {
+                    target.clone()
+                } else {
+                    None
+                };
+                if let Some(target) = target {
+                    self.dispatch_input_dom_event(
+                        &target,
+                        "pointermove",
+                        *x,
+                        *y,
+                        -1,
+                        *buttons,
+                        false,
+                        true,
+                        true,
+                    );
+                    self.dispatch_input_dom_event(
+                        &target,
+                        "mousemove",
+                        *x,
+                        *y,
+                        -1,
+                        *buttons,
+                        false,
+                        false,
+                        true,
+                    );
+                }
+                if buttons & 1 != 0 && self.pointer_down_button == Some(0) {
+                    if let Some((start_x, start_y)) = self.pointer_down_origin {
+                        let dx = x.saturating_sub(start_x);
+                        let dy = y.saturating_sub(start_y);
+                        if dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) >= 9 {
+                            self.pointer_dragged = true;
+                        }
+                    }
+                    if let Some(selection_target) = self.pointer_selection_target.clone() {
+                        self.document.place_caret_from_point(
+                            &selection_target,
+                            *x as f32,
+                            *y as f32,
+                            width as f32,
+                            true,
+                        );
+                    }
+                }
+            }
+            RendererInputEvent::PointerDown {
+                x,
+                y,
+                button,
+                shift,
+            } => {
+                let target = self.document.hit_test_with_pointer(
+                    *x as f32,
+                    *y as f32,
+                    width as f32,
+                    &self.pointer,
+                );
+                let old_target = self.pointer.hovered.clone();
+                self.pointer.hovered = target.clone();
+                self.dispatch_pointer_transition(
+                    old_target,
+                    target.clone(),
+                    *x,
+                    *y,
+                    *button as i32,
+                    pointer_button_mask(*button),
+                    *shift,
+                );
+                self.pointer.active = if *button == 0 { target.clone() } else { None };
+                self.pointer_down_target = target.clone();
+                self.pointer_down_button = Some(*button);
+                self.pointer_down_origin = Some((*x, *y));
+                self.pointer_last_position = Some((*x, *y));
+                self.pointer_dragged = false;
+                self.pointer_selection_target = None;
+                if let Some(target) = target {
+                    let buttons = pointer_button_mask(*button);
+                    let pointer_cancelled = self.dispatch_input_dom_event(
+                        &target,
+                        "pointerdown",
+                        *x,
+                        *y,
+                        *button as i32,
+                        buttons,
+                        *shift,
+                        true,
+                        true,
+                    );
+                    let mouse_cancelled = if pointer_cancelled {
+                        true
+                    } else {
+                        self.dispatch_input_dom_event(
+                            &target,
+                            "mousedown",
+                            *x,
+                            *y,
+                            *button as i32,
+                            buttons,
+                            *shift,
+                            false,
+                            true,
+                        )
+                    };
+                    if !pointer_cancelled && !mouse_cancelled && *button == 0 {
+                        self.document.focus_from_click(&target);
+                        if let Some(focused) = self.document.focused_path() {
+                            self.document.place_caret_from_point(
+                                &focused,
+                                *x as f32,
+                                *y as f32,
+                                width as f32,
+                                *shift,
+                            );
+                            self.pointer_selection_target = Some(focused);
+                        }
+                    }
+                }
+            }
+            RendererInputEvent::PointerUp {
+                x,
+                y,
+                button,
+                shift,
+            } => {
+                let target = self.document.hit_test_with_pointer(
+                    *x as f32,
+                    *y as f32,
+                    width as f32,
+                    &self.pointer,
+                );
+                let old_target = self.pointer.hovered.clone();
+                self.pointer.hovered = target.clone();
+                self.dispatch_pointer_transition(
+                    old_target,
+                    target.clone(),
+                    *x,
+                    *y,
+                    *button as i32,
+                    0,
+                    *shift,
+                );
+                if let Some(target) = target.as_deref() {
+                    self.dispatch_input_dom_event(
+                        target,
+                        "pointerup",
+                        *x,
+                        *y,
+                        *button as i32,
+                        0,
+                        *shift,
+                        true,
+                        true,
+                    );
+                    self.dispatch_input_dom_event(
+                        target,
+                        "mouseup",
+                        *x,
+                        *y,
+                        *button as i32,
+                        0,
+                        *shift,
+                        false,
+                        true,
+                    );
+                }
+                let down_target = self.pointer_down_target.take();
+                let down_button = self.pointer_down_button.take();
+                let was_dragged = self.pointer_dragged;
+                self.pointer_down_origin = None;
+                self.pointer_last_position = Some((*x, *y));
+                self.pointer_dragged = false;
+                self.pointer.active = None;
+                self.pointer_selection_target = None;
+                self.pointer.hovered = target.clone();
+                if !was_dragged && *button == 0 && down_button == Some(*button) {
+                    if let (Some(down), Some(up)) = (down_target, target) {
+                        if down == up {
+                            if let Some(reply) = self.activate_click_target(&up, *x, *y, *shift) {
+                                return reply;
                             }
                         }
                     }
                 }
+            }
+            RendererInputEvent::PointerLeave => {
+                let (x, y) = self.pointer_last_position.unwrap_or((-1, -1));
+                let old_target = self.pointer.hovered.clone();
+                self.pointer.hovered = None;
+                self.pointer.active = None;
+                self.dispatch_pointer_transition(old_target, None, x, y, -1, 0, false);
+                self.pointer_last_position = None;
             }
             RendererInputEvent::Scroll { delta_y } => {
                 self.scroll_y = (self.scroll_y + *delta_y as f32).max(0.0);
@@ -581,6 +779,204 @@ impl RendererSession {
         }
         self.document.refresh_images(loader);
         self.render(width, height, return_pixels)
+    }
+
+    fn dispatch_input_dom_event(
+        &mut self,
+        target: &[usize],
+        event_type: &str,
+        x: i32,
+        y: i32,
+        button: i32,
+        buttons: u8,
+        shift: bool,
+        pointer_event: bool,
+        bubbles: bool,
+    ) -> bool {
+        let mut init = if bubbles {
+            EventInit::bubbling()
+        } else {
+            EventInit::non_bubbling()
+        }
+        .with_field("clientX", JsValue::Number(x as f32))
+        .with_field("clientY", JsValue::Number(y as f32))
+        .with_field("button", JsValue::Number(button as f32))
+        .with_field("buttons", JsValue::Number(buttons as f32))
+        .with_field("shiftKey", JsValue::Bool(shift))
+        .with_field("ctrlKey", JsValue::Bool(false))
+        .with_field("altKey", JsValue::Bool(false))
+        .with_field("metaKey", JsValue::Bool(false));
+        if pointer_event {
+            init = init
+                .with_field("pointerId", JsValue::Number(1.0))
+                .with_field("pointerType", JsValue::Str("mouse".into()))
+                .with_field("isPrimary", JsValue::Bool(true))
+                .with_field("width", JsValue::Number(1.0))
+                .with_field("height", JsValue::Number(1.0))
+                .with_field(
+                    "pressure",
+                    JsValue::Number(if buttons == 0 { 0.0 } else { 0.5 }),
+                );
+        }
+        self.document
+            .runtime
+            .dispatch_event_init(&mut self.document.dom, target, event_type, init)
+            .default_prevented
+    }
+
+    fn dispatch_pointer_transition(
+        &mut self,
+        old_target: Option<Vec<usize>>,
+        new_target: Option<Vec<usize>>,
+        x: i32,
+        y: i32,
+        button: i32,
+        buttons: u8,
+        shift: bool,
+    ) {
+        if old_target == new_target {
+            return;
+        }
+        if let Some(old) = old_target {
+            self.dispatch_input_dom_event(
+                &old,
+                "pointerout",
+                x,
+                y,
+                button,
+                buttons,
+                shift,
+                true,
+                true,
+            );
+            self.dispatch_input_dom_event(
+                &old, "mouseout", x, y, button, buttons, shift, false, true,
+            );
+            self.dispatch_input_dom_event(
+                &old,
+                "pointerleave",
+                x,
+                y,
+                button,
+                buttons,
+                shift,
+                true,
+                false,
+            );
+            self.dispatch_input_dom_event(
+                &old,
+                "mouseleave",
+                x,
+                y,
+                button,
+                buttons,
+                shift,
+                false,
+                false,
+            );
+        }
+        if let Some(new) = new_target {
+            self.dispatch_input_dom_event(
+                &new,
+                "pointerover",
+                x,
+                y,
+                button,
+                buttons,
+                shift,
+                true,
+                true,
+            );
+            self.dispatch_input_dom_event(
+                &new,
+                "mouseover",
+                x,
+                y,
+                button,
+                buttons,
+                shift,
+                false,
+                true,
+            );
+            self.dispatch_input_dom_event(
+                &new,
+                "pointerenter",
+                x,
+                y,
+                button,
+                buttons,
+                shift,
+                true,
+                false,
+            );
+            self.dispatch_input_dom_event(
+                &new,
+                "mouseenter",
+                x,
+                y,
+                button,
+                buttons,
+                shift,
+                false,
+                false,
+            );
+        }
+    }
+
+    fn activate_click_target(
+        &mut self,
+        target: &[usize],
+        x: i32,
+        y: i32,
+        shift: bool,
+    ) -> Option<RendererToBroker> {
+        let click_prevented =
+            self.dispatch_input_dom_event(target, "click", x, y, 0, 0, shift, true, true);
+        let submitted = self.document.apply_pending_actions();
+        self.document.run_microtask_checkpoint();
+        if let Some(submission) = submitted {
+            return Some(self.form_submission(submission));
+        }
+        if !click_prevented {
+            let submit_context = self.submitter_for_activation(target);
+            let valid = submit_context
+                .as_ref()
+                .is_none_or(|(form_path, submitter_path)| {
+                    let skips_validation = crate::forms::submission_skips_validation(
+                        &self.document.dom,
+                        form_path,
+                        Some(submitter_path),
+                    );
+                    skips_validation || self.report_constraint_violations(form_path)
+                });
+            if valid {
+                let action = self.document.activate(target);
+                let requested = self.document.apply_pending_actions();
+                self.document.run_microtask_checkpoint();
+                if let Some(submission) = requested {
+                    return Some(self.form_submission(submission));
+                }
+                if let crate::document::PageAction::Submit(fallback) = action {
+                    let submission = submit_context
+                        .and_then(|(form_path, submitter_path)| {
+                            crate::forms::prepare_submission_with_submitter(
+                                &self.document.dom,
+                                &form_path,
+                                Some(&submitter_path),
+                                &self.document.base_url,
+                            )
+                        })
+                        .unwrap_or(fallback);
+                    return Some(self.form_submission(submission));
+                }
+                if let Some(request) =
+                    renderer_navigation_request(&self.document, self.tab_id, target)
+                {
+                    return Some(request);
+                }
+            }
+        }
+        None
     }
 
     fn form_submission(&self, submission: crate::forms::Submission) -> RendererToBroker {
@@ -758,18 +1154,19 @@ impl RendererSession {
         ))
     }
 
-    fn render(&self, width: u32, height: u32, return_pixels: bool) -> RendererToBroker {
+    fn render(&mut self, width: u32, height: u32, return_pixels: bool) -> RendererToBroker {
         if let Err(error) = checked_rgba_len(width, height) {
             return RendererToBroker::Error {
                 code: 4,
                 message: error.to_string(),
             };
         }
+        self.pointer.focused = self.document.focused_path();
         let canvas = self.document.render(
             width as usize,
             height as usize,
             self.scroll_y,
-            &PointerState::default(),
+            &self.pointer,
         );
         let pixels = canvas.to_u32_buffer();
         let non_white = pixels
@@ -847,7 +1244,7 @@ fn render_document_ipc(
     loader: &dyn ResourceLoader,
 ) -> RendererToBroker {
     match RendererSession::new(tab_id, url, html, css, loader) {
-        Ok(session) => session.render(width, height, return_pixels),
+        Ok(mut session) => session.render(width, height, return_pixels),
         Err(message) => RendererToBroker::Error { code: 5, message },
     }
 }
@@ -902,6 +1299,415 @@ mod tests {
             other => panic!("expected RenderResult, got {other:?}"),
         };
         assert_ne!(hash, unstyled_hash);
+    }
+
+    fn test_session(html: &str) -> RendererSession {
+        let url = Url::parse("memory://pointer/index.html").unwrap();
+        let loader = DefaultLoader::new();
+        RendererSession::new(7, &url.to_string(), html, "", &loader).unwrap()
+    }
+
+    fn render_hash(session: &mut RendererSession) -> String {
+        match session.render(320, 200, true) {
+            RendererToBroker::RenderResult { sha256_hex, .. } => sha256_hex,
+            other => panic!("expected RenderResult, got {other:?}"),
+        }
+    }
+
+    fn dispatch_pointer(session: &mut RendererSession, event: RendererInputEvent) {
+        let loader = DefaultLoader::new();
+        match session.dispatch_input(&event, &loader, 320, 200, true, None) {
+            RendererToBroker::RenderResult { .. } => {}
+            other => panic!("expected RenderResult, got {other:?}"),
+        }
+    }
+
+    fn point_for_target(session: &RendererSession, target: &[usize]) -> (i32, i32) {
+        for y in 0..200 {
+            for x in 0..320 {
+                if let Some(hit) = session.document.hit_test_with_pointer(
+                    x as f32,
+                    y as f32,
+                    320.0,
+                    &PointerState::default(),
+                ) {
+                    if crate::script::dom_api::ancestor_paths(&hit)
+                        .iter()
+                        .any(|ancestor| ancestor.as_slice() == target)
+                    {
+                        return (x, y);
+                    }
+                }
+            }
+        }
+        panic!("no viewport point hit target path {target:?}");
+    }
+
+    #[test]
+    fn pointer_hover_and_active_states_reach_worker_paint() {
+        let mut session = test_session(
+            "<style>button{width:100px;height:40px;background:#ff0000}button:hover{background:#0000ff}button:active{background:#00aa00}</style><button id='b'>go</button>",
+        );
+        let initial = render_hash(&mut session);
+        dispatch_pointer(
+            &mut session,
+            RendererInputEvent::PointerMove {
+                x: 20,
+                y: 20,
+                buttons: 0,
+            },
+        );
+        assert!(session.pointer.hovered.is_some());
+        let hovered = render_hash(&mut session);
+        assert_ne!(
+            initial, hovered,
+            ":hover must change the Worker-owned frame"
+        );
+
+        dispatch_pointer(
+            &mut session,
+            RendererInputEvent::PointerDown {
+                x: 20,
+                y: 20,
+                button: 0,
+                shift: false,
+            },
+        );
+        assert!(session.pointer.active.is_some());
+        let active = render_hash(&mut session);
+        assert_ne!(
+            hovered, active,
+            ":active must change the Worker-owned frame"
+        );
+
+        dispatch_pointer(
+            &mut session,
+            RendererInputEvent::PointerUp {
+                x: 20,
+                y: 20,
+                button: 0,
+                shift: false,
+            },
+        );
+        assert!(session.pointer.active.is_none());
+        assert_eq!(render_hash(&mut session), hovered);
+    }
+
+    #[test]
+    fn pointer_and_mouse_dom_events_expose_order_and_coordinates() {
+        let mut session = test_session(
+            r#"<button id="b">go</button><p id="log"></p><script>
+                const b = document.getElementById("b");
+                const log = document.getElementById("log");
+                const record = e => {
+                    const pointer = e.pointerType ? ":" + e.pointerId + ":" + e.pointerType + ":" + e.isPrimary + ":" + e.pressure : "";
+                    log.textContent += e.type + ":" + e.button + ":" + e.buttons + ":" + e.clientX + ":" + e.clientY + pointer + ";";
+                };
+                ["pointerover", "mouseover", "pointerenter", "mouseenter",
+                 "pointerdown", "mousedown", "pointermove", "mousemove",
+                 "pointerup", "mouseup", "click", "pointerout", "mouseout",
+                 "pointerleave", "mouseleave"].forEach(name => b.addEventListener(name, record));
+            </script>"#,
+        );
+        let target =
+            crate::script::dom_api::query_selector(&session.document.dom, &[], "#b").unwrap();
+        let (x, y) = point_for_target(&session, &target);
+        dispatch_pointer(
+            &mut session,
+            RendererInputEvent::PointerDown {
+                x,
+                y,
+                button: 0,
+                shift: false,
+            },
+        );
+        dispatch_pointer(
+            &mut session,
+            RendererInputEvent::PointerMove { x, y, buttons: 1 },
+        );
+        dispatch_pointer(
+            &mut session,
+            RendererInputEvent::PointerUp {
+                x,
+                y,
+                button: 0,
+                shift: false,
+            },
+        );
+        dispatch_pointer(&mut session, RendererInputEvent::PointerLeave);
+
+        let log_path =
+            crate::script::dom_api::query_selector(&session.document.dom, &[], "#log").unwrap();
+        let log = crate::script::dom_api::text_content(
+            crate::script::dom_api::node_at(&session.document.dom, &log_path).unwrap(),
+        );
+        for expected in [
+            "pointerover:",
+            "mouseover:",
+            "pointerenter:",
+            "mouseenter:",
+            "pointerdown:0:1:",
+            "mousedown:0:1:",
+            "pointermove:-1:1:",
+            "mousemove:-1:1:",
+            "pointerup:0:0:",
+            "mouseup:0:0:",
+            "click:0:0:",
+            "pointerout:",
+            "mouseout:",
+            "pointerleave:",
+            "mouseleave:",
+        ] {
+            assert!(
+                log.contains(expected),
+                "expected DOM event marker {expected:?} in {log:?}"
+            );
+        }
+        assert!(
+            log.contains(&format!("pointerdown:0:1:{x}:{y}:1:mouse:true:0.5;")),
+            "pointerdown must expose stable mouse pointer identity and pressed pressure: {log}"
+        );
+        assert!(
+            log.contains(&format!("pointerup:0:0:{x}:{y}:1:mouse:true:0;")),
+            "pointerup must expose stable mouse pointer identity and released pressure: {log}"
+        );
+        assert!(
+            log.find("pointerdown:").unwrap() < log.find("mousedown:").unwrap()
+                && log.find("pointerup:").unwrap() < log.find("mouseup:").unwrap()
+                && log.find("mouseup:").unwrap() < log.find("click:").unwrap(),
+            "pointer/mouse compatibility event order must be preserved: {log}"
+        );
+        assert!(session.pointer.hovered.is_none());
+    }
+
+    #[test]
+    fn prevented_pointerdown_suppresses_compat_mouse_down_and_focus() {
+        let mut session = test_session(
+            r#"<button id="b">go</button><p id="log"></p><script>
+                const b = document.getElementById("b");
+                const log = document.getElementById("log");
+                b.addEventListener("pointerdown", e => { e.preventDefault(); log.textContent = "pointerdown"; });
+                b.addEventListener("mousedown", () => { log.textContent += ":mousedown"; });
+            </script>"#,
+        );
+        let target =
+            crate::script::dom_api::query_selector(&session.document.dom, &[], "#b").unwrap();
+        let (x, y) = point_for_target(&session, &target);
+        dispatch_pointer(
+            &mut session,
+            RendererInputEvent::PointerDown {
+                x,
+                y,
+                button: 0,
+                shift: false,
+            },
+        );
+        assert_eq!(session.document.focused_path(), None);
+        let log_path =
+            crate::script::dom_api::query_selector(&session.document.dom, &[], "#log").unwrap();
+        assert_eq!(
+            crate::script::dom_api::text_content(
+                crate::script::dom_api::node_at(&session.document.dom, &log_path).unwrap()
+            ),
+            "pointerdown"
+        );
+    }
+
+    #[test]
+    fn pointer_click_activates_only_after_matching_release() {
+        let mut session = test_session(
+            "<button id='b'>go</button><p id='status'>idle</p><script>document.getElementById('b').addEventListener('click', function () { document.getElementById('status').textContent = 'clicked'; });</script>",
+        );
+        fn status_text(session: &RendererSession) -> String {
+            let path =
+                crate::script::dom_api::query_selector(&session.document.dom, &[], "#status")
+                    .unwrap();
+            crate::script::dom_api::text_content(
+                crate::script::dom_api::node_at(&session.document.dom, &path).unwrap(),
+            )
+        }
+        let button_path =
+            crate::script::dom_api::query_selector(&session.document.dom, &[], "#b").unwrap();
+        dispatch_pointer(
+            &mut session,
+            RendererInputEvent::PointerDown {
+                x: 20,
+                y: 20,
+                button: 0,
+                shift: false,
+            },
+        );
+        assert_eq!(
+            session.pointer_down_target.as_deref(),
+            Some(button_path.as_slice())
+        );
+        assert_eq!(
+            status_text(&session),
+            "idle",
+            "mousedown must not activate a click"
+        );
+        dispatch_pointer(
+            &mut session,
+            RendererInputEvent::PointerUp {
+                x: 20,
+                y: 20,
+                button: 0,
+                shift: false,
+            },
+        );
+        assert_eq!(status_text(&session), "clicked");
+    }
+
+    #[test]
+    fn pointer_release_outside_down_target_does_not_click() {
+        let mut session = test_session(
+            "<button id='b'>go</button><p id='status'>idle</p><script>document.getElementById('b').addEventListener('click', function () { document.getElementById('status').textContent = 'clicked'; });</script>",
+        );
+        dispatch_pointer(
+            &mut session,
+            RendererInputEvent::PointerDown {
+                x: 20,
+                y: 20,
+                button: 0,
+                shift: false,
+            },
+        );
+        dispatch_pointer(
+            &mut session,
+            RendererInputEvent::PointerUp {
+                x: -1,
+                y: -1,
+                button: 0,
+                shift: false,
+            },
+        );
+        let path =
+            crate::script::dom_api::query_selector(&session.document.dom, &[], "#status").unwrap();
+        assert_eq!(
+            crate::script::dom_api::text_content(
+                crate::script::dom_api::node_at(&session.document.dom, &path).unwrap()
+            ),
+            "idle"
+        );
+    }
+
+    #[test]
+    fn pointer_drag_selects_text_in_focused_input() {
+        let mut session = test_session("<input id='a' value='abcdef' style='width:220px'>");
+        dispatch_pointer(
+            &mut session,
+            RendererInputEvent::PointerDown {
+                x: 12,
+                y: 18,
+                button: 0,
+                shift: false,
+            },
+        );
+        dispatch_pointer(
+            &mut session,
+            RendererInputEvent::PointerMove {
+                x: 82,
+                y: 18,
+                buttons: 1,
+            },
+        );
+        assert!(session.pointer_dragged);
+        let selected = session.document.copy_selection();
+        assert!(selected.is_some_and(|text| !text.is_empty()));
+        dispatch_pointer(
+            &mut session,
+            RendererInputEvent::PointerUp {
+                x: 82,
+                y: 18,
+                button: 0,
+                shift: false,
+            },
+        );
+        assert!(session.pointer_selection_target.is_none());
+    }
+
+    #[test]
+    fn pointer_click_navigates_only_after_release() {
+        let mut session = test_session("<a id='next' href='/next'>go</a>");
+        let target =
+            crate::script::dom_api::query_selector(&session.document.dom, &[], "#next").unwrap();
+        let (x, y) = point_for_target(&session, &target);
+        dispatch_pointer(
+            &mut session,
+            RendererInputEvent::PointerDown {
+                x,
+                y,
+                button: 0,
+                shift: false,
+            },
+        );
+        let loader = DefaultLoader::new();
+        let response = session.dispatch_input(
+            &RendererInputEvent::PointerUp {
+                x,
+                y,
+                button: 0,
+                shift: false,
+            },
+            &loader,
+            320,
+            200,
+            true,
+            None,
+        );
+        match response {
+            RendererToBroker::NavigationRequest { url, .. } => {
+                assert!(url.ends_with("/next"), "unexpected navigation URL: {url}");
+            }
+            other => panic!("expected pointer-up navigation request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pointer_submit_button_routes_form_submission_on_release() {
+        let mut session = test_session(
+            "<form action='/submit' method='get'><input name='q' value='abc'><button id='submit' type='submit'>go</button></form>",
+        );
+        let target =
+            crate::script::dom_api::query_selector(&session.document.dom, &[], "#submit").unwrap();
+        let (x, y) = point_for_target(&session, &target);
+        dispatch_pointer(
+            &mut session,
+            RendererInputEvent::PointerDown {
+                x,
+                y,
+                button: 0,
+                shift: false,
+            },
+        );
+        let loader = DefaultLoader::new();
+        let response = session.dispatch_input(
+            &RendererInputEvent::PointerUp {
+                x,
+                y,
+                button: 0,
+                shift: false,
+            },
+            &loader,
+            320,
+            200,
+            true,
+            None,
+        );
+        match response {
+            RendererToBroker::FormSubmission { url, entries, .. } => {
+                let parsed = Url::parse(&url).expect("form submission URL must be absolute");
+                assert!(
+                    parsed.path().ends_with("/submit"),
+                    "unexpected form action path: {url}"
+                );
+                assert_eq!(parsed.query(), Some("q=abc"));
+                assert!(entries
+                    .iter()
+                    .any(|(name, value)| name == "q" && value == "abc"));
+            }
+            other => panic!("expected pointer-up form submission, got {other:?}"),
+        }
     }
 
     #[derive(Default)]

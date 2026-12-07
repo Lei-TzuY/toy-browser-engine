@@ -15,7 +15,8 @@ use std::time::Duration;
 use browser_engine::forms::SubmissionMethod;
 use browser_engine::ipc::{
     decode_broker_message, encode_hex, read_raw_frame, send_renderer_message, write_raw_frame,
-    BrokerToRenderer, ClipboardOperation, IpcError, RendererToBroker, MSG_PING, MSG_PRIVILEGED_MIN,
+    BrokerToRenderer, ClipboardOperation, IpcError, RendererInputEvent, RendererToBroker, MSG_PING,
+    MSG_PRIVILEGED_MIN,
 };
 use browser_engine::sandbox::{apply_worker_lockdown_at_startup, ConfinementReport};
 
@@ -44,6 +45,7 @@ fn main() {
     // Test-only mode: deliberately forge a form response after the next input
     // event so the trusted Broker can prove its event/tab authorization gates.
     let mut form_submission_probe_mode: Option<bool> = None;
+    let mut form_submission_probe_on_pointer_down = false;
     let mut clipboard_probe_mode: Option<ClipboardOperation> = None;
     let mut clipboard_probe_wrong_tab = false;
     let mut clipboard_probe_stale_prequeued = false;
@@ -168,8 +170,11 @@ fn main() {
                 }
                 if html == "PROBE_FORM_SUBMISSION_ON_INPUT"
                     || html == "PROBE_FORM_SUBMISSION_WRONG_TAB"
+                    || html == "PROBE_FORM_SUBMISSION_ON_POINTER_DOWN"
                 {
                     form_submission_probe_mode = Some(html == "PROBE_FORM_SUBMISSION_WRONG_TAB");
+                    form_submission_probe_on_pointer_down =
+                        html == "PROBE_FORM_SUBMISSION_ON_POINTER_DOWN";
                     let _ = send_renderer_message(
                         &mut writer,
                         &RendererToBroker::RenderResult {
@@ -254,6 +259,7 @@ fn main() {
             }
             BrokerToRenderer::DispatchInput {
                 tab_id,
+                event,
                 gesture_token,
                 ..
             } => {
@@ -290,6 +296,22 @@ fn main() {
                         },
                     );
                 } else if let Some(wrong_tab) = form_submission_probe_mode {
+                    if form_submission_probe_on_pointer_down
+                        && !matches!(event, RendererInputEvent::PointerDown { button: 0, .. })
+                    {
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &RendererToBroker::RenderResult {
+                                tab_id,
+                                width: 64,
+                                height: 64,
+                                non_white_pixels: 1,
+                                sha256_hex: encode_hex(&[0x42u8; 32]),
+                                rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                            },
+                        );
+                        continue;
+                    }
                     let response_tab_id = if wrong_tab {
                         tab_id.wrapping_add(1)
                     } else {

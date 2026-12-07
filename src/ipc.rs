@@ -2,7 +2,7 @@
 //! process and confined Renderer worker processes.
 //!
 //! Security invariants enforced at deserialization time:
-//! - Explicit magic (`TBIP`) and protocol version check (currently `6`).
+//! - Explicit magic (`TBIP`) and protocol version check (currently `7`).
 //! - Separate control-frame (`4 MiB`) and framebuffer (`16 MiB`) size caps
 //!   validated *before* buffer allocation.
 //! - `checked_mul` verification of viewport dimensions against `rgba_pixels.len()`.
@@ -23,7 +23,7 @@ use crate::forms::SubmissionMethod;
 /// Magic header identifying every Toy Browser IPC frame.
 pub const IPC_MAGIC: [u8; 4] = *b"TBIP";
 /// Current wire format version.
-pub const IPC_PROTOCOL_VERSION: u16 = 6;
+pub const IPC_PROTOCOL_VERSION: u16 = 7;
 /// Frame header length: `magic(4) + version(2) + msg_type(2) + payload_len(4)`.
 pub const IPC_HEADER_BYTES: usize = 12;
 
@@ -208,6 +208,30 @@ pub enum RendererInputEvent {
         y: i32,
         shift: bool,
     },
+    /// Pointer movement in page coordinates. buttons uses DOM's bit mask:
+    /// left=1, right=2, middle=4.
+    PointerMove {
+        x: i32,
+        y: i32,
+        buttons: u8,
+    },
+    /// A trusted pointer press. Button values: left=0, middle=1, right=2.
+    PointerDown {
+        x: i32,
+        y: i32,
+        button: u8,
+        shift: bool,
+    },
+    /// A trusted pointer release. Click activation is decided from the
+    /// original down target and the current up target inside the Worker.
+    PointerUp {
+        x: i32,
+        y: i32,
+        button: u8,
+        shift: bool,
+    },
+    /// The pointer left the page viewport.
+    PointerLeave,
     Scroll {
         delta_y: i32,
     },
@@ -577,6 +601,52 @@ fn encode_renderer_input_event(
             out.extend_from_slice(&y.to_le_bytes());
             out.push(u8::from(*shift));
         }
+        RendererInputEvent::PointerMove { x, y, buttons } => {
+            if buttons & !0b111 != 0 {
+                return Err(IpcError::InvalidInputEvent(
+                    "pointer buttons contains unsupported bits".into(),
+                ));
+            }
+            out.push(8);
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            out.push(*buttons);
+        }
+        RendererInputEvent::PointerDown {
+            x,
+            y,
+            button,
+            shift,
+        } => {
+            if *button > 2 {
+                return Err(IpcError::InvalidInputEvent(
+                    "pointer button must be left, middle, or right".into(),
+                ));
+            }
+            out.push(9);
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            out.push(*button);
+            out.push(u8::from(*shift));
+        }
+        RendererInputEvent::PointerUp {
+            x,
+            y,
+            button,
+            shift,
+        } => {
+            if *button > 2 {
+                return Err(IpcError::InvalidInputEvent(
+                    "pointer button must be left, middle, or right".into(),
+                ));
+            }
+            out.push(10);
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            out.push(*button);
+            out.push(u8::from(*shift));
+        }
+        RendererInputEvent::PointerLeave => out.push(11),
     }
     Ok(())
 }
@@ -637,6 +707,44 @@ fn decode_renderer_input_event(cur: &mut ReaderCursor<'_>) -> Result<RendererInp
             y: cur.read_i32()?,
             shift: read_bool(cur)?,
         }),
+        8 => {
+            let x = cur.read_i32()?;
+            let y = cur.read_i32()?;
+            let buttons = cur.read_u8()?;
+            if buttons & !0b111 != 0 {
+                return Err(IpcError::InvalidInputEvent(
+                    "pointer buttons contains unsupported bits".into(),
+                ));
+            }
+            Ok(RendererInputEvent::PointerMove { x, y, buttons })
+        }
+        tag @ (9 | 10) => {
+            let x = cur.read_i32()?;
+            let y = cur.read_i32()?;
+            let button = cur.read_u8()?;
+            if button > 2 {
+                return Err(IpcError::InvalidInputEvent(
+                    "pointer button must be left, middle, or right".into(),
+                ));
+            }
+            let shift = read_bool(cur)?;
+            if tag == 9 {
+                Ok(RendererInputEvent::PointerDown {
+                    x,
+                    y,
+                    button,
+                    shift,
+                })
+            } else {
+                Ok(RendererInputEvent::PointerUp {
+                    x,
+                    y,
+                    button,
+                    shift,
+                })
+            }
+        }
+        11 => Ok(RendererInputEvent::PointerLeave),
         tag => Err(IpcError::InvalidInputEvent(format!(
             "unknown event tag {tag}"
         ))),
@@ -1631,6 +1739,24 @@ mod tests {
                 y: 36,
                 shift: true,
             },
+            RendererInputEvent::PointerMove {
+                x: 80,
+                y: 96,
+                buttons: 1,
+            },
+            RendererInputEvent::PointerDown {
+                x: 80,
+                y: 96,
+                button: 0,
+                shift: false,
+            },
+            RendererInputEvent::PointerUp {
+                x: 82,
+                y: 96,
+                button: 0,
+                shift: true,
+            },
+            RendererInputEvent::PointerLeave,
             RendererInputEvent::Scroll { delta_y: -120 },
         ];
 
@@ -1683,6 +1809,64 @@ mod tests {
             }),
             Err(IpcError::InvalidInputEvent(_))
         ));
+
+        let mut invalid_pointer_buttons = Vec::new();
+        invalid_pointer_buttons.extend_from_slice(&7u64.to_le_bytes());
+        invalid_pointer_buttons.push(8);
+        invalid_pointer_buttons.extend_from_slice(&20i32.to_le_bytes());
+        invalid_pointer_buttons.extend_from_slice(&30i32.to_le_bytes());
+        invalid_pointer_buttons.push(0b1000);
+        invalid_pointer_buttons.extend_from_slice(&320u32.to_le_bytes());
+        invalid_pointer_buttons.extend_from_slice(&240u32.to_le_bytes());
+        invalid_pointer_buttons.push(1);
+        invalid_pointer_buttons.push(0);
+        assert!(matches!(
+            decode_broker_message(&RawFrame {
+                msg_type: MSG_DISPATCH_INPUT,
+                payload: invalid_pointer_buttons,
+            }),
+            Err(IpcError::InvalidInputEvent(_))
+        ));
+
+        let mut invalid_pointer_button = Vec::new();
+        invalid_pointer_button.extend_from_slice(&7u64.to_le_bytes());
+        invalid_pointer_button.push(9);
+        invalid_pointer_button.extend_from_slice(&20i32.to_le_bytes());
+        invalid_pointer_button.extend_from_slice(&30i32.to_le_bytes());
+        invalid_pointer_button.push(3);
+        invalid_pointer_button.push(0);
+        invalid_pointer_button.extend_from_slice(&320u32.to_le_bytes());
+        invalid_pointer_button.extend_from_slice(&240u32.to_le_bytes());
+        invalid_pointer_button.push(1);
+        invalid_pointer_button.push(0);
+        assert!(matches!(
+            decode_broker_message(&RawFrame {
+                msg_type: MSG_DISPATCH_INPUT,
+                payload: invalid_pointer_button,
+            }),
+            Err(IpcError::InvalidInputEvent(_))
+        ));
+
+        let mut encoded = Vec::new();
+        assert!(encode_renderer_input_event(
+            &mut encoded,
+            &RendererInputEvent::PointerMove {
+                x: 1,
+                y: 2,
+                buttons: 0b1000,
+            },
+        )
+        .is_err());
+        assert!(encode_renderer_input_event(
+            &mut encoded,
+            &RendererInputEvent::PointerDown {
+                x: 1,
+                y: 2,
+                button: 3,
+                shift: false,
+            },
+        )
+        .is_err());
     }
 
     #[test]
@@ -1702,7 +1886,7 @@ mod tests {
         ));
 
         // Over-privileged opcode 0xFF01
-        let priv_op = [b'T', b'B', b'I', b'P', 6, 0, 0x01, 0xFF, 0, 0, 0, 0];
+        let priv_op = [b'T', b'B', b'I', b'P', 7, 0, 0x01, 0xFF, 0, 0, 0, 0];
         assert!(matches!(
             read_raw_frame(&mut priv_op.as_slice()),
             Err(IpcError::UnauthorizedMessage(0xFF01))
@@ -1710,7 +1894,7 @@ mod tests {
 
         // Oversized control payload 0xFFFF_FFFF rejected BEFORE allocation
         let huge = [
-            b'T', b'B', b'I', b'P', 6, 0, 0x14, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+            b'T', b'B', b'I', b'P', 7, 0, 0x14, 0, 0xFF, 0xFF, 0xFF, 0xFF,
         ];
         assert!(matches!(
             read_raw_frame(&mut huge.as_slice()),
