@@ -347,6 +347,157 @@ fn programmatic_form_submit_inside_click_handler_uses_broker_submission_path() {
 }
 
 #[test]
+fn implicit_enter_does_not_submit_multiple_text_fields_without_a_submit_button() {
+    let html = concat!(
+        "<html><head><style>body{margin:0}input{display:block;width:180px;height:32px}</style></head>",
+        "<body><form action='/results' method='get'>",
+        "<input id='first' name='first' value='one'>",
+        "<input id='second' name='second' value='two'>",
+        "</form></body></html>"
+    );
+    let (browser, context, mediator, mut pool) =
+        setup_form_page(html, "demo:///results", "<title>SHOULD_NOT_LOAD</title>");
+    render_initial(&browser, &context, &mediator, &mut pool);
+    pool.dispatch_input_event(
+        context.tab_id,
+        &context,
+        Some(&mediator),
+        RendererInputEvent::FocusAt { x: 12, y: 12 },
+        320,
+        200,
+        true,
+    )
+    .expect("first text input should receive focus");
+
+    let outcome = pool
+        .dispatch_input_event_with_action(
+            context.tab_id,
+            &context,
+            Some(&mediator),
+            RendererInputEvent::KeyDown {
+                key: "Enter".into(),
+                shift: false,
+                ctrl: false,
+                alt: false,
+            },
+            320,
+            200,
+            true,
+        )
+        .expect("Enter should be handled without implicit submission");
+    assert!(
+        matches!(outcome, TabInputOutcome::Rendered(_)),
+        "multiple blocking fields without a default submit button must not submit: {outcome:?}"
+    );
+    assert_eq!(browser.url(), &Url::parse("demo:///form.html").unwrap());
+}
+
+#[test]
+fn implicit_enter_uses_default_submitter_with_multiple_text_fields() {
+    let html = concat!(
+        "<html><head><style>body{margin:0}input{display:block;width:180px;height:32px}button{display:block;width:120px;height:40px}</style></head>",
+        "<body><form action='/results' method='get'>",
+        "<input id='first' name='first' value='one'>",
+        "<input id='second' name='second' value='two'>",
+        "<button type='submit' name='intent' value='default'>Search</button>",
+        "</form></body></html>"
+    );
+    let expected = Url::parse("demo:///results?first=one&second=two&intent=default").unwrap();
+    let (browser, context, mediator, mut pool) =
+        setup_form_page(html, "demo:///results", "<title>RESULT</title>");
+    render_initial(&browser, &context, &mediator, &mut pool);
+    pool.dispatch_input_event(
+        context.tab_id,
+        &context,
+        Some(&mediator),
+        RendererInputEvent::FocusAt { x: 12, y: 12 },
+        320,
+        200,
+        true,
+    )
+    .expect("first text input should receive focus");
+
+    let outcome = pool
+        .dispatch_input_event_with_action(
+            context.tab_id,
+            &context,
+            Some(&mediator),
+            RendererInputEvent::KeyDown {
+                key: "Enter".into(),
+                shift: false,
+                ctrl: false,
+                alt: false,
+            },
+            320,
+            200,
+            true,
+        )
+        .expect("Enter should use the default submit button");
+    match outcome {
+        TabInputOutcome::FormSubmission(submission) => {
+            assert_eq!(submission.url, expected);
+            assert_eq!(
+                submission.entries,
+                vec![
+                    ("first".into(), "one".into()),
+                    ("second".into(), "two".into()),
+                    ("intent".into(), "default".into())
+                ]
+            );
+        }
+        other => panic!("Enter did not use the default submit button: {other:?}"),
+    }
+    assert_eq!(browser.url(), &Url::parse("demo:///form.html").unwrap());
+}
+
+#[test]
+fn implicit_enter_does_not_skip_disabled_default_submit_button() {
+    let html = concat!(
+        "<html><head><style>body{margin:0}input{display:block;width:180px;height:32px}button{display:block;width:120px;height:40px}</style></head>",
+        "<body><form action='/results' method='get'>",
+        "<input id='q' name='q' value='one'>",
+        "<button type='submit' disabled name='intent' value='disabled'>Disabled</button>",
+        "<button type='submit' name='intent' value='enabled'>Enabled</button>",
+        "</form></body></html>"
+    );
+    let (browser, context, mediator, mut pool) =
+        setup_form_page(html, "demo:///results", "<title>SHOULD_NOT_LOAD</title>");
+    render_initial(&browser, &context, &mediator, &mut pool);
+    pool.dispatch_input_event(
+        context.tab_id,
+        &context,
+        Some(&mediator),
+        RendererInputEvent::FocusAt { x: 12, y: 12 },
+        320,
+        200,
+        true,
+    )
+    .expect("text input should receive focus");
+
+    let outcome = pool
+        .dispatch_input_event_with_action(
+            context.tab_id,
+            &context,
+            Some(&mediator),
+            RendererInputEvent::KeyDown {
+                key: "Enter".into(),
+                shift: false,
+                ctrl: false,
+                alt: false,
+            },
+            320,
+            200,
+            true,
+        )
+        .expect("Enter should not skip the disabled default submit button");
+    assert!(
+        matches!(outcome, TabInputOutcome::Rendered(_)),
+        "disabled default submit button must suppress implicit submission: {outcome:?}"
+    );
+    assert_eq!(browser.url(), &Url::parse("demo:///form.html").unwrap());
+}
+
+#[test]
 fn enter_on_submit_button_runs_validation_and_returns_submitter_data() {
     let html = concat!(
         "<html><head><style>body{margin:0}button{display:block;width:120px;height:40px}</style></head>",
