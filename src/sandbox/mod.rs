@@ -409,8 +409,11 @@ impl ConfinedChild {
                         "ping nonce mismatch: expected {nonce}, got {got}"
                     )));
                 }
-                let mut rep = ConfinementReport::from_json_line(&confinement_json)
-                    .unwrap_or_else(|| self.launch_report.clone());
+                let mut rep = ConfinementReport::from_json_line(&confinement_json).ok_or_else(|| {
+                    IpcError::BrokenPipe(
+                        "renderer returned a malformed confinement report".into(),
+                    )
+                })?;
                 if rep.pid == 0 {
                     rep.pid = pid;
                 }
@@ -501,6 +504,12 @@ impl ConfinementReport {
 #[cfg(test)]
 mod admission_tests {
     use super::ConfinementReport;
+
+    #[test]
+    fn malformed_confinement_report_is_not_accepted() {
+        assert!(ConfinementReport::from_json_line("").is_none());
+        assert!(ConfinementReport::from_json_line("not-json").is_none());
+    }
 
     #[test]
     fn windows_restricted_low_il_fallback_is_not_admitted() {
