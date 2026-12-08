@@ -1724,40 +1724,67 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
     ));
     assert!(duplicate_pool.worker_pid(context.tab_id).is_none());
 
-    // Only Enter/Space are submit-activation keys. An arbitrary KeyDown receives no action token.
-    let mut keydown_pool = TabRendererPool::new(probe_bin(), 1);
-    keydown_pool
-        .render_tab(
-            context.tab_id,
-            &context,
-            None,
-            "PROBE_FORM_SUBMISSION_ON_INPUT",
-            "",
-            64,
-            64,
-            true,
-        )
-        .expect("non-submit-key form probe should initialize");
-    let keydown_error = keydown_pool
-        .dispatch_input_event_with_action(
-            context.tab_id,
-            &context,
-            None,
+    // Only unmodified Enter/Space are submit-activation keys. Other or modified
+    // KeyDown events receive no form-action capability.
+    let non_submit_keys = [
+        (
+            "letter",
             RendererInputEvent::KeyDown {
                 key: "a".into(),
                 shift: false,
                 ctrl: false,
                 alt: false,
             },
-            64,
-            64,
-            true,
-        )
-        .expect_err("an arbitrary KeyDown must not authorize form submission");
-    println!("CAT-14 Non-submit KeyDown rejected => {keydown_error}");
-    assert!(matches!(
-        keydown_pool.state(context.tab_id),
-        Some(RendererLifecycleState::Crashed { .. })
-    ));
-    assert!(keydown_pool.worker_pid(context.tab_id).is_none());
+        ),
+        (
+            "Shift+Enter",
+            RendererInputEvent::KeyDown {
+                key: "Enter".into(),
+                shift: true,
+                ctrl: false,
+                alt: false,
+            },
+        ),
+        (
+            "Ctrl+Space",
+            RendererInputEvent::KeyDown {
+                key: " ".into(),
+                shift: false,
+                ctrl: true,
+                alt: false,
+            },
+        ),
+    ];
+    for (label, event) in non_submit_keys {
+        let mut keydown_pool = TabRendererPool::new(probe_bin(), 1);
+        keydown_pool
+            .render_tab(
+                context.tab_id,
+                &context,
+                None,
+                "PROBE_FORM_SUBMISSION_ON_INPUT",
+                "",
+                64,
+                64,
+                true,
+            )
+            .expect("non-submit-key form probe should initialize");
+        let keydown_error = keydown_pool
+            .dispatch_input_event_with_action(
+                context.tab_id,
+                &context,
+                None,
+                event,
+                64,
+                64,
+                true,
+            )
+            .expect_err(&format!("{label} must not authorize form submission"));
+        println!("CAT-14 {label} rejected => {keydown_error}");
+        assert!(matches!(
+            keydown_pool.state(context.tab_id),
+            Some(RendererLifecycleState::Crashed { .. })
+        ));
+        assert!(keydown_pool.worker_pid(context.tab_id).is_none());
+    }
 }

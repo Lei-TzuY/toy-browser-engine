@@ -916,8 +916,12 @@ impl TabRendererPool {
             );
         let submission_key_allowed = matches!(
             &event,
-            RendererInputEvent::KeyDown { key, .. }
-                if key.eq_ignore_ascii_case("Enter") || key == " "
+            RendererInputEvent::KeyDown {
+                key,
+                shift: false,
+                ctrl: false,
+                alt: false,
+            } if key.eq_ignore_ascii_case("Enter") || key == " "
         );
         let submission_allowed = !is_tick
             && (matches!(
