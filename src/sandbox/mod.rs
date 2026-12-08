@@ -470,3 +470,91 @@ fn _keep_imports(_: &TimedFrameReader, _: &fn(&mut Vec<u8>, u16, &[u8]) -> Resul
     let _ = write_raw_frame::<Vec<u8>>;
     let _ = decode_renderer_message;
 }
+
+
+impl ConfinementReport {
+    /// Whether the live worker report satisfies the minimum platform-specific
+    /// isolation required before any untrusted document is sent to the worker.
+    ///
+    /// Restricted+LowIL on Windows is useful telemetry, but it is not a
+    /// substitute for AppContainer network/filesystem isolation. On Linux,
+    /// NO_NEW_PRIVS without the seccomp allowlist is likewise insufficient.
+    pub fn satisfies_required_isolation(&self) -> bool {
+        match self.platform.as_str() {
+            "windows" => {
+                self.confined
+                    && self.windows_appcontainer_active
+                    && self.windows_integrity_rid <= 0x1000
+                    && self.windows_win32k_disabled
+                    && self.windows_dynamic_code_disabled
+                    && self.windows_child_process_restricted
+                    && self.windows_job_ui_restricted
+            }
+            "linux" => {
+                self.confined && self.linux_no_new_privs && self.linux_seccomp_active
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::ConfinementReport;
+
+    #[test]
+    fn windows_restricted_low_il_fallback_is_not_admitted() {
+        let report = ConfinementReport {
+            platform: "windows".into(),
+            confined: true,
+            windows_restricted_token: true,
+            windows_integrity_rid: 0x1000,
+            ..ConfinementReport::default()
+        };
+        assert!(!report.satisfies_required_isolation());
+    }
+
+    #[test]
+    fn windows_appcontainer_requires_all_mitigations_and_job_limits() {
+        let report = ConfinementReport {
+            platform: "windows".into(),
+            confined: true,
+            windows_appcontainer_active: true,
+            windows_integrity_rid: 0x1000,
+            windows_win32k_disabled: true,
+            windows_dynamic_code_disabled: true,
+            windows_child_process_restricted: true,
+            windows_job_ui_restricted: true,
+            ..ConfinementReport::default()
+        };
+        assert!(report.satisfies_required_isolation());
+
+        let mut missing_mitigation = report.clone();
+        missing_mitigation.windows_win32k_disabled = false;
+        assert!(!missing_mitigation.satisfies_required_isolation());
+
+        let mut missing_job_limit = report;
+        missing_job_limit.windows_job_ui_restricted = false;
+        assert!(!missing_job_limit.satisfies_required_isolation());
+    }
+
+    #[test]
+    fn linux_requires_both_no_new_privs_and_seccomp() {
+        let report = ConfinementReport {
+            platform: "linux".into(),
+            confined: true,
+            linux_no_new_privs: true,
+            linux_seccomp_active: true,
+            ..ConfinementReport::default()
+        };
+        assert!(report.satisfies_required_isolation());
+
+        let mut no_seccomp = report.clone();
+        no_seccomp.linux_seccomp_active = false;
+        assert!(!no_seccomp.satisfies_required_isolation());
+
+        let mut no_nnp = report;
+        no_nnp.linux_no_new_privs = false;
+        assert!(!no_nnp.satisfies_required_isolation());
+    }
+}
