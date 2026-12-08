@@ -1,6 +1,6 @@
 # M3-R9 — One-shot Renderer Action Capabilities
 
-**Base:** `m3/r8-worker-event-loop-20261208` at `0b43581ba32385fe7d4ef19f8d6072c3765aa514`
+**Base:** `m3/r8-worker-event-loop-20261208` at `6c4d04393a471c4535bd11833d7cecb1c07a9731`
 **Issue:** #303
 **Wire protocol:** TBIP v9
 **Status:** implementation candidate; CI and independent review required

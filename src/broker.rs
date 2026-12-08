@@ -917,9 +917,7 @@ impl TabRendererPool {
         let submission_key_allowed = matches!(
             &event,
             RendererInputEvent::KeyDown { key, .. }
-                if key.eq_ignore_ascii_case("Enter")
-                    || key.eq_ignore_ascii_case("Space")
-                    || key == " "
+                if key.eq_ignore_ascii_case("Enter") || key == " "
         );
         let submission_allowed = !is_tick
             && (matches!(
@@ -949,7 +947,7 @@ impl TabRendererPool {
             _ => None,
         };
         let mut clipboard_request_seen = false;
-        let clipboard_gesture_token =
+        let dispatch_gesture_token =
             if navigation_allowed
                 || submission_allowed
                 || (allowed_clipboard_operation.is_some() && clipboard.is_some())
@@ -972,7 +970,7 @@ impl TabRendererPool {
             width,
             height,
             return_pixels,
-            gesture_token: clipboard_gesture_token,
+            gesture_token: dispatch_gesture_token,
         }) {
             return Err(Self::fail_entry(entry, err));
         }
@@ -1013,7 +1011,7 @@ impl TabRendererPool {
                     rel,
                 }) => {
                     if !navigation_allowed
-                        || Some(got_token) != clipboard_gesture_token
+                        || Some(got_token) != dispatch_gesture_token
                         || got_tab != tab_id
                         || got_tab != ctx.tab_id
                     {
@@ -1042,7 +1040,7 @@ impl TabRendererPool {
                     entries,
                 }) => {
                     if !submission_allowed
-                        || Some(got_token) != clipboard_gesture_token
+                        || Some(got_token) != dispatch_gesture_token
                         || got_tab != tab_id
                         || got_tab != ctx.tab_id
                     {
@@ -1068,7 +1066,7 @@ impl TabRendererPool {
                 }) => {
                     if clipboard_request_seen
                         || allowed_clipboard_operation != Some(operation)
-                        || Some(got_token) != clipboard_gesture_token
+                        || Some(got_token) != dispatch_gesture_token
                         || got_tab != tab_id
                         || got_tab != ctx.tab_id
                     {
