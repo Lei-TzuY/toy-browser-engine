@@ -498,7 +498,7 @@ fn adversarial_06_malformed_messages() {
     assert!(matches!(res, Err(IpcError::InvalidDimensions { .. })));
 
     // Truncated stream rejection
-    let truncated = [b'T', b'B', b'I', b'P', 8, 0, 0x14, 0, 10, 0, 0, 0, 1, 2];
+    let truncated = [b'T', b'B', b'I', b'P', 9, 0, 0x14, 0, 10, 0, 0, 0, 1, 2];
     let trunc_res = read_raw_frame(&mut truncated.as_slice());
     assert!(matches!(trunc_res, Err(IpcError::TruncatedFrame(_))));
 }
@@ -1568,4 +1568,196 @@ fn adversarial_13_tick_never_authorizes_navigation_submission_or_clipboard() {
     ));
     assert!(clipboard_pool.worker_pid(context.tab_id).is_none());
     assert_eq!(clipboard.text.as_deref(), Some("sentinel"));
+}
+
+
+// Category 14: One-shot IPC capabilities bind navigation and form actions to one dispatch.
+
+#[test]
+fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
+    let clock = Rc::new(RealClock::new());
+    let context = TabSecurityContext::from_document_url(
+        114,
+        Url::parse("https://action-capability-probe.example/").unwrap(),
+        None,
+        Rc::new(RefCell::new(CookieJar::with_clock(clock.clone()))),
+        Rc::new(RefCell::new(HstsCache::new())),
+    );
+    let click = || RendererInputEvent::ClickAt {
+        x: 1,
+        y: 1,
+        shift: false,
+    };
+
+    for (mode, label) in [
+        ("PROBE_NAVIGATION_STALE_PREQUEUE", "navigation"),
+        ("PROBE_FORM_STALE_PREQUEUE", "form submission"),
+    ] {
+        let mut pool = TabRendererPool::new(probe_bin(), 1);
+        pool.render_tab(context.tab_id, &context, None, mode, "", 64, 64, true)
+            .unwrap_or_else(|error| panic!("{label} stale-prequeue render failed: {error}"));
+        let error = pool
+            .dispatch_input_event_with_action(
+                context.tab_id,
+                &context,
+                None,
+                click(),
+                64,
+                64,
+                true,
+            )
+            .expect_err(&format!("stale same-tab {label} must not borrow a later click"));
+        println!("CAT-14 Stale {label} rejected => {error}");
+        assert!(matches!(
+            pool.state(context.tab_id),
+            Some(RendererLifecycleState::Crashed { .. })
+        ));
+        assert!(pool.worker_pid(context.tab_id).is_none());
+    }
+
+    let mut wrong_token_pool = TabRendererPool::new(probe_bin(), 1);
+    wrong_token_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_FORM_SUBMISSION_WRONG_TOKEN",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect("wrong-token form probe should initialize");
+    let wrong_token_error = wrong_token_pool
+        .dispatch_input_event_with_action(
+            context.tab_id,
+            &context,
+            None,
+            click(),
+            64,
+            64,
+            true,
+        )
+        .expect_err("a wrong per-dispatch token must be rejected");
+    println!("CAT-14 Wrong action token rejected => {wrong_token_error}");
+    assert!(matches!(
+        wrong_token_pool.state(context.tab_id),
+        Some(RendererLifecycleState::Crashed { .. })
+    ));
+    assert!(wrong_token_pool.worker_pid(context.tab_id).is_none());
+
+    // Positive control: the exact token and tab supplied with this click are accepted.
+    let mut valid_pool = TabRendererPool::new(probe_bin(), 1);
+    valid_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_FORM_SUBMISSION_ON_INPUT",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect("valid-current-dispatch form probe should initialize");
+    let valid = valid_pool
+        .dispatch_input_event_with_action(
+            context.tab_id,
+            &context,
+            None,
+            click(),
+            64,
+            64,
+            true,
+        )
+        .expect("the current per-dispatch token and tab should authorize the action");
+    assert!(matches!(
+        valid,
+        browser_engine::broker::TabInputOutcome::FormSubmission(_)
+    ));
+    assert!(valid_pool.worker_pid(context.tab_id).is_some());
+
+    // A duplicate response with the first dispatch's token cannot be reused by the next click.
+    let mut duplicate_pool = TabRendererPool::new(probe_bin(), 1);
+    duplicate_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_FORM_SUBMISSION_DUPLICATE",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect("duplicate-token form probe should initialize");
+    let first = duplicate_pool
+        .dispatch_input_event_with_action(
+            context.tab_id,
+            &context,
+            None,
+            click(),
+            64,
+            64,
+            true,
+        )
+        .expect("first current-dispatch action should be accepted");
+    assert!(matches!(
+        first,
+        browser_engine::broker::TabInputOutcome::FormSubmission(_)
+    ));
+    let duplicate_error = duplicate_pool
+        .dispatch_input_event_with_action(
+            context.tab_id,
+            &context,
+            None,
+            click(),
+            64,
+            64,
+            true,
+        )
+        .expect_err("a duplicate action response must not authorize a second dispatch");
+    println!("CAT-14 Duplicate action response rejected => {duplicate_error}");
+    assert!(matches!(
+        duplicate_pool.state(context.tab_id),
+        Some(RendererLifecycleState::Crashed { .. })
+    ));
+    assert!(duplicate_pool.worker_pid(context.tab_id).is_none());
+
+    // Only Enter/Space are submit-activation keys. An arbitrary KeyDown receives no action token.
+    let mut keydown_pool = TabRendererPool::new(probe_bin(), 1);
+    keydown_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_FORM_SUBMISSION_ON_INPUT",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect("non-submit-key form probe should initialize");
+    let keydown_error = keydown_pool
+        .dispatch_input_event_with_action(
+            context.tab_id,
+            &context,
+            None,
+            RendererInputEvent::KeyDown {
+                key: "a".into(),
+                shift: false,
+                ctrl: false,
+                alt: false,
+            },
+            64,
+            64,
+            true,
+        )
+        .expect_err("an arbitrary KeyDown must not authorize form submission");
+    println!("CAT-14 Non-submit KeyDown rejected => {keydown_error}");
+    assert!(matches!(
+        keydown_pool.state(context.tab_id),
+        Some(RendererLifecycleState::Crashed { .. })
+    ));
+    assert!(keydown_pool.worker_pid(context.tab_id).is_none());
 }

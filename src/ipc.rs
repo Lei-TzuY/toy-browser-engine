@@ -2,7 +2,7 @@
 //! process and confined Renderer worker processes.
 //!
 //! Security invariants enforced at deserialization time:
-//! - Explicit magic (`TBIP`) and protocol version check (currently `8`).
+//! - Explicit magic (`TBIP`) and protocol version check (currently `9`).
 //! - Separate control-frame (`4 MiB`) and framebuffer (`16 MiB`) size caps
 //!   validated *before* buffer allocation.
 //! - `checked_mul` verification of viewport dimensions against `rgba_pixels.len()`.
@@ -23,7 +23,7 @@ use crate::forms::SubmissionMethod;
 /// Magic header identifying every Toy Browser IPC frame.
 pub const IPC_MAGIC: [u8; 4] = *b"TBIP";
 /// Current wire format version.
-pub const IPC_PROTOCOL_VERSION: u16 = 8;
+pub const IPC_PROTOCOL_VERSION: u16 = 9;
 /// Frame header length: `magic(4) + version(2) + msg_type(2) + payload_len(4)`.
 pub const IPC_HEADER_BYTES: usize = 12;
 
@@ -273,7 +273,7 @@ pub enum BrokerToRenderer {
         width: u32,
         height: u32,
         return_pixels: bool,
-        /// One-dispatch CSPRNG capability; absent when this event cannot use clipboard.
+        /// One-dispatch CSPRNG capability for privileged actions and clipboard; absent otherwise.
         gesture_token: Option<u128>,
     },
     ClipboardResponse {
@@ -315,12 +315,16 @@ pub enum RendererToBroker {
     },
     NavigationRequest {
         tab_id: u64,
+        /// Must echo the unpredictable capability supplied with this input dispatch.
+        gesture_token: u128,
         url: String,
         referrerpolicy: Option<String>,
         rel: Option<String>,
     },
     FormSubmission {
         tab_id: u64,
+        /// Must echo the unpredictable capability supplied with this input dispatch.
+        gesture_token: u128,
         method: SubmissionMethod,
         url: String,
         entries: Vec<(String, String)>,
@@ -1128,6 +1132,7 @@ pub fn encode_renderer_message(msg: &RendererToBroker) -> Result<(u16, Vec<u8>),
         }
         RendererToBroker::NavigationRequest {
             tab_id,
+            gesture_token,
             url,
             referrerpolicy,
             rel,
@@ -1139,6 +1144,7 @@ pub fn encode_renderer_message(msg: &RendererToBroker) -> Result<(u16, Vec<u8>),
                 });
             }
             out.extend_from_slice(&tab_id.to_le_bytes());
+            out.extend_from_slice(&gesture_token.to_le_bytes());
             write_str(&mut out, url);
             for value in [referrerpolicy, rel] {
                 match value {
@@ -1198,6 +1204,7 @@ pub fn encode_renderer_message(msg: &RendererToBroker) -> Result<(u16, Vec<u8>),
         }
         RendererToBroker::FormSubmission {
             tab_id,
+            gesture_token,
             method,
             url,
             entries,
@@ -1228,6 +1235,7 @@ pub fn encode_renderer_message(msg: &RendererToBroker) -> Result<(u16, Vec<u8>),
                 }
             }
             out.extend_from_slice(&tab_id.to_le_bytes());
+            out.extend_from_slice(&gesture_token.to_le_bytes());
             out.push(match method {
                 SubmissionMethod::Get => 0,
                 SubmissionMethod::Post => 1,
@@ -1345,6 +1353,7 @@ pub fn decode_renderer_message(frame: &RawFrame) -> Result<RendererToBroker, Ipc
         }
         MSG_NAVIGATION_REQUEST => {
             let tab_id = cur.read_u64()?;
+            let gesture_token = cur.read_u128()?;
             let url = cur.read_str(MAX_IPC_URL_BYTES)?;
             let read_optional = |cur: &mut ReaderCursor<'_>| -> Result<Option<String>, IpcError> {
                 match cur.read_u8()? {
@@ -1357,6 +1366,7 @@ pub fn decode_renderer_message(frame: &RawFrame) -> Result<RendererToBroker, Ipc
             let rel = read_optional(&mut cur)?;
             RendererToBroker::NavigationRequest {
                 tab_id,
+                gesture_token,
                 url,
                 referrerpolicy,
                 rel,
@@ -1402,6 +1412,7 @@ pub fn decode_renderer_message(frame: &RawFrame) -> Result<RendererToBroker, Ipc
         }
         MSG_FORM_SUBMISSION => {
             let tab_id = cur.read_u64()?;
+            let gesture_token = cur.read_u128()?;
             let method = match cur.read_u8()? {
                 0 => SubmissionMethod::Get,
                 1 => SubmissionMethod::Post,
@@ -1427,6 +1438,7 @@ pub fn decode_renderer_message(frame: &RawFrame) -> Result<RendererToBroker, Ipc
             }
             RendererToBroker::FormSubmission {
                 tab_id,
+                gesture_token,
                 method,
                 url,
                 entries,
@@ -1610,6 +1622,7 @@ mod tests {
 
         let navigation = RendererToBroker::NavigationRequest {
             tab_id: 7,
+            gesture_token: 0x123456789abcdef0011223344556677,
             url: "https://example.test/next".into(),
             referrerpolicy: Some("strict-origin-when-cross-origin".into()),
             rel: Some("noopener noreferrer".into()),
@@ -1625,6 +1638,7 @@ mod tests {
 
         let form = RendererToBroker::FormSubmission {
             tab_id: 7,
+            gesture_token: 0x123456789abcdef0011223344556677,
             method: SubmissionMethod::Post,
             url: "https://example.test/search".into(),
             entries: vec![
@@ -1749,6 +1763,7 @@ mod tests {
     fn rejects_oversized_form_submission_before_encoding() {
         let form = RendererToBroker::FormSubmission {
             tab_id: 7,
+            gesture_token: 0x123456789abcdef0011223344556677,
             method: SubmissionMethod::Get,
             url: "https://example.test/search".into(),
             entries: vec![("q".into(), "x".repeat(MAX_IPC_FORM_FIELD_BYTES + 1))],

@@ -1,0 +1,48 @@
+# M3-R9 — One-shot Renderer Action Capabilities
+
+**Base:** `m3/r8-worker-event-loop-20261208` at `0b43581ba32385fe7d4ef19f8d6072c3765aa514`
+**Issue:** #303
+**Wire protocol:** TBIP v9
+**Status:** implementation candidate; CI and independent review required
+
+## Security contract
+
+The Broker mints a fresh 128-bit CSPRNG token for each input dispatch that may authorize a privileged action. The token is sent only to the confined Worker with that dispatch. The Worker must echo the exact token in a `NavigationRequest` or `FormSubmission`; the Broker accepts the message only when all of these match:
+
+- the current input event is an authorized activation;
+- the response tab equals both the dispatch tab and the committed security-context tab;
+- the response token equals the token minted for this exact dispatch.
+
+A missing token, wrong token, wrong tab, stale response, or duplicate response is a protocol violation and terminates the Worker through the existing fail-closed path. A stale response queued after a prior `RenderResult` cannot borrow the token for the next event because the Broker has not yet sent that next token when the stale response is read.
+
+The existing Clipboard token remains separate at the message level and keeps its exact operation check. The same per-dispatch capability field is shared in `DispatchInput`; Clipboard requests still require the allowed Ctrl+C/X/V operation and matching clipboard token.
+
+## User-activation policy
+
+- Navigation: `ClickAt` or primary-button `PointerUp`.
+- Form submission: `ClickAt`, primary-button `PointerUp`, or submit activation keys Enter/Space.
+- Other KeyDown events do not receive a form-action capability.
+- Tick, render, focus, pointer-down, scroll, IME and unrelated events receive no privileged action capability.
+- A submission triggered as a side effect of clipboard paste is consumed in the Worker and is not forwarded as a user-activated Broker action.
+
+## Adversarial acceptance
+
+Category 14 adds probes for:
+
+1. same-tab stale prequeued NavigationRequest;
+2. same-tab stale prequeued FormSubmission;
+3. wrong per-dispatch token;
+4. valid current-dispatch positive control;
+5. duplicate action response replayed on a subsequent dispatch;
+6. arbitrary non-submit KeyDown rejection.
+
+Existing Category 11 wrong-tab / non-gesture controls and Category 12 clipboard token controls remain in place. Existing Worker unit tests and M3 form-submission tests remain required.
+
+## Release gates
+
+- Full locked Rust test suite and all-target build.
+- TBIP v9 encode/decode round-trip tests for both action messages.
+- Category 11–14 adversarial tests pass on supported OS runners.
+- Formatting and static analysis pass.
+- Independent security review explicitly inspects queue ordering, action-token binding, duplicate handling, clipboard non-regression, and Enter/Space policy.
+- PR remains Draft until independent review and all required CI evidence are complete.

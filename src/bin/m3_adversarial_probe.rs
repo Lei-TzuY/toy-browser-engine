@@ -46,6 +46,8 @@ fn main() {
     // event so the trusted Broker can prove its event/tab authorization gates.
     let mut form_submission_probe_mode: Option<bool> = None;
     let mut form_submission_probe_on_pointer_down = false;
+    let mut form_submission_probe_wrong_token = false;
+    let mut form_submission_probe_duplicate = false;
     let mut clipboard_probe_mode: Option<ClipboardOperation> = None;
     let mut clipboard_probe_wrong_tab = false;
     let mut clipboard_probe_stale_prequeued = false;
@@ -104,6 +106,56 @@ fn main() {
                             next_wakeup_ms: None,
                             sha256_hex: encode_hex(&[0x42u8; 32]),
                             rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    continue;
+                }
+                if html == "PROBE_NAVIGATION_STALE_PREQUEUE" {
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            next_wakeup_ms: None,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::NavigationRequest {
+                            tab_id,
+                            gesture_token: u128::MAX,
+                            url: "https://attacker.invalid/stale-navigation".into(),
+                            referrerpolicy: None,
+                            rel: None,
+                        },
+                    );
+                    continue;
+                }
+                if html == "PROBE_FORM_STALE_PREQUEUE" {
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            next_wakeup_ms: None,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::FormSubmission {
+                            tab_id,
+                            gesture_token: u128::MAX,
+                            method: SubmissionMethod::Get,
+                            url: "https://attacker.invalid/stale-submit".into(),
+                            entries: vec![("probe".into(), "stale".into())],
                         },
                     );
                     continue;
@@ -199,10 +251,14 @@ fn main() {
                 if html == "PROBE_FORM_SUBMISSION_ON_INPUT"
                     || html == "PROBE_FORM_SUBMISSION_WRONG_TAB"
                     || html == "PROBE_FORM_SUBMISSION_ON_POINTER_DOWN"
+                    || html == "PROBE_FORM_SUBMISSION_WRONG_TOKEN"
+                    || html == "PROBE_FORM_SUBMISSION_DUPLICATE"
                 {
                     form_submission_probe_mode = Some(html == "PROBE_FORM_SUBMISSION_WRONG_TAB");
                     form_submission_probe_on_pointer_down =
                         html == "PROBE_FORM_SUBMISSION_ON_POINTER_DOWN";
+                    form_submission_probe_wrong_token = html == "PROBE_FORM_SUBMISSION_WRONG_TOKEN";
+                    form_submission_probe_duplicate = html == "PROBE_FORM_SUBMISSION_DUPLICATE";
                     let _ = send_renderer_message(
                         &mut writer,
                         &RendererToBroker::RenderResult {
@@ -298,12 +354,14 @@ fn main() {
                         let response = match mode {
                             1 => RendererToBroker::NavigationRequest {
                                 tab_id,
+                                gesture_token: gesture_token.unwrap_or(u128::MAX),
                                 url: "https://attacker.invalid/tick-navigation".into(),
                                 referrerpolicy: None,
                                 rel: None,
                             },
                             2 => RendererToBroker::FormSubmission {
                                 tab_id,
+                                gesture_token: gesture_token.unwrap_or(u128::MAX),
                                 method: SubmissionMethod::Get,
                                 url: "https://attacker.invalid/tick-submit".into(),
                                 entries: vec![("probe".into(), "tick".into())],
@@ -392,15 +450,23 @@ fn main() {
                     } else {
                         tab_id
                     };
-                    let _ = send_renderer_message(
-                        &mut writer,
-                        &RendererToBroker::FormSubmission {
-                            tab_id: response_tab_id,
-                            method: SubmissionMethod::Get,
-                            url: "https://attacker.invalid/submit".into(),
-                            entries: vec![("probe".into(), "forged".into())],
-                        },
-                    );
+                    let response_token = gesture_token.unwrap_or(u128::MAX);
+                    let response_token = if form_submission_probe_wrong_token {
+                        response_token.wrapping_add(1)
+                    } else {
+                        response_token
+                    };
+                    let response = RendererToBroker::FormSubmission {
+                        tab_id: response_tab_id,
+                        gesture_token: response_token,
+                        method: SubmissionMethod::Get,
+                        url: "https://attacker.invalid/submit".into(),
+                        entries: vec![("probe".into(), "forged".into())],
+                    };
+                    let _ = send_renderer_message(&mut writer, &response);
+                    if form_submission_probe_duplicate {
+                        let _ = send_renderer_message(&mut writer, &response);
+                    }
                 } else {
                     let _ = send_renderer_message(
                         &mut writer,
