@@ -17,6 +17,8 @@ python3 tests/gui/usability/linux_usability.py \
 
 `--cases U07 U18` selects a bounded supplement. `--font /path/to/font.ttf` sets the primary font; `--fallback-font /path/to/font.ttf` supplies `BROWSER_ENGINE_FALLBACK_FONT` for glyphs the primary lacks. Effective paths and configured-font hashes are recorded separately from the default environment. Do not silently use them to turn a default-font limitation into a pass. The product also tries a fixed list of installed OS fallback fonts lazily; no font is installed or redistributed by this harness.
 
+The hosted Windows CI also runs windows_sandboxed_eventloop_ci.py: a generated local fixture is opened in the confined Renderer window, then owned-HWND screenshots verify a self-rescheduling requestAnimationFrame sequence and a delayed setTimeout DOM paint. It is not run on a developer desktop and makes no IME claim.
+
 The native Windows adapter operates one owned HWND and restores its input layout. Its screenshot method must capture only that HWND's client, never a desktop rectangle. The reference adapter uses a fresh Chrome profile with loopback fixtures, actual CDP input events, live title/URL reads and page screenshots. Reference navigation/tab APIs and headless rendering are recorded as capabilities; they do not certify native browser chrome or operating-system IME.
 
 ```powershell

@@ -647,7 +647,22 @@ impl Document {
         let network_completions = self.deliver_network_completions();
         let requests_sent = self.dispatch_network_requests();
         let timers_run = self.run_due_timers(now_ms);
-        let frames_run = self.run_animation_frames(now_ms);
+
+        // Input tasks, timer deadlines and network completions can happen
+        // between rendering opportunities. Do not let one of those turns run
+        // requestAnimationFrame early. CSS animations/transitions use the same
+        // frame cadence so the Worker can repaint them at a bounded rate.
+        let has_frame_work = self.runtime.scheduler.frame_count() > 0
+            || self.transitions.borrow().has_active()
+            || self.animations.borrow().has_active(now_ms);
+        let next_frame_ms = self.runtime.last_animation_frame_ms + 16.0;
+        let frames_run = if has_frame_work && now_ms >= next_frame_ms {
+            self.runtime.last_animation_frame_ms = now_ms;
+            self.run_animation_frames(now_ms)
+        } else {
+            0
+        };
+
         self.run_microtask_checkpoint();
         LoopReport {
             timers_run,
@@ -799,21 +814,22 @@ impl Document {
 
     /// When this document next needs a turn, in event-loop milliseconds.
     ///
-    /// `Some(0.0)` means "as soon as possible" (a frame is pending); `None`
-    /// means the page is idle and the driver can wait for input.
+    /// Microtasks and pending network work request an immediate turn. Animation
+    /// frames and active visual animations are paced at the next 16 ms frame
+    /// boundary. None means the page is idle and the driver can wait for input.
     pub fn next_wakeup_ms(&self) -> Option<f64> {
         if self.has_pending_microtasks()
-            || self.runtime.scheduler.frame_count() > 0
             // A request needs a turn to be sent, and another to be collected.
             || self.has_pending_network()
         {
             return Some(0.0);
         }
         let js_deadline = self.runtime.scheduler.next_deadline_ms();
-        if self.transitions.borrow().has_active()
+        if self.runtime.scheduler.frame_count() > 0
+            || self.transitions.borrow().has_active()
             || self.animations.borrow().has_active(self.runtime.now_ms)
         {
-            let next_frame = self.runtime.now_ms + 16.0;
+            let next_frame = self.runtime.last_animation_frame_ms + 16.0;
             Some(match js_deadline {
                 Some(d) => d.min(next_frame),
                 None => next_frame,
@@ -3098,9 +3114,53 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_animation_frame_asks_for_an_immediate_turn() {
-        let document = page(r#"<script>requestAnimationFrame(function () {});</script>"#);
-        assert_eq!(document.next_wakeup_ms(), Some(0.0));
+    fn timers_do_not_run_animation_frames_before_the_next_frame_boundary() {
+        let mut document = page(
+            r#"<script>
+                setTimeout(function () { console.log("timer"); }, 5);
+                requestAnimationFrame(function () { console.log("frame"); });
+            </script>"#,
+        );
+        assert_eq!(document.next_wakeup_ms(), Some(5.0));
+
+        document.run_event_loop(5.0);
+        assert_eq!(logs(&document), "timer");
+        assert_eq!(document.next_wakeup_ms(), Some(16.0));
+
+        document.run_event_loop(15.0);
+        assert_eq!(logs(&document), "timer");
+        assert_eq!(document.next_wakeup_ms(), Some(16.0));
+
+        document.run_event_loop(16.0);
+        assert_eq!(logs(&document), "timer\nframe");
+        assert_eq!(document.next_wakeup_ms(), None);
+    }
+
+    #[test]
+    fn self_rescheduled_animation_frames_wait_for_the_following_frame_boundary() {
+        let mut document = page(
+            r#"<script>
+                let frames = 0;
+                function step() {
+                    frames++;
+                    console.log("frame " + frames);
+                    if (frames < 2) requestAnimationFrame(step);
+                }
+                requestAnimationFrame(step);
+            </script>"#,
+        );
+        assert_eq!(document.next_wakeup_ms(), Some(16.0));
+        document.run_event_loop(16.0);
+        assert_eq!(logs(&document), "frame 1");
+        assert_eq!(document.next_wakeup_ms(), Some(32.0));
+
+        document.run_event_loop(20.0);
+        assert_eq!(logs(&document), "frame 1");
+        assert_eq!(document.next_wakeup_ms(), Some(32.0));
+
+        document.run_event_loop(32.0);
+        assert_eq!(logs(&document), "frame 1\nframe 2");
+        assert_eq!(document.next_wakeup_ms(), None);
     }
 
     #[test]
@@ -4940,7 +5000,14 @@ mod tests {
         tick_at(&mut document, 10.0);
         let output = logs(&document);
         assert!(output.contains("timer from promise"), "{output}");
-        assert!(output.contains("frame from promise"), "{output}");
+        assert!(
+            !output.contains("frame from promise"),
+            "rAF must wait for the next frame boundary: {output}"
+        );
+        assert_eq!(document.next_wakeup_ms(), Some(16.0));
+
+        tick_at(&mut document, 16.0);
+        assert!(logs(&document).contains("frame from promise"));
     }
 
     #[test]

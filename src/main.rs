@@ -7,12 +7,16 @@
 //  Everything else — loading, parsing, styling, layout, paint, navigation —
 //  lives in the library.
 
-use std::{collections::HashMap, env, fs, process};
+use std::{
+    collections::HashMap,
+    env, fs, process,
+    time::{Duration, Instant},
+};
 
 use browser_engine::{
     broker::{
-        rgba_to_u32_pixels, BrokerResourceMediator, TabInputOutcome, TabRendererPool,
-        TabSecurityContext,
+        rgba_to_u32_pixels, BrokerResourceMediator, TabInputOutcome, TabRenderOutcome,
+        TabRendererPool, TabSecurityContext,
     },
     browser::Browser,
     css::parser::Color,
@@ -815,7 +819,7 @@ fn render_sandboxed_tab(
     tab: &tabs::Tab,
     width: usize,
     height: usize,
-) -> Result<Vec<u32>, String> {
+) -> Result<TabRenderOutcome, String> {
     let html = tab
         .browser
         .renderer_source_html()
@@ -831,7 +835,29 @@ fn render_sandboxed_tab(
         height as u32,
         true,
     )?;
-    Ok(rgba_to_u32_pixels(&outcome.rgba_pixels))
+    Ok(outcome)
+}
+
+fn update_sandbox_wakeup(
+    wakeups: &mut HashMap<u64, Instant>,
+    tab_id: u64,
+    next_wakeup_ms: Option<u32>,
+    now: Instant,
+) {
+    match next_wakeup_ms {
+        Some(delay_ms) => {
+            wakeups.insert(tab_id, now + Duration::from_millis(u64::from(delay_ms)));
+        }
+        None => {
+            wakeups.remove(&tab_id);
+        }
+    }
+}
+
+fn sandbox_wakeup_is_due(wakeups: &HashMap<u64, Instant>, tab_id: u64, now: Instant) -> bool {
+    wakeups
+        .get(&tab_id)
+        .is_some_and(|deadline| *deadline <= now)
 }
 
 fn dispatch_sandboxed_input(
@@ -948,6 +974,9 @@ fn run_window(
     // same Worker process remains alive.
     let mut renderer_tabs: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut renderer_workers: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    // Only the active sandboxed tab receives scheduled event-loop ticks.
+    // No entry means the Worker reported that its document is idle.
+    let mut sandbox_wakeups: HashMap<u64, Instant> = HashMap::new();
 
     while window.is_open() {
         window_height = sync_window_size(
@@ -1142,10 +1171,21 @@ fn run_window(
                 if !renderer_tabs.contains(&tab_id) {
                     renderer_workers.insert(tab_id);
                     match render_sandboxed_tab(pool, tab, width, height) {
-                        Ok(pixels) => {
+                        Ok(rendered) => {
+                            update_sandbox_wakeup(
+                                &mut sandbox_wakeups,
+                                tab_id,
+                                rendered.next_wakeup_ms,
+                                Instant::now(),
+                            );
                             sandbox_frames.insert(
                                 tab_id,
-                                (tab.browser.renderer_generation(), width, height, pixels),
+                                (
+                                    tab.browser.renderer_generation(),
+                                    width,
+                                    height,
+                                    rgba_to_u32_pixels(&rendered.rgba_pixels),
+                                ),
                             );
                             renderer_tabs.insert(tab_id);
                         }
@@ -1160,6 +1200,12 @@ fn run_window(
                     match dispatch_sandboxed_input(pool, tab, event, width, height, &mut clipboard)
                     {
                         Ok(TabInputOutcome::Rendered(rendered)) => {
+                            update_sandbox_wakeup(
+                                &mut sandbox_wakeups,
+                                tab_id,
+                                rendered.next_wakeup_ms,
+                                Instant::now(),
+                            );
                             sandbox_frames.insert(
                                 tab_id,
                                 (
@@ -1188,6 +1234,7 @@ fn run_window(
                                     tab.toolbar.navigation_succeeded();
                                     sandbox_frames.remove(&tab_id);
                                     renderer_tabs.remove(&tab_id);
+                                    sandbox_wakeups.remove(&tab_id);
                                     println!("→ {target}");
                                 }
                                 Err(error) => {
@@ -1204,6 +1251,7 @@ fn run_window(
                                 tab.toolbar.navigation_succeeded();
                                 sandbox_frames.remove(&tab_id);
                                 renderer_tabs.remove(&tab_id);
+                                sandbox_wakeups.remove(&tab_id);
                             }
                             break;
                         }
@@ -1212,7 +1260,64 @@ fn run_window(
                             let _ = pool.recover_tab(tab_id);
                             sandbox_frames.remove(&tab_id);
                             renderer_tabs.remove(&tab_id);
+                            sandbox_wakeups.remove(&tab_id);
                             break;
+                        }
+                    }
+                }
+            }
+
+            // A due wakeup is delivered as an ordinary IPC task, never as a
+            // trusted pointer/keyboard gesture. Background tabs keep their
+            // deadline but are not ticked until they become active again.
+            {
+                let tab = tabs.active_mut();
+                let tab_id = tab.id;
+                if tab.browser.is_renderer_only()
+                    && renderer_tabs.contains(&tab_id)
+                    && sandbox_wakeup_is_due(&sandbox_wakeups, tab_id, Instant::now())
+                {
+                    match dispatch_sandboxed_input(
+                        pool,
+                        tab,
+                        RendererInputEvent::Tick,
+                        width,
+                        height,
+                        &mut clipboard,
+                    ) {
+                        Ok(TabInputOutcome::Rendered(rendered)) => {
+                            update_sandbox_wakeup(
+                                &mut sandbox_wakeups,
+                                tab_id,
+                                rendered.next_wakeup_ms,
+                                Instant::now(),
+                            );
+                            sandbox_frames.insert(
+                                tab_id,
+                                (
+                                    tab.browser.renderer_generation(),
+                                    width,
+                                    height,
+                                    rgba_to_u32_pixels(&rendered.rgba_pixels),
+                                ),
+                            );
+                        }
+                        Ok(_) => {
+                            notice = Some(
+                                "Worker attempted a privileged action during an event-loop Tick"
+                                    .into(),
+                            );
+                            let _ = pool.recover_tab(tab_id);
+                            sandbox_frames.remove(&tab_id);
+                            renderer_tabs.remove(&tab_id);
+                            sandbox_wakeups.remove(&tab_id);
+                        }
+                        Err(error) => {
+                            notice = Some(format!("Sandboxed renderer Tick failed: {error}"));
+                            let _ = pool.recover_tab(tab_id);
+                            sandbox_frames.remove(&tab_id);
+                            renderer_tabs.remove(&tab_id);
+                            sandbox_wakeups.remove(&tab_id);
                         }
                     }
                 }
@@ -1229,6 +1334,7 @@ fn run_window(
                 renderer_workers.remove(&id);
                 renderer_tabs.remove(&id);
                 sandbox_frames.remove(&id);
+                sandbox_wakeups.remove(&id);
             }
         }
         // ── Async navigation poll & Event loop ────────────────────────────
@@ -1310,6 +1416,12 @@ fn run_window(
                         &mut clipboard,
                     ) {
                         Ok(TabInputOutcome::Rendered(outcome)) => {
+                            update_sandbox_wakeup(
+                                &mut sandbox_wakeups,
+                                tab_id,
+                                outcome.next_wakeup_ms,
+                                Instant::now(),
+                            );
                             Ok(rgba_to_u32_pixels(&outcome.rgba_pixels))
                         }
                         Ok(TabInputOutcome::NavigationRequested(_)) => {
@@ -1321,7 +1433,15 @@ fn run_window(
                         Err(error) => Err(error),
                     }
                 } else {
-                    render_sandboxed_tab(pool, tab, width, height)
+                    render_sandboxed_tab(pool, tab, width, height).map(|outcome| {
+                        update_sandbox_wakeup(
+                            &mut sandbox_wakeups,
+                            tab_id,
+                            outcome.next_wakeup_ms,
+                            Instant::now(),
+                        );
+                        rgba_to_u32_pixels(&outcome.rgba_pixels)
+                    })
                 };
 
                 match rendered {
@@ -1333,6 +1453,7 @@ fn run_window(
                         let _ = pool.recover_tab(tab_id);
                         sandbox_frames.remove(&tab_id);
                         renderer_tabs.remove(&tab_id);
+                        sandbox_wakeups.remove(&tab_id);
                     }
                 }
             }
@@ -1397,6 +1518,30 @@ mod tests {
         layout::Rect,
         net::{MemoryLoader, Url},
     };
+
+    #[test]
+    fn sandbox_wakeup_scheduler_is_idle_until_a_bounded_deadline() {
+        let mut wakeups = HashMap::new();
+        let now = Instant::now();
+        assert!(!sandbox_wakeup_is_due(&wakeups, 7, now));
+        update_sandbox_wakeup(&mut wakeups, 7, Some(16), now);
+        assert!(!sandbox_wakeup_is_due(
+            &wakeups,
+            7,
+            now + Duration::from_millis(15)
+        ));
+        assert!(sandbox_wakeup_is_due(
+            &wakeups,
+            7,
+            now + Duration::from_millis(16)
+        ));
+        update_sandbox_wakeup(&mut wakeups, 7, None, now);
+        assert!(!sandbox_wakeup_is_due(
+            &wakeups,
+            7,
+            now + Duration::from_secs(1)
+        ));
+    }
 
     #[test]
     fn sandboxed_renderer_window_options_are_accepted() {

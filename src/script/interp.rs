@@ -404,6 +404,10 @@ pub struct JsRuntime {
     /// Event-loop time, injected before each script or callback runs. The
     /// interpreter never reads a system clock of its own.
     pub now_ms: f64,
+    /// Time of the most recent rendering opportunity that advanced rAF/CSS
+    /// animation state. A frame callback queued between opportunities waits
+    /// for the next 16 ms boundary instead of running on an arbitrary task.
+    pub last_animation_frame_ms: f64,
     /// Requests this page has in flight.
     ///
     /// Like the scheduler, the runtime only *records* them: `fetch()` hands
@@ -444,6 +448,7 @@ impl JsRuntime {
             microtasks: MicrotaskQueue::new(),
             scheduler: Scheduler::new(),
             now_ms: 0.0,
+            last_animation_frame_ms: 0.0,
             fetches: FetchRegistry::new(),
             url,
             base_url,
