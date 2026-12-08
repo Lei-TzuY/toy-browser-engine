@@ -687,6 +687,27 @@ impl TabRendererPool {
             }
         };
 
+        if !report.satisfies_required_isolation() {
+            let reason = format!(
+                "required OS isolation policy was not established: {report:?}"
+            );
+            child.terminate_now();
+            self.renderers.insert(
+                tab_id,
+                ManagedTabRenderer {
+                    tab_id,
+                    state: RendererLifecycleState::Crashed {
+                        reason: reason.clone(),
+                    },
+                    child: None,
+                    confinement: Some(report),
+                },
+            );
+            return Err(format!(
+                "renderer admission denied for tab {tab_id}; refusing to run untrusted content: {reason}"
+            ));
+        }
+
         self.renderers.insert(
             tab_id,
             ManagedTabRenderer {
