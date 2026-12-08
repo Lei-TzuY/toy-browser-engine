@@ -563,8 +563,8 @@ pub fn probe_worker_confinement() -> ConfinementReport {
 
     // Windows AppContainer retains only SeChangeNotifyPrivilege (LUID 23, bypass traverse
     // checking); any other enabled privilege breaks confinement.
-    report.confined = ((report.windows_appcontainer_active && unexpected_privs == 0)
-        || (report.windows_restricted_token && report.windows_enabled_privileges == 0))
+    report.confined = report.windows_appcontainer_active
+        && unexpected_privs == 0
         && report.windows_integrity_rid <= 0x1000;
     report
 }
@@ -1258,8 +1258,7 @@ impl WindowsConfinedProcess {
 
         let _ = &mut launch_exe;
         report.pid = pi.dw_process_id;
-        report.confined = report.windows_appcontainer_active
-            || (report.windows_restricted_token && report.windows_integrity_rid <= 0x1000);
+        report.confined = report.windows_appcontainer_active;
 
         let stdin_file = unsafe { File::from_raw_handle(stdin_write) };
         let stdout_file = unsafe { File::from_raw_handle(stdout_read) };
