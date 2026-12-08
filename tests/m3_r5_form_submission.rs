@@ -551,3 +551,59 @@ fn enter_on_submit_button_runs_validation_and_returns_submitter_data() {
         other => panic!("submit-button Enter did not submit: {other:?}"),
     }
 }
+
+
+#[test]
+fn unmodified_space_on_submit_button_uses_the_broker_submission_path() {
+    let html = concat!(
+        "<html><head><style>body{margin:0}button{display:block;width:120px;height:40px}</style></head>",
+        "<body><form action='/results' method='get'>",
+        "<input type='hidden' name='q' value='button space'>",
+        "<button id='go' type='submit' name='intent' value='keyboard'>Go</button>",
+        "</form></body></html>"
+    );
+    let (browser, context, mediator, mut pool) = setup_form_page(
+        html,
+        "demo:///results?q=button+space&intent=keyboard",
+        "<title>BUTTON_SPACE_RESULT</title>",
+    );
+    render_initial(&browser, &context, &mediator, &mut pool);
+    pool.dispatch_input_event(
+        context.tab_id,
+        &context,
+        Some(&mediator),
+        RendererInputEvent::FocusAt { x: 12, y: 12 },
+        320,
+        200,
+        true,
+    )
+    .expect("submit button should receive focus");
+
+    let outcome = pool
+        .dispatch_input_event_with_action(
+            context.tab_id,
+            &context,
+            Some(&mediator),
+            RendererInputEvent::KeyDown {
+                key: " ".into(),
+                shift: false,
+                ctrl: false,
+                alt: false,
+            },
+            320,
+            200,
+            true,
+        )
+        .expect("unmodified Space on submit button should be handled");
+
+    match outcome {
+        TabInputOutcome::FormSubmission(submission) => {
+            assert_eq!(submission.method, SubmissionMethod::Get);
+            assert_eq!(
+                submission.url,
+                Url::parse("demo:///results?q=button+space&intent=keyboard").unwrap()
+            );
+        }
+        other => panic!("submit-button Space did not submit: {other:?}"),
+    }
+}
