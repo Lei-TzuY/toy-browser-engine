@@ -20,7 +20,7 @@ The existing Clipboard token remains separate at the message level and keeps its
 ## User-activation policy
 
 - Navigation: `ClickAt` or primary-button `PointerUp`.
-- Form submission: `ClickAt`, primary-button `PointerUp`, or submit activation keys Enter/Space.
+- Form submission: `ClickAt`, primary-button `PointerUp`, or submit activation keys Enter/Space (`KeyboardEvent.key` is `" "` for Space).
 - Other KeyDown events do not receive a form-action capability.
 - Tick, render, focus, pointer-down, scroll, IME and unrelated events receive no privileged action capability.
 - A submission triggered as a side effect of clipboard paste is consumed in the Worker and is not forwarded as a user-activated Broker action.

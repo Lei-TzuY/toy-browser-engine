@@ -531,7 +531,9 @@ impl RendererSession {
                             *shift,
                         );
                     }
-                    if let Some(reply) = self.activate_click_target(&target, *x, *y, *shift, gesture_token) {
+                    if let Some(reply) =
+                        self.activate_click_target(&target, *x, *y, *shift, gesture_token)
+                    {
                         return reply;
                     }
                 }
@@ -738,7 +740,9 @@ impl RendererSession {
                 if !was_dragged && *button == 0 && down_button == Some(*button) {
                     if let (Some(down), Some(up)) = (down_target, target) {
                         if down == up {
-                            if let Some(reply) = self.activate_click_target(&up, *x, *y, *shift, gesture_token) {
+                            if let Some(reply) =
+                                self.activate_click_target(&up, *x, *y, *shift, gesture_token)
+                            {
                                 return reply;
                             }
                         }

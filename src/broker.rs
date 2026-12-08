@@ -947,6 +947,8 @@ impl TabRendererPool {
             _ => None,
         };
         let mut clipboard_request_seen = false;
+        // Mint a new unguessable capability for each eligible input dispatch;
+        // it is never carried over to the next event.
         let dispatch_gesture_token =
             if navigation_allowed
                 || submission_allowed
