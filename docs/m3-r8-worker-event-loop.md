@@ -2,7 +2,7 @@
 
 **Branch:** m3/r8-worker-event-loop-20261208
 **Base:** M3-R7 primary-mouse pointer events (PR #301, Draft)
-**Status:** Local validation PASS; hosted CI and independent review pending
+**Status:** Local validation PASS; hosted CI 4/4 PASS; independent security review pending
 **Scope:** Interactive sandboxed window path only
 
 ## Problem
@@ -31,7 +31,7 @@ Drive the confined Worker's existing Document event loop from the trusted Broker
 - [x] Deterministic Worker and Broker scheduler unit tests.
 - [x] Real confined Worker end-to-end timer paint test.
 - [x] Full locked test suite (1007 unit tests plus all integration suites) and all-target build revalidation.
-- [ ] Hosted Windows GUI interaction/visual observation and cross-platform CI.
+- [x] Hosted Windows GUI interaction and cross-platform CI: GitHub Actions #2010, 4/4 jobs PASS. Windows real-HWND Timer/rAF screenshot smoke and Linux X11 GUI smoke both passed.
 - [ ] Independent security review; PR remains Draft and Production HOLD remains active.
 
 ## Required validation
