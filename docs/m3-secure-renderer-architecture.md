@@ -129,6 +129,25 @@ Security invariants enforced prior to and during decoding:
 
 ---
 
+
+## 5A. Fail-Closed Renderer Admission
+
+The Broker admits a Renderer only after its handshake report satisfies the
+minimum platform-specific isolation policy:
+
+- **Windows:** a real capabilityless AppContainer must be active, integrity must
+  be Low, and Win32k lockdown, dynamic-code mitigation, child-process
+  restriction and Job Object UI restrictions must all be verified.
+- **Linux:** both `PR_SET_NO_NEW_PRIVS` and the worker seccomp-BPF allowlist must
+  be active. A network namespace is desirable but is not required when the
+  seccomp policy is active and denies socket-related syscalls.
+- **Fallbacks:** Restricted Token + Low Integrity on Windows is telemetry only;
+  it is not admitted as an untrusted Renderer because it does not provide
+  AppContainer network/filesystem isolation.
+- **Failure:** if any required condition is missing or cannot be verified, the
+  Broker terminates the worker before sending it a document. No in-process or
+  reduced-sandbox fallback is permitted for the sandboxed Renderer path.
+
 ## 6. Confused-Deputy Prevention & Non-Blocking Async Navigation
 
 - **Broker Resource Mediation (`src/broker.rs`):** `BrokerResourceMediator` binds every IPC stream to its Broker-owned `expected_tab_id` and `TabSecurityContext` (`committed_url`, `committed_origin`, `local_root`). Renderer-supplied credential/policy headers are discarded, cross-tab `tab_id` mismatches are rejected, and `file://` access is checked against the Broker's `local_root`. CORS (`validate_subresource_cors_response_with_origin`), CORP/COEP and SRI are enforced in the Broker. After a cross-origin redirect taints the request origin, subsequent hops send `Origin: null` and the final CORS response must authorize `null`; local opaque origins also serialize as `null`.
