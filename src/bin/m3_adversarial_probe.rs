@@ -49,6 +49,8 @@ fn main() {
     let mut clipboard_probe_mode: Option<ClipboardOperation> = None;
     let mut clipboard_probe_wrong_tab = false;
     let mut clipboard_probe_stale_prequeued = false;
+    // A compromised Worker response for the non-gesture event-loop Tick.
+    let mut tick_probe_mode: Option<u8> = None;
 
     loop {
         let frame = match read_raw_frame(&mut reader) {
@@ -84,6 +86,28 @@ fn main() {
             BrokerToRenderer::RenderDocument {
                 tab_id, url, html, ..
             } => {
+                let tick_mode = match html.as_str() {
+                    "PROBE_TICK_NAVIGATION" => Some(1),
+                    "PROBE_TICK_FORM_SUBMISSION" => Some(2),
+                    "PROBE_TICK_CLIPBOARD" => Some(3),
+                    _ => None,
+                };
+                if let Some(mode) = tick_mode {
+                    tick_probe_mode = Some(mode);
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            next_wakeup_ms: None,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    continue;
+                }
                 if html == "PROBE_CLIPBOARD_ON_RENDER" {
                     let _ = send_renderer_message(
                         &mut writer,
@@ -105,6 +129,7 @@ fn main() {
                             width: 64,
                             height: 64,
                             non_white_pixels: 1,
+                            next_wakeup_ms: None,
                             sha256_hex: encode_hex(&[0x42u8; 32]),
                             rgba_pixels: vec![0x11u8; 64 * 64 * 4],
                         },
@@ -120,6 +145,7 @@ fn main() {
                             width: 64,
                             height: 64,
                             non_white_pixels: 1,
+                            next_wakeup_ms: None,
                             sha256_hex: encode_hex(&[0x42u8; 32]),
                             rgba_pixels: vec![0x11u8; 64 * 64 * 4],
                         },
@@ -147,6 +173,7 @@ fn main() {
                             width: 64,
                             height: 64,
                             non_white_pixels: 1,
+                            next_wakeup_ms: None,
                             sha256_hex: encode_hex(&[0x42u8; 32]),
                             rgba_pixels: vec![0x11u8; 64 * 64 * 4],
                         },
@@ -162,6 +189,7 @@ fn main() {
                             width: 64,
                             height: 64,
                             non_white_pixels: 1,
+                            next_wakeup_ms: None,
                             sha256_hex: encode_hex(&[0x42u8; 32]),
                             rgba_pixels: vec![0x11u8; 64 * 64 * 4],
                         },
@@ -182,6 +210,7 @@ fn main() {
                             width: 64,
                             height: 64,
                             non_white_pixels: 1,
+                            next_wakeup_ms: None,
                             sha256_hex: encode_hex(&[0x42u8; 32]),
                             rgba_pixels: vec![0x11u8; 64 * 64 * 4],
                         },
@@ -247,6 +276,7 @@ fn main() {
                             width: 64,
                             height: 64,
                             non_white_pixels: 1,
+                            next_wakeup_ms: None,
                             sha256_hex: encode_hex(&[0x42u8; 32]),
                             rgba_pixels: vec![0x11u8; 64 * 64 * 4],
                         },
@@ -263,6 +293,49 @@ fn main() {
                 gesture_token,
                 ..
             } => {
+                if let Some(mode) = tick_probe_mode {
+                    if matches!(event, RendererInputEvent::Tick) {
+                        let response = match mode {
+                            1 => RendererToBroker::NavigationRequest {
+                                tab_id,
+                                url: "https://attacker.invalid/tick-navigation".into(),
+                                referrerpolicy: None,
+                                rel: None,
+                            },
+                            2 => RendererToBroker::FormSubmission {
+                                tab_id,
+                                method: SubmissionMethod::Get,
+                                url: "https://attacker.invalid/tick-submit".into(),
+                                entries: vec![("probe".into(), "tick".into())],
+                            },
+                            3 => RendererToBroker::ClipboardRequest {
+                                tab_id,
+                                operation: ClipboardOperation::Copy,
+                                gesture_token: gesture_token.unwrap_or(u128::MAX),
+                                text: Some("tick-forged".into()),
+                            },
+                            _ => RendererToBroker::Error {
+                                code: 97,
+                                message: "unknown Tick probe mode".into(),
+                            },
+                        };
+                        let _ = send_renderer_message(&mut writer, &response);
+                    } else {
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &RendererToBroker::RenderResult {
+                                tab_id,
+                                width: 64,
+                                height: 64,
+                                non_white_pixels: 1,
+                                next_wakeup_ms: None,
+                                sha256_hex: encode_hex(&[0x42u8; 32]),
+                                rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                            },
+                        );
+                    }
+                    continue;
+                }
                 if clipboard_probe_stale_prequeued {
                     clipboard_probe_stale_prequeued = false;
                     let _ = send_renderer_message(
@@ -272,6 +345,7 @@ fn main() {
                             width: 64,
                             height: 64,
                             non_white_pixels: 1,
+                            next_wakeup_ms: None,
                             sha256_hex: encode_hex(&[0x42u8; 32]),
                             rgba_pixels: vec![0x11u8; 64 * 64 * 4],
                         },
@@ -306,6 +380,7 @@ fn main() {
                                 width: 64,
                                 height: 64,
                                 non_white_pixels: 1,
+                                next_wakeup_ms: None,
                                 sha256_hex: encode_hex(&[0x42u8; 32]),
                                 rgba_pixels: vec![0x11u8; 64 * 64 * 4],
                             },

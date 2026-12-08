@@ -141,6 +141,11 @@ jobs:
         run: |
           python tests/gui/usability/windows_sandboxed_pointer_ci.py --binary target/release/browser_engine.exe --output ci-windows-sandboxed-pointer
           if ($LASTEXITCODE -ne 0) { throw "WIN_SANDBOXED_POINTER_FAILED_OR_BLOCKED; inspect ci-windows-sandboxed-pointer/receipt.json" }
+      - name: Sandboxed Renderer real Win32 event-loop timer and animation-frame smoke
+        shell: pwsh
+        run: |
+          python tests/gui/usability/windows_sandboxed_eventloop_ci.py --binary target/release/browser_engine.exe --output ci-windows-sandboxed-eventloop
+          if ($LASTEXITCODE -ne 0) { throw "WIN_SANDBOXED_EVENTLOOP_FAILED; inspect ci-windows-sandboxed-eventloop/receipt.json" }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -152,4 +157,5 @@ jobs:
             ci-windows-native-gui-desktop-preflight.json
             ci-windows-native-clipboard/
             ci-windows-sandboxed-pointer/
+            ci-windows-sandboxed-eventloop/
             ci-windows-ime-probe/

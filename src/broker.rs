@@ -45,6 +45,7 @@ pub struct TabRenderOutcome {
     pub width: u32,
     pub height: u32,
     pub non_white_pixels: u32,
+    pub next_wakeup_ms: Option<u32>,
     pub sha256_hex: String,
     pub rgba_pixels: Vec<u8>,
 }
@@ -738,6 +739,7 @@ impl TabRendererPool {
                     width: rw,
                     height: rh,
                     non_white_pixels,
+                    next_wakeup_ms,
                     sha256_hex,
                     rgba_pixels,
                 }) => {
@@ -753,6 +755,7 @@ impl TabRendererPool {
                         width: rw,
                         height: rh,
                         non_white_pixels,
+                        next_wakeup_ms,
                         sha256_hex,
                         rgba_pixels,
                     });
@@ -902,16 +905,22 @@ impl TabRendererPool {
         // A page may request top-level navigation only as the response to an
         // explicit user click. Other input types must never become a navigation
         // capability merely because a compromised Worker emits that message.
-        let navigation_allowed = matches!(
-            &event,
-            RendererInputEvent::ClickAt { .. } | RendererInputEvent::PointerUp { button: 0, .. }
-        );
-        let submission_allowed = matches!(
-            &event,
-            RendererInputEvent::ClickAt { .. }
-                | RendererInputEvent::PointerUp { button: 0, .. }
-                | RendererInputEvent::KeyDown { .. }
-        );
+        // Tick is deliberately not a user gesture. Keep it outside every
+        // navigation/submission authorization path even if the Worker is hostile.
+        let is_tick = matches!(&event, RendererInputEvent::Tick);
+        let navigation_allowed = !is_tick
+            && matches!(
+                &event,
+                RendererInputEvent::ClickAt { .. }
+                    | RendererInputEvent::PointerUp { button: 0, .. }
+            );
+        let submission_allowed = !is_tick
+            && matches!(
+                &event,
+                RendererInputEvent::ClickAt { .. }
+                    | RendererInputEvent::PointerUp { button: 0, .. }
+                    | RendererInputEvent::KeyDown { .. }
+            );
         let allowed_clipboard_operation = match &event {
             RendererInputEvent::KeyDown {
                 key,
@@ -966,6 +975,7 @@ impl TabRendererPool {
                     width: rw,
                     height: rh,
                     non_white_pixels,
+                    next_wakeup_ms,
                     sha256_hex,
                     rgba_pixels,
                 }) => {
@@ -981,6 +991,7 @@ impl TabRendererPool {
                         width: rw,
                         height: rh,
                         non_white_pixels,
+                        next_wakeup_ms,
                         sha256_hex,
                         rgba_pixels,
                     }));

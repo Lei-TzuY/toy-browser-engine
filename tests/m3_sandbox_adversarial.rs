@@ -253,6 +253,53 @@ fn positive_production_renderer_worker_renders_confined() {
 // ── Category 1: Unauthorized File Read & Write ──────────────────────────────
 
 #[test]
+fn production_renderer_worker_executes_timer_on_non_gesture_tick() {
+    let clock = Rc::new(RealClock::new());
+    let context = TabSecurityContext::from_document_url(
+        114,
+        Url::parse("https://timer-probe.example/").unwrap(),
+        None,
+        Rc::new(RefCell::new(CookieJar::with_clock(clock))),
+        Rc::new(RefCell::new(HstsCache::new())),
+    );
+    let mut pool = TabRendererPool::new(worker_bin(), 1);
+    let html = "<!doctype html><html><body><p id='status'>before</p><script>setTimeout(function () { document.getElementById('status').textContent = 'after'; }, 20);</script></body></html>";
+    let initial = pool
+        .render_tab(context.tab_id, &context, None, html, "", 320, 200, true)
+        .expect("confined Worker should render and report its timer deadline");
+    assert!(initial.next_wakeup_ms.is_some());
+
+    std::thread::sleep(Duration::from_millis(40));
+    let outcome = pool
+        .dispatch_input_event_with_action(
+            context.tab_id,
+            &context,
+            None,
+            RendererInputEvent::Tick,
+            320,
+            200,
+            true,
+        )
+        .expect("a non-gesture Tick should advance the confined Worker");
+    let rendered = match outcome {
+        browser_engine::broker::TabInputOutcome::Rendered(rendered) => rendered,
+        other => panic!("Tick must only return a render result, got {other:?}"),
+    };
+    assert_ne!(
+        initial.sha256_hex, rendered.sha256_hex,
+        "timer DOM mutation must be painted"
+    );
+    assert_eq!(
+        rendered.next_wakeup_ms, None,
+        "completed one-shot timer leaves the page idle"
+    );
+    assert!(
+        pool.worker_pid(context.tab_id).is_some(),
+        "valid Tick must not crash the Worker"
+    );
+}
+
+#[test]
 fn adversarial_01_unauthorized_file_read_and_write() {
     let base_dir = std::env::temp_dir()
         .join("agent_disposable")
@@ -451,7 +498,7 @@ fn adversarial_06_malformed_messages() {
     assert!(matches!(res, Err(IpcError::InvalidDimensions { .. })));
 
     // Truncated stream rejection
-    let truncated = [b'T', b'B', b'I', b'P', 7, 0, 0x14, 0, 10, 0, 0, 0, 1, 2];
+    let truncated = [b'T', b'B', b'I', b'P', 8, 0, 0x14, 0, 10, 0, 0, 0, 1, 2];
     let trunc_res = read_raw_frame(&mut truncated.as_slice());
     assert!(matches!(trunc_res, Err(IpcError::TruncatedFrame(_))));
 }
@@ -1444,4 +1491,81 @@ fn adversarial_12_clipboard_requires_matching_trusted_gesture() {
         Some("sentinel"),
         "stale requests must never overwrite the system clipboard"
     );
+}
+
+// Category 13: Timer Ticks Never Grant User Activation
+
+#[test]
+fn adversarial_13_tick_never_authorizes_navigation_submission_or_clipboard() {
+    let clock = Rc::new(RealClock::new());
+    let context = TabSecurityContext::from_document_url(
+        113,
+        Url::parse("https://tick-probe.example/").unwrap(),
+        None,
+        Rc::new(RefCell::new(CookieJar::with_clock(clock.clone()))),
+        Rc::new(RefCell::new(HstsCache::new())),
+    );
+
+    let cases = [
+        ("PROBE_TICK_NAVIGATION", "navigation"),
+        ("PROBE_TICK_FORM_SUBMISSION", "form submission"),
+    ];
+    for (mode, label) in cases {
+        let mut pool = TabRendererPool::new(probe_bin(), 1);
+        pool.render_tab(context.tab_id, &context, None, mode, "", 64, 64, true)
+            .unwrap_or_else(|error| panic!("{label} Tick probe failed to initialize: {error}"));
+        let error = pool
+            .dispatch_input_event_with_action(
+                context.tab_id,
+                &context,
+                None,
+                RendererInputEvent::Tick,
+                64,
+                64,
+                true,
+            )
+            .expect_err(&format!("Tick must not authorize {label}"));
+        println!("CAT-13 Tick {label} rejected => {error}");
+        assert!(matches!(
+            pool.state(context.tab_id),
+            Some(RendererLifecycleState::Crashed { .. })
+        ));
+        assert!(pool.worker_pid(context.tab_id).is_none());
+    }
+
+    let mut clipboard_pool = TabRendererPool::new(probe_bin(), 1);
+    clipboard_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_TICK_CLIPBOARD",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect("Tick clipboard probe should initialize");
+    let mut clipboard = SentinelClipboard {
+        text: Some("sentinel".into()),
+    };
+    let clipboard_error = clipboard_pool
+        .dispatch_input_event_with_action_and_clipboard(
+            context.tab_id,
+            &context,
+            None,
+            RendererInputEvent::Tick,
+            64,
+            64,
+            true,
+            &mut clipboard,
+        )
+        .expect_err("Tick must not authorize clipboard access");
+    println!("CAT-13 Tick clipboard request rejected => {clipboard_error}");
+    assert!(matches!(
+        clipboard_pool.state(context.tab_id),
+        Some(RendererLifecycleState::Crashed { .. })
+    ));
+    assert!(clipboard_pool.worker_pid(context.tab_id).is_none());
+    assert_eq!(clipboard.text.as_deref(), Some("sentinel"));
 }

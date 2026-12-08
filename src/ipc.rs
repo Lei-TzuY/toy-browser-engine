@@ -2,7 +2,7 @@
 //! process and confined Renderer worker processes.
 //!
 //! Security invariants enforced at deserialization time:
-//! - Explicit magic (`TBIP`) and protocol version check (currently `7`).
+//! - Explicit magic (`TBIP`) and protocol version check (currently `8`).
 //! - Separate control-frame (`4 MiB`) and framebuffer (`16 MiB`) size caps
 //!   validated *before* buffer allocation.
 //! - `checked_mul` verification of viewport dimensions against `rgba_pixels.len()`.
@@ -23,7 +23,7 @@ use crate::forms::SubmissionMethod;
 /// Magic header identifying every Toy Browser IPC frame.
 pub const IPC_MAGIC: [u8; 4] = *b"TBIP";
 /// Current wire format version.
-pub const IPC_PROTOCOL_VERSION: u16 = 7;
+pub const IPC_PROTOCOL_VERSION: u16 = 8;
 /// Frame header length: `magic(4) + version(2) + msg_type(2) + payload_len(4)`.
 pub const IPC_HEADER_BYTES: usize = 12;
 
@@ -53,6 +53,8 @@ pub const MAX_IPC_CLIPBOARD_TEXT_BYTES: usize = 256 * 1024;
 pub const MAX_IPC_HEADER_COUNT: usize = 32;
 /// Maximum total size allowed on wire for `MSG_RENDER_RESULT` (pixels + metadata).
 pub const MAX_RENDER_RESULT_WIRE_BYTES: usize = MAX_IPC_FRAMEBUFFER_BYTES + 65_536;
+/// Maximum Broker scheduling delay accepted from an untrusted Renderer.
+pub const MAX_RENDERER_WAKEUP_MS: u32 = 60_000;
 /// Default Broker wall-clock timeout waiting for a single worker response.
 pub const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -111,6 +113,7 @@ pub enum IpcError {
     InvalidSubmissionMethod(u8),
     InvalidClipboardMessage(String),
     InvalidInputEvent(String),
+    InvalidWakeupHint(u32),
     TimedOut(Duration),
     BrokenPipe(String),
 }
@@ -156,6 +159,10 @@ impl fmt::Display for IpcError {
             IpcError::InvalidInputEvent(message) => {
                 write!(f, "invalid Renderer input event: {message}")
             }
+            IpcError::InvalidWakeupHint(ms) => write!(
+                f,
+                "Renderer wakeup hint {ms} ms exceeds maximum {MAX_RENDERER_WAKEUP_MS} ms"
+            ),
             IpcError::TimedOut(d) => {
                 write!(f, "IPC operation timed out after {} ms", d.as_millis())
             }
@@ -235,6 +242,8 @@ pub enum RendererInputEvent {
     Scroll {
         delta_y: i32,
     },
+    /// Advance the confined document event loop without a user gesture.
+    Tick,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,6 +337,7 @@ pub enum RendererToBroker {
         width: u32,
         height: u32,
         non_white_pixels: u32,
+        next_wakeup_ms: Option<u32>,
         sha256_hex: String,
         rgba_pixels: Vec<u8>,
     },
@@ -647,6 +657,7 @@ fn encode_renderer_input_event(
             out.push(u8::from(*shift));
         }
         RendererInputEvent::PointerLeave => out.push(11),
+        RendererInputEvent::Tick => out.push(12),
     }
     Ok(())
 }
@@ -745,6 +756,7 @@ fn decode_renderer_input_event(cur: &mut ReaderCursor<'_>) -> Result<RendererInp
             }
         }
         11 => Ok(RendererInputEvent::PointerLeave),
+        12 => Ok(RendererInputEvent::Tick),
         tag => Err(IpcError::InvalidInputEvent(format!(
             "unknown event tag {tag}"
         ))),
@@ -821,6 +833,11 @@ pub fn encode_broker_message(msg: &BrokerToRenderer) -> Result<(u16, Vec<u8>), I
             return_pixels,
             gesture_token,
         } => {
+            if matches!(event, RendererInputEvent::Tick) && gesture_token.is_some() {
+                return Err(IpcError::InvalidInputEvent(
+                    "event-loop Tick cannot carry a user-gesture token".into(),
+                ));
+            }
             let _ = checked_rgba_len(*width, *height)?;
             out.extend_from_slice(&tab_id.to_le_bytes());
             encode_renderer_input_event(&mut out, event)?;
@@ -966,6 +983,11 @@ pub fn decode_broker_message(frame: &RawFrame) -> Result<BrokerToRenderer, IpcEr
                     ))
                 }
             };
+            if matches!(event, RendererInputEvent::Tick) && gesture_token.is_some() {
+                return Err(IpcError::InvalidInputEvent(
+                    "event-loop Tick cannot carry a user-gesture token".into(),
+                ));
+            }
             BrokerToRenderer::DispatchInput {
                 tab_id,
                 event,
@@ -1230,6 +1252,7 @@ pub fn encode_renderer_message(msg: &RendererToBroker) -> Result<(u16, Vec<u8>),
             width,
             height,
             non_white_pixels,
+            next_wakeup_ms,
             sha256_hex,
             rgba_pixels,
         } => {
@@ -1244,6 +1267,14 @@ pub fn encode_renderer_message(msg: &RendererToBroker) -> Result<(u16, Vec<u8>),
             out.extend_from_slice(&width.to_le_bytes());
             out.extend_from_slice(&height.to_le_bytes());
             out.extend_from_slice(&non_white_pixels.to_le_bytes());
+            match next_wakeup_ms {
+                Some(ms) if *ms <= MAX_RENDERER_WAKEUP_MS => {
+                    out.push(1);
+                    out.extend_from_slice(&ms.to_le_bytes());
+                }
+                Some(ms) => return Err(IpcError::InvalidWakeupHint(*ms)),
+                None => out.push(0),
+            }
             write_str(&mut out, sha256_hex);
             write_bytes(&mut out, rgba_pixels);
             Ok((MSG_RENDER_RESULT, out))
@@ -1407,6 +1438,21 @@ pub fn decode_renderer_message(frame: &RawFrame) -> Result<RendererToBroker, Ipc
             let height = cur.read_u32()?;
             let expected = checked_rgba_len(width, height)?;
             let non_white_pixels = cur.read_u32()?;
+            let next_wakeup_ms = match cur.read_u8()? {
+                0 => None,
+                1 => {
+                    let ms = cur.read_u32()?;
+                    if ms > MAX_RENDERER_WAKEUP_MS {
+                        return Err(IpcError::InvalidWakeupHint(ms));
+                    }
+                    Some(ms)
+                }
+                _ => {
+                    return Err(IpcError::TruncatedFrame(
+                        "invalid Renderer wakeup option tag".into(),
+                    ))
+                }
+            };
             let sha256_hex = cur.read_str(128)?;
             let rgba_pixels = cur.read_bytes(MAX_IPC_FRAMEBUFFER_BYTES)?;
             if !rgba_pixels.is_empty() && rgba_pixels.len() != expected {
@@ -1420,6 +1466,7 @@ pub fn decode_renderer_message(frame: &RawFrame) -> Result<RendererToBroker, Ipc
                 width,
                 height,
                 non_white_pixels,
+                next_wakeup_ms,
                 sha256_hex,
                 rgba_pixels,
             }
@@ -1552,6 +1599,7 @@ mod tests {
             width: 2,
             height: 2,
             non_white_pixels: 3,
+            next_wakeup_ms: Some(250),
             sha256_hex: "0".repeat(64),
             rgba_pixels: vec![0xAA; 16],
         };
@@ -1758,10 +1806,16 @@ mod tests {
             },
             RendererInputEvent::PointerLeave,
             RendererInputEvent::Scroll { delta_y: -120 },
+            RendererInputEvent::Tick,
         ];
 
         for event in events {
-            for gesture_token in [None, Some(0x123456789abcdef0011223344556677)] {
+            let gesture_tokens = if matches!(&event, RendererInputEvent::Tick) {
+                vec![None]
+            } else {
+                vec![None, Some(0x123456789abcdef0011223344556677)]
+            };
+            for gesture_token in gesture_tokens {
                 let message = BrokerToRenderer::DispatchInput {
                     tab_id: 7,
                     event: event.clone(),
@@ -1776,6 +1830,89 @@ mod tests {
                 assert_eq!(decode_broker_message(&raw).unwrap(), message);
             }
         }
+    }
+
+    #[test]
+    fn tick_cannot_carry_a_user_gesture_token() {
+        let message = BrokerToRenderer::DispatchInput {
+            tab_id: 7,
+            event: RendererInputEvent::Tick,
+            width: 1,
+            height: 1,
+            return_pixels: false,
+            gesture_token: Some(1),
+        };
+        assert!(matches!(
+            encode_broker_message(&message),
+            Err(IpcError::InvalidInputEvent(_))
+        ));
+
+        let (msg_type, mut payload) = encode_broker_message(&BrokerToRenderer::DispatchInput {
+            tab_id: 7,
+            event: RendererInputEvent::Tick,
+            width: 1,
+            height: 1,
+            return_pixels: false,
+            gesture_token: None,
+        })
+        .unwrap();
+        payload.pop();
+        payload.push(1);
+        payload.extend_from_slice(&1u128.to_le_bytes());
+        assert!(matches!(
+            decode_broker_message(&RawFrame { msg_type, payload }),
+            Err(IpcError::InvalidInputEvent(_))
+        ));
+    }
+
+    #[test]
+    fn renderer_wakeup_hint_is_bounded_on_encode_and_decode() {
+        let oversized = RendererToBroker::RenderResult {
+            tab_id: 7,
+            width: 1,
+            height: 1,
+            non_white_pixels: 0,
+            next_wakeup_ms: Some(MAX_RENDERER_WAKEUP_MS + 1),
+            sha256_hex: "0".repeat(64),
+            rgba_pixels: Vec::new(),
+        };
+        assert!(matches!(
+            encode_renderer_message(&oversized),
+            Err(IpcError::InvalidWakeupHint(ms)) if ms == MAX_RENDERER_WAKEUP_MS + 1
+        ));
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&7u64.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.push(1);
+        payload.extend_from_slice(&(MAX_RENDERER_WAKEUP_MS + 1).to_le_bytes());
+        write_str(&mut payload, &"0".repeat(64));
+        write_bytes(&mut payload, &[]);
+        assert!(matches!(
+            decode_renderer_message(&RawFrame { msg_type: MSG_RENDER_RESULT, payload }),
+            Err(IpcError::InvalidWakeupHint(ms)) if ms == MAX_RENDERER_WAKEUP_MS + 1
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_renderer_wakeup_option_tag() {
+        let message = RendererToBroker::RenderResult {
+            tab_id: 7,
+            width: 1,
+            height: 1,
+            non_white_pixels: 0,
+            next_wakeup_ms: None,
+            sha256_hex: "0".repeat(64),
+            rgba_pixels: Vec::new(),
+        };
+        let (msg_type, mut payload) = encode_renderer_message(&message).unwrap();
+        payload[20] = 2;
+        assert!(matches!(
+            decode_renderer_message(&RawFrame { msg_type, payload }),
+            Err(IpcError::TruncatedFrame(_))
+        ));
     }
 
     #[test]
@@ -1886,7 +2023,7 @@ mod tests {
         ));
 
         // Over-privileged opcode 0xFF01
-        let priv_op = [b'T', b'B', b'I', b'P', 7, 0, 0x01, 0xFF, 0, 0, 0, 0];
+        let priv_op = [b'T', b'B', b'I', b'P', 8, 0, 0x01, 0xFF, 0, 0, 0, 0];
         assert!(matches!(
             read_raw_frame(&mut priv_op.as_slice()),
             Err(IpcError::UnauthorizedMessage(0xFF01))
@@ -1894,7 +2031,7 @@ mod tests {
 
         // Oversized control payload 0xFFFF_FFFF rejected BEFORE allocation
         let huge = [
-            b'T', b'B', b'I', b'P', 7, 0, 0x14, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+            b'T', b'B', b'I', b'P', 8, 0, 0x14, 0, 0xFF, 0xFF, 0xFF, 0xFF,
         ];
         assert!(matches!(
             read_raw_frame(&mut huge.as_slice()),
@@ -1927,6 +2064,7 @@ mod tests {
         payload.extend_from_slice(&10u32.to_le_bytes());
         payload.extend_from_slice(&10u32.to_le_bytes());
         payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.push(0); // no next event-loop wakeup
         write_str(&mut payload, &"a".repeat(64));
         write_bytes(&mut payload, &[1, 2, 3]); // should be 400 or 0
         let mismatch = RawFrame {
