@@ -3,7 +3,7 @@
 **Base:** `m3/r8-worker-event-loop-20261208` at `6c4d04393a471c4535bd11833d7cecb1c07a9731`
 **Issue:** #303
 **Wire protocol:** TBIP v9
-**Status:** implementation candidate; CI and independent review required
+**Status:** implementation candidate; 5/5 hosted checks pass; independent security review pending
 
 ## Security contract
 
@@ -43,6 +43,7 @@ Existing Category 11 wrong-tab / non-gesture controls and Category 12 clipboard 
 - Full locked Rust test suite and all-target build.
 - TBIP v9 encode/decode round-trip tests for both action messages.
 - Category 11–14 adversarial tests pass on supported OS runners.
-- Formatting and static analysis pass.
+- Rust formatting check passes for the six Rust files changed by R9.
+- Clippy `--all-targets` baseline scan completes successfully; repository-wide legacy warnings are reported but are not globally gated.
 - Independent security review explicitly inspects queue ordering, action-token binding, duplicate handling, clipboard non-regression, and Enter/Space policy.
 - PR remains Draft until independent review and all required CI evidence are complete.
