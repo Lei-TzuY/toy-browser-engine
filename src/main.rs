@@ -326,6 +326,10 @@ fn run_benchmark(
             None,
             browser.cookie_jar(),
             hsts,
+        )
+        .with_committed_policies(
+            browser.document_policy_container(),
+            browser.integrity_policy_container(),
         );
         let start = Instant::now();
         let iterations = 50u32;
@@ -809,6 +813,10 @@ fn sandboxed_tab_context(tab: &tabs::Tab) -> (TabSecurityContext, BrokerResource
         Some(tab.browser.site()),
         tab.browser.cookie_jar(),
         tab.browser.hsts_cache(),
+    )
+    .with_committed_policies(
+        tab.browser.document_policy_container(),
+        tab.browser.integrity_policy_container(),
     );
     let mediator = BrokerResourceMediator::new(tab.browser.loader_arc());
     (ctx, mediator)
@@ -899,6 +907,10 @@ fn render_browser_sandboxed(
         Some(browser.site()),
         browser.cookie_jar(),
         browser.hsts_cache(),
+    )
+    .with_committed_policies(
+        browser.document_policy_container(),
+        browser.integrity_policy_container(),
     );
     let mediator = BrokerResourceMediator::new(browser.loader_arc());
     let outcome = pool.render_tab(
