@@ -293,6 +293,34 @@ fn report_delivery_retries_after_backoff_and_completes_through_reporting_router(
 }
 
 #[test]
+fn settle_network_drains_reporting_delivery_without_page_fetches() {
+    let (mut browser, network, _) = browser_with_policies(&[
+        (
+            "Reporting-Endpoints",
+            r#"sri="https://reports.test/collect""#,
+        ),
+        (
+            "Integrity-Policy-Report-Only",
+            "blocked-destinations=(script), endpoints=(sri)",
+        ),
+    ]);
+    network.respond_with(REPORT_ENDPOINT, 204, "text/plain", Vec::new());
+    network.set_auto_complete(true);
+
+    assert!(matches!(
+        mediate_script(&browser, 8),
+        BrokerToRenderer::SubresourceResponse { .. }
+    ));
+
+    // No page Fetch is pending here: the only outstanding network operation
+    // belongs to Reporting API and must still be drained by settle_network.
+    browser.settle_network(8);
+    assert_eq!(network.requests().len(), 1);
+    assert!(browser.reporting_coordinator_handle().borrow().is_idle());
+    assert_eq!(browser.document_mut().deliver_network_completions(), 0);
+}
+
+#[test]
 fn endpoint_410_removes_group_and_prevents_future_delivery() {
     let (mut browser, network, _) = browser_with_policies(&[
         (
