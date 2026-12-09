@@ -128,6 +128,18 @@ impl TabSecurityContext {
             now_ms,
         }
     }
+
+    /// Bind policy containers parsed from the final response that committed
+    /// this document. The Renderer never supplies these values.
+    pub fn with_committed_policies(
+        mut self,
+        policy_container: &DocumentPolicyContainer,
+        integrity_policy: &IntegrityPolicyContainer,
+    ) -> Self {
+        self.policy_container = policy_container.clone();
+        self.integrity_policy = integrity_policy.clone();
+        self
+    }
 }
 
 /// Validates and mediates subresource requests coming over IPC from Renderers.
