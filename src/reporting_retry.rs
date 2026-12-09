@@ -16,6 +16,8 @@ pub const DEFAULT_REPORTING_RETRY_INITIAL_DELAY_MS: u64 = 1_000;
 pub const DEFAULT_REPORTING_RETRY_MAX_DELAY_MS: u64 = 60_000;
 /// Maximum delivery attempts, including the original attempt.
 pub const DEFAULT_REPORTING_MAX_ATTEMPTS: u32 = 5;
+/// Maximum number of individual report records retained in delayed retries per document.
+pub const MAX_REPORTING_RETRY_REPORTS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReportingRetryPolicy {
@@ -84,6 +86,12 @@ pub enum ReportingRetryDecision {
         batch: ReportingDeliveryBatch,
         attempts: u32,
     },
+    DroppedByCapacity {
+        batch: ReportingDeliveryBatch,
+        attempts: u32,
+        queued_reports: usize,
+        max_reports: usize,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -106,6 +114,11 @@ impl ReportingRetryQueue {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Number of report records retained across all delayed retry batches.
+    pub fn queued_report_count(&self) -> usize {
+        self.entries.iter().map(|entry| entry.batch.len()).sum()
     }
 
     /// Earliest monotonic deadline at which a delayed retry can be dispatched.
@@ -167,6 +180,16 @@ impl ReportingRetryQueue {
             return ReportingRetryDecision::Dropped {
                 batch,
                 attempts: failed_attempt,
+            };
+        }
+
+        let queued_reports = self.queued_report_count();
+        if batch.len() > MAX_REPORTING_RETRY_REPORTS.saturating_sub(queued_reports) {
+            return ReportingRetryDecision::DroppedByCapacity {
+                batch,
+                attempts: failed_attempt,
+                queued_reports,
+                max_reports: MAX_REPORTING_RETRY_REPORTS,
             };
         }
 
@@ -312,6 +335,36 @@ mod tests {
             "https://reports.test/c"
         );
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn retry_queue_caps_total_retained_report_records() {
+        let mut queue = ReportingRetryQueue::new(ReportingRetryPolicy::new(10, 10, 4));
+        for _ in 0..MAX_REPORTING_RETRY_REPORTS {
+            assert!(matches!(
+                queue.schedule_failure(batch("https://reports.test/collect"), 1, 0),
+                ReportingRetryDecision::Scheduled(_)
+            ));
+        }
+
+        assert_eq!(queue.queued_report_count(), MAX_REPORTING_RETRY_REPORTS);
+        let overflow = queue.schedule_failure(batch("https://reports.test/overflow"), 1, 0);
+        assert!(matches!(
+            overflow,
+            ReportingRetryDecision::DroppedByCapacity {
+                queued_reports: MAX_REPORTING_RETRY_REPORTS,
+                max_reports: MAX_REPORTING_RETRY_REPORTS,
+                ..
+            }
+        ));
+        assert_eq!(queue.queued_report_count(), MAX_REPORTING_RETRY_REPORTS);
+
+        let drained = queue.drain_ready_up_to(10, 1);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(
+            queue.queued_report_count(),
+            MAX_REPORTING_RETRY_REPORTS - 1
+        );
     }
 
     #[test]
