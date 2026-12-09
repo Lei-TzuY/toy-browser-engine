@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use browser_engine::broker::{BrokerResourceMediator, TabSecurityContext};
