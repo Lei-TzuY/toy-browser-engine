@@ -39,20 +39,22 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Check formatting of Rust files changed by R9
-        run: >-
-          rustfmt --edition 2021 --check
-          src/bin/m3_adversarial_probe.rs
-          src/broker.rs
-          src/ipc.rs
-          src/renderer_worker.rs
-          src/sandbox/mod.rs
-          src/sandbox/windows.rs
-          src/browser_cookie_session_final.rs
-          src/main.rs
-          tests/m3_r5_form_submission.rs
-          tests/m3_sandbox_adversarial.rs
-          tests/browser_committed_policy_wiring.rs
+      - name: Check formatting of Rust files changed by this event
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        shell: bash
+        run: |
+          base_sha="$BASE_SHA"
+          if [[ "$base_sha" =~ ^0+$ ]]; then
+            base_sha="$(git rev-parse HEAD^)"
+          fi
+          mapfile -t rust_files < <(git diff --name-only "$base_sha" "$GITHUB_SHA" -- '*.rs')
+          if (( ${#rust_files[@]} == 0 )); then
+            echo "No Rust files changed; formatting audit skipped."
+            exit 0
+          fi
+          printf 'Formatting audit: %s\\n' "${rust_files[@]}"
+          rustfmt --edition 2021 --check --config skip_children=true "${rust_files[@]}"
       - name: Run Clippy baseline audit (report warnings without gating legacy debt)
         run: cargo clippy --locked --all-targets --message-format=short
 
