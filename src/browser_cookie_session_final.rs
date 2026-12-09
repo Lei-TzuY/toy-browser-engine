@@ -18,14 +18,16 @@ use crate::cookie_same_site::SameSiteRequestContext;
 use crate::document::{
     committed_referrer_context_from_response, Document, LoopReport, PageAction, PointerState,
 };
+use crate::document_policy_container::DocumentPolicyContainer;
 use crate::document_referrer::DocumentReferrerContext;
 use crate::eventloop::{Clock, RealClock};
 use crate::forms::{self, encode_form_entries, Submission, SubmissionMethod};
 use crate::input::{Key, KeyEvent};
+use crate::integrity_policy_headers::IntegrityPolicyContainer;
 use crate::navigation_network::NavigationNetwork;
 use crate::net::{
-    DefaultNetwork, FetchError, FetchRequest, HeaderMap, LoadError, Method, NetworkBackend,
-    ResourceLoader, Url,
+    DefaultNetwork, FetchError, FetchRequest, FetchResponse, HeaderMap, LoadError, Method,
+    NetworkBackend, ResourceLoader, Url,
 };
 use crate::script::interp::{EventInit, JsValue, StorageRef};
 use crate::script::NodePath;
@@ -61,6 +63,21 @@ struct HyperlinkActivation {
     rel: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct CommittedDocumentPolicies {
+    coep: DocumentPolicyContainer,
+    integrity: IntegrityPolicyContainer,
+}
+
+impl CommittedDocumentPolicies {
+    fn from_response(response: &FetchResponse) -> Self {
+        Self {
+            coep: DocumentPolicyContainer::from_response_headers(&response.headers),
+            integrity: IntegrityPolicyContainer::from_response(response),
+        }
+    }
+}
+
 pub struct Browser {
     /// Shared with the network, which may hand it to a worker thread — hence
     /// `Arc` rather than `Box`. The public constructors still take a `Box`, so
@@ -85,6 +102,9 @@ pub struct Browser {
     /// kept beside the current Document because the final HTTP response header
     /// is browsing-session state; standalone Documents may not have one.
     document_referrer: DocumentReferrerContext,
+    /// COEP and Integrity-Policy parsed from the final response that committed
+    /// this document. The Broker copies these into every per-dispatch context.
+    committed_policies: CommittedDocumentPolicies,
     /// Drives the event loop. Real time in a window, virtual time in tests.
     clock: Rc<dyn Clock>,
     /// Loop time at which the current document started, so `performance.now()`
@@ -226,6 +246,7 @@ impl Browser {
         );
         let initial = navigation.load_initial(url)?;
         let document_referrer = committed_referrer_context_from_response(&initial);
+        let committed_policies = CommittedDocumentPolicies::from_response(&initial);
         let final_url = initial.url.clone();
         let origin = format!("{}://{}", final_url.scheme(), final_url.host());
         let storage = pool
@@ -268,6 +289,7 @@ impl Browser {
             index: 0,
             document,
             document_referrer,
+            committed_policies,
             clock,
             document_epoch_ms: epoch,
             site: url.clone(),
@@ -299,6 +321,16 @@ impl Browser {
 
     pub fn renderer_source_html(&self) -> Option<&str> {
         self.renderer_source_html.as_deref()
+    }
+
+    /// COEP state parsed from the final response that committed this document.
+    pub fn document_policy_container(&self) -> &DocumentPolicyContainer {
+        &self.committed_policies.coep
+    }
+
+    /// Integrity-Policy state parsed from the final response that committed this document.
+    pub fn integrity_policy_container(&self) -> &IntegrityPolicyContainer {
+        &self.committed_policies.integrity
     }
 
     /// Whether page content is owned by a confined Renderer rather than the
@@ -348,7 +380,16 @@ impl Browser {
         &self,
         url: &Url,
         method: Method,
-    ) -> Result<(Document, Url, DocumentReferrerContext, Option<String>), LoadError> {
+    ) -> Result<
+        (
+            Document,
+            Url,
+            DocumentReferrerContext,
+            Option<String>,
+            CommittedDocumentPolicies,
+        ),
+        LoadError,
+    > {
         // HSTS runs before cookie selection. SameSite is schemeful, so classify
         // the target that will actually be dispatched rather than the authored
         // pre-upgrade HTTP spelling.
@@ -366,6 +407,7 @@ impl Browser {
         }
 
         let document_referrer = committed_referrer_context_from_response(&response);
+        let committed_policies = CommittedDocumentPolicies::from_response(&response);
         let final_url = response.url.clone();
         let storage = self.storage_for_url(&final_url);
         let renderer_source_html = self
@@ -391,7 +433,13 @@ impl Browser {
                 Some(&self.site),
             )
         };
-        Ok((document, final_url, document_referrer, renderer_source_html))
+        Ok((
+            document,
+            final_url,
+            document_referrer,
+            renderer_source_html,
+            committed_policies,
+        ))
     }
 
     /// Fetch and construct one document from an activated HTML hyperlink.
@@ -404,7 +452,16 @@ impl Browser {
     fn load_hyperlink_document(
         &self,
         activation: &HyperlinkActivation,
-    ) -> Result<(Document, Url, DocumentReferrerContext, Option<String>), LoadError> {
+    ) -> Result<
+        (
+            Document,
+            Url,
+            DocumentReferrerContext,
+            Option<String>,
+            CommittedDocumentPolicies,
+        ),
+        LoadError,
+    > {
         let effective_target = self.navigation.effective_url(&activation.url);
         let context = top_level_context(&self.document.url, &effective_target, Method::Get);
         let request = FetchRequest::get(activation.url.clone());
@@ -426,6 +483,7 @@ impl Browser {
         }
 
         let document_referrer = committed_referrer_context_from_response(&response);
+        let committed_policies = CommittedDocumentPolicies::from_response(&response);
         let final_url = response.url.clone();
         let storage = self.storage_for_url(&final_url);
         let renderer_source_html = self
@@ -451,7 +509,13 @@ impl Browser {
                 Some(&self.site),
             )
         };
-        Ok((document, final_url, document_referrer, renderer_source_html))
+        Ok((
+            document,
+            final_url,
+            document_referrer,
+            renderer_source_html,
+            committed_policies,
+        ))
     }
 
     /// Navigate to `url`, pushing a history entry.
@@ -460,9 +524,14 @@ impl Browser {
     /// same way a real browser jumps within the current page.
     pub fn navigate(&mut self, url: &Url) -> Result<(), LoadError> {
         let history_url = if !url.same_document(self.url()) {
-            let (document, final_url, document_referrer, renderer_source_html) =
+            let (document, final_url, document_referrer, renderer_source_html, committed_policies) =
                 self.load_navigation_document(url, Method::Get)?;
-            self.replace_document(document, document_referrer, renderer_source_html);
+            self.replace_document(
+                document,
+                document_referrer,
+                renderer_source_html,
+                committed_policies,
+            );
             final_url
         } else {
             url.clone()
@@ -531,9 +600,14 @@ impl Browser {
     /// and same-document fragment semantics.
     fn navigate_hyperlink(&mut self, activation: &HyperlinkActivation) -> Result<(), LoadError> {
         let history_url = if !activation.url.same_document(self.url()) {
-            let (document, final_url, document_referrer, renderer_source_html) =
+            let (document, final_url, document_referrer, renderer_source_html, committed_policies) =
                 self.load_hyperlink_document(activation)?;
-            self.replace_document(document, document_referrer, renderer_source_html);
+            self.replace_document(
+                document,
+                document_referrer,
+                renderer_source_html,
+                committed_policies,
+            );
             final_url
         } else {
             activation.url.clone()
@@ -547,9 +621,14 @@ impl Browser {
     /// Reload the current entry from its source.
     pub fn reload(&mut self) -> Result<(), LoadError> {
         let url = self.url().clone();
-        let (document, _final_url, document_referrer, renderer_source_html) =
+        let (document, _final_url, document_referrer, renderer_source_html, committed_policies) =
             self.load_navigation_document(&url, Method::Get)?;
-        self.replace_document(document, document_referrer, renderer_source_html);
+        self.replace_document(
+            document,
+            document_referrer,
+            renderer_source_html,
+            committed_policies,
+        );
         Ok(())
     }
 
@@ -659,6 +738,7 @@ impl Browser {
                     response.redirected = true;
                 }
                 let document_referrer = committed_referrer_context_from_response(&response);
+                let committed_policies = CommittedDocumentPolicies::from_response(&response);
                 let final_url = response.url.clone();
                 let storage = self.storage_for_url(&final_url);
                 let renderer_source_html = self
@@ -684,7 +764,12 @@ impl Browser {
                         Some(&self.site),
                     )
                 };
-                self.replace_document(document, document_referrer, renderer_source_html);
+                self.replace_document(
+                    document,
+                    document_referrer,
+                    renderer_source_html,
+                    committed_policies,
+                );
                 if !state.is_reload {
                     self.history.truncate(self.index + 1);
                     self.history.push(final_url.clone());
@@ -722,6 +807,7 @@ impl Browser {
         mut document: Document,
         document_referrer: DocumentReferrerContext,
         renderer_source_html: Option<String>,
+        committed_policies: CommittedDocumentPolicies,
     ) {
         // Cancelling first drops the outgoing page's fetch registry, and with
         // it every pending promise: an answer that arrives afterwards has
@@ -734,6 +820,7 @@ impl Browser {
         document.set_network(self.network.clone());
         self.document = document;
         self.document_referrer = document_referrer;
+        self.committed_policies = committed_policies;
         self.renderer_source_html = renderer_source_html;
         if self.renderer_source_html.is_some() {
             self.renderer_generation = self.renderer_generation.wrapping_add(1);
@@ -769,9 +856,18 @@ impl Browser {
             return;
         }
         match self.load_navigation_document(&url, Method::Get) {
-            Ok((document, _final_url, document_referrer, renderer_source_html)) => {
-                self.replace_document(document, document_referrer, renderer_source_html)
-            }
+            Ok((
+                document,
+                _final_url,
+                document_referrer,
+                renderer_source_html,
+                committed_policies,
+            )) => self.replace_document(
+                document,
+                document_referrer,
+                renderer_source_html,
+                committed_policies,
+            ),
             Err(error) => self.document.diagnostics.push(crate::document::Diagnostic {
                 url: url.to_string(),
                 message: error.to_string(),
@@ -1226,6 +1322,7 @@ impl Browser {
         match self.navigation.fetch(&request, context) {
             Ok(response) if response.ok() => {
                 let document_referrer = committed_referrer_context_from_response(&response);
+                let committed_policies = CommittedDocumentPolicies::from_response(&response);
                 let final_url = response.url.clone();
                 let storage = self.storage_for_url(&final_url);
                 let renderer_source_html = self
@@ -1251,7 +1348,12 @@ impl Browser {
                         Some(&self.site),
                     )
                 };
-                self.replace_document(document, document_referrer, renderer_source_html);
+                self.replace_document(
+                    document,
+                    document_referrer,
+                    renderer_source_html,
+                    committed_policies,
+                );
                 self.history.truncate(self.index + 1);
                 self.history.push(final_url.clone());
                 self.index = self.history.len() - 1;
