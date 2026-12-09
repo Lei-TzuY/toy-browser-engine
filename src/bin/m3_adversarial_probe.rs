@@ -42,8 +42,11 @@ fn main() {
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
-    // Test-only mode: deliberately forge a form response after the next input
-    // event so the trusted Broker can prove its event/tab authorization gates.
+    // Test-only modes: deliberately forge action responses after input so the
+    // trusted Broker can prove its per-dispatch capability and tab gates.
+    let mut navigation_probe_mode: Option<bool> = None;
+    let mut navigation_probe_wrong_token = false;
+    let mut navigation_probe_duplicate = false;
     let mut form_submission_probe_mode: Option<bool> = None;
     let mut form_submission_probe_on_pointer_down = false;
     let mut form_submission_probe_wrong_token = false;
@@ -248,6 +251,28 @@ fn main() {
                     );
                     continue;
                 }
+                if html == "PROBE_NAVIGATION_ON_INPUT"
+                    || html == "PROBE_NAVIGATION_WRONG_TAB"
+                    || html == "PROBE_NAVIGATION_WRONG_TOKEN"
+                    || html == "PROBE_NAVIGATION_DUPLICATE"
+                {
+                    navigation_probe_mode = Some(html == "PROBE_NAVIGATION_WRONG_TAB");
+                    navigation_probe_wrong_token = html == "PROBE_NAVIGATION_WRONG_TOKEN";
+                    navigation_probe_duplicate = html == "PROBE_NAVIGATION_DUPLICATE";
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            next_wakeup_ms: None,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    continue;
+                }
                 if html == "PROBE_FORM_SUBMISSION_ON_INPUT"
                     || html == "PROBE_FORM_SUBMISSION_WRONG_TAB"
                     || html == "PROBE_FORM_SUBMISSION_ON_POINTER_DOWN"
@@ -427,6 +452,27 @@ fn main() {
                             text,
                         },
                     );
+                } else if let Some(wrong_tab) = navigation_probe_mode {
+                    let response_tab_id = if wrong_tab {
+                        tab_id.wrapping_add(1)
+                    } else {
+                        tab_id
+                    };
+                    let mut response_token = gesture_token.unwrap_or(u128::MAX);
+                    if navigation_probe_wrong_token {
+                        response_token = response_token.wrapping_add(1);
+                    }
+                    let response = RendererToBroker::NavigationRequest {
+                        tab_id: response_tab_id,
+                        gesture_token: response_token,
+                        url: "https://attacker.invalid/navigation".into(),
+                        referrerpolicy: None,
+                        rel: None,
+                    };
+                    let _ = send_renderer_message(&mut writer, &response);
+                    if navigation_probe_duplicate {
+                        let _ = send_renderer_message(&mut writer, &response);
+                    }
                 } else if let Some(wrong_tab) = form_submission_probe_mode {
                     if form_submission_probe_on_pointer_down
                         && !matches!(event, RendererInputEvent::PointerDown { button: 0, .. })
