@@ -164,11 +164,7 @@ impl ReportingDeliveryScheduler {
         let mut unhandled = Vec::new();
 
         for completion in completions {
-            let Some(index) = self
-                .pending
-                .iter()
-                .position(|(id, _)| *id == completion.id)
-            else {
+            let Some(index) = self.pending.iter().position(|(id, _)| *id == completion.id) else {
                 unhandled.push(completion);
                 continue;
             };
@@ -206,7 +202,9 @@ impl ReportingDeliveryScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::integrity_policy_reporting::{IntegrityViolationReport, IntegrityViolationReportBody};
+    use crate::integrity_policy_reporting::{
+        IntegrityViolationReport, IntegrityViolationReportBody,
+    };
     use crate::net::{HeaderMap, ManualNetwork, Method, Url};
     use crate::reporting_endpoints::ResolvedIntegrityViolationReport;
 
@@ -249,7 +247,12 @@ mod tests {
     #[test]
     fn success_consumes_pending_batch() {
         let network = ManualNetwork::new();
-        network.respond_with("https://reports.test/collect", 204, "text/plain", Vec::new());
+        network.respond_with(
+            "https://reports.test/collect",
+            204,
+            "text/plain",
+            Vec::new(),
+        );
         network.set_auto_complete(true);
         let mut scheduler = ReportingDeliveryScheduler::new();
         scheduler
@@ -271,7 +274,12 @@ mod tests {
     #[test]
     fn gone_is_terminal_and_exposes_remove_endpoint_disposition() {
         let network = ManualNetwork::new();
-        network.respond_with("https://reports.test/collect", 410, "text/plain", Vec::new());
+        network.respond_with(
+            "https://reports.test/collect",
+            410,
+            "text/plain",
+            Vec::new(),
+        );
         network.set_auto_complete(true);
         let mut scheduler = ReportingDeliveryScheduler::new();
         scheduler
@@ -293,7 +301,12 @@ mod tests {
     #[test]
     fn non_success_returns_batch_for_retry() {
         let network = ManualNetwork::new();
-        network.respond_with("https://reports.test/collect", 503, "text/plain", Vec::new());
+        network.respond_with(
+            "https://reports.test/collect",
+            503,
+            "text/plain",
+            Vec::new(),
+        );
         network.set_auto_complete(true);
         let mut scheduler = ReportingDeliveryScheduler::new();
         scheduler
@@ -315,7 +328,10 @@ mod tests {
     #[test]
     fn network_failure_returns_batch_for_retry() {
         let network = ManualNetwork::new();
-        network.fail("https://reports.test/collect", FetchError::Timeout("endpoint".into()));
+        network.fail(
+            "https://reports.test/collect",
+            FetchError::Timeout("endpoint".into()),
+        );
         network.set_auto_complete(true);
         let mut scheduler = ReportingDeliveryScheduler::new();
         scheduler
@@ -348,7 +364,12 @@ mod tests {
     #[test]
     fn returns_unrelated_page_fetch_completions_untouched() {
         let network = ManualNetwork::new();
-        network.respond_with("https://example.test/data", 200, "text/plain", b"ok".to_vec());
+        network.respond_with(
+            "https://example.test/data",
+            200,
+            "text/plain",
+            b"ok".to_vec(),
+        );
         network.set_auto_complete(true);
         network.start(
             1,
