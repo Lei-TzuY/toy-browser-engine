@@ -16,9 +16,9 @@ jobs:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 0
     steps:
+      # Use the event default: PRs check GitHub's synthetic merge ref;
+      # pushes check the exact pushed commit. Do not pin PRs to head.sha.
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -53,9 +53,9 @@ jobs:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 0
     steps:
+      # Use the event default: PRs check GitHub's synthetic merge ref;
+      # pushes check the exact pushed commit. Do not pin PRs to head.sha.
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
@@ -92,9 +92,9 @@ jobs:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 0
     steps:
+      # Use the event default: PRs check GitHub's synthetic merge ref;
+      # pushes check the exact pushed commit. Do not pin PRs to head.sha.
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install isolated runner GUI test dependencies
@@ -128,9 +128,9 @@ jobs:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 0
     steps:
+      # Use the event default: PRs check GitHub's synthetic merge ref;
+      # pushes check the exact pushed commit. Do not pin PRs to head.sha.
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
