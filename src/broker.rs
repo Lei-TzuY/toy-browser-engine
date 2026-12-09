@@ -11,8 +11,10 @@
 //!   and any Renderer-forged `Cookie`/`Authorization`/`Origin`/`Referer`/`Sec-*`
 //!   headers are stripped before dispatch.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,6 +28,10 @@ use crate::fetch_metadata::{
 use crate::hsts_network::HstsCacheRef;
 use crate::integrity_policy::{IntegrityPolicyDestination, IntegrityPolicyRequestMode};
 use crate::integrity_policy_headers::IntegrityPolicyContainer;
+use crate::integrity_policy_reporting::{
+    build_coep_violation_reports, build_integrity_violation_reports, IntegrityViolationReport,
+};
+use crate::reporting_coordinator::ReportingCoordinator;
 use crate::ipc::{
     checked_rgba_len, BrokerToRenderer, ClipboardOperation, IpcError, RendererInputEvent,
     RendererToBroker, MAX_IPC_CLIPBOARD_TEXT_BYTES, MAX_IPC_SUBRESOURCE_BYTES,
@@ -35,7 +41,9 @@ use crate::net::{FetchRequest, FetchResponse, HeaderMap, Method, Origin, Resourc
 use crate::redirect_policy::RedirectPlanner;
 use crate::sandbox::{ConfinedChild, ConfinementConfig, ConfinementReport};
 use crate::subresource_cors::validate_subresource_cors_response_with_origin;
-use crate::subresource_integrity_policy::enforce_subresource_integrity;
+use crate::subresource_integrity_policy::{
+    enforce_subresource_integrity, evaluate_subresource_integrity_policy,
+};
 
 /// Render result validated by the Broker from an isolated Renderer worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,11 +153,40 @@ impl TabSecurityContext {
 /// Validates and mediates subresource requests coming over IPC from Renderers.
 pub struct BrokerResourceMediator {
     loader: Arc<dyn ResourceLoader>,
+    reporting: Option<Rc<RefCell<ReportingCoordinator>>>,
 }
 
 impl BrokerResourceMediator {
     pub fn new(loader: Arc<dyn ResourceLoader>) -> Self {
-        Self { loader }
+        Self {
+            loader,
+            reporting: None,
+        }
+    }
+
+    /// Attach the active committed-document Reporting API coordinator.
+    pub fn with_reporting(
+        mut self,
+        reporting: Rc<RefCell<ReportingCoordinator>>,
+    ) -> Self {
+        self.reporting = Some(reporting);
+        self
+    }
+
+    fn enqueue_reports(&self, reports: Vec<IntegrityViolationReport>) {
+        if reports.is_empty() {
+            return;
+        }
+        let Some(reporting) = &self.reporting else {
+            return;
+        };
+
+        let mut coordinator = reporting.borrow_mut();
+        for batch in coordinator.resolve_and_batch(&reports) {
+            // Reporting must never change the subresource allow/block result.
+            // A bounded queue can reject excess work without affecting loading.
+            let _ = coordinator.queue_initial_batch(batch, 0, "toy-browser/1.0");
+        }
     }
 
     /// Evaluate a Renderer's `RequestSubresource` strictly under Broker policy.
@@ -478,6 +515,19 @@ impl BrokerResourceMediator {
                 final_request_includes_credentials,
                 false,
             );
+            let coep_reports = build_coep_violation_reports(
+                &ctx.committed_url,
+                &response.url,
+                dest.as_str(),
+                corp_res.enforced_violation,
+                corp_res.report_only_violation,
+                ctx.policy_container.embedder_policy.report_to.as_deref(),
+                ctx.policy_container
+                    .embedder_policy_report_only
+                    .report_to
+                    .as_deref(),
+            );
+            self.enqueue_reports(coep_reports);
             if !corp_res.allowed {
                 return BrokerToRenderer::SubresourceDenied {
                     request_id: *request_id,
@@ -499,12 +549,31 @@ impl BrokerResourceMediator {
         } else {
             IntegrityPolicyRequestMode::NoCors
         };
+        let integrity_metadata = integrity.as_deref().unwrap_or("");
+        let is_local = response.url.scheme() == "file" || response.url.scheme() == "demo";
+        let integrity_decision = evaluate_subresource_integrity_policy(
+            &ctx.integrity_policy,
+            sri_dest,
+            integrity_metadata,
+            sri_mode,
+            is_local,
+        );
+        let integrity_reports = build_integrity_violation_reports(
+            &ctx.committed_url,
+            &response.url,
+            sri_dest,
+            integrity_decision,
+            &ctx.integrity_policy.enforced,
+            &ctx.integrity_policy.report_only,
+        );
+        self.enqueue_reports(integrity_reports);
+
         if let Err(err) = enforce_subresource_integrity(
             &ctx.integrity_policy,
             sri_dest,
-            integrity.as_deref().unwrap_or(""),
+            integrity_metadata,
             sri_mode,
-            response.url.scheme() == "file" || response.url.scheme() == "demo",
+            is_local,
             &response.body,
         ) {
             return BrokerToRenderer::SubresourceDenied {
