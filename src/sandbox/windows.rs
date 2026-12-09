@@ -521,39 +521,79 @@ pub fn probe_worker_confinement() -> ConfinementReport {
     }
 
     let mut unexpected_privs = 0usize;
-    if let Ok(buf) = token_info_buf(token, TOKEN_PRIVILEGES_CLASS) {
-        let hdr = unsafe { &*(buf.as_ptr() as *const TokenPrivilegesHeader) };
-        let mut enabled = 0usize;
-        for i in 0..hdr.privilege_count as usize {
-            let entry = unsafe { *hdr.privileges.as_ptr().add(i) };
-            if (entry.attributes & SE_PRIVILEGE_ENABLED) != 0 {
-                enabled += 1;
-                let is_change_notify = entry.luid.low_part == 23 && entry.luid.high_part == 0;
-                if !is_change_notify {
-                    unexpected_privs += 1;
-                    report.limitations.push(format!(
-                        "unexpected enabled privilege LUID={}:{}",
-                        entry.luid.high_part, entry.luid.low_part
-                    ));
+    let privileges_verified = match token_info_buf(token, TOKEN_PRIVILEGES_CLASS) {
+        Ok(buf) if buf.len() >= size_of::<TokenPrivilegesHeader>() => {
+            let hdr = unsafe { &*(buf.as_ptr() as *const TokenPrivilegesHeader) };
+            let mut enabled = 0usize;
+            for i in 0..hdr.privilege_count as usize {
+                let entry = unsafe { *hdr.privileges.as_ptr().add(i) };
+                if (entry.attributes & SE_PRIVILEGE_ENABLED) != 0 {
+                    enabled += 1;
+                    let is_change_notify = entry.luid.low_part == 23 && entry.luid.high_part == 0;
+                    if !is_change_notify {
+                        unexpected_privs += 1;
+                        report.limitations.push(format!(
+                            "unexpected enabled privilege LUID={}:{}",
+                            entry.luid.high_part, entry.luid.low_part
+                        ));
+                    }
                 }
             }
+            report.windows_enabled_privileges = enabled;
+            true
         }
-        report.windows_enabled_privileges = enabled;
-    }
+        Ok(_) => {
+            report
+                .limitations
+                .push("TokenPrivileges query returned a truncated buffer".into());
+            false
+        }
+        Err(error) => {
+            report
+                .limitations
+                .push(format!("TokenPrivileges query failed: {error}"));
+            false
+        }
+    };
 
-    if let Ok(buf) = token_info_buf(token, TOKEN_INTEGRITY_LEVEL_CLASS) {
-        let label = unsafe { &*(buf.as_ptr() as *const TokenMandatoryLabel) };
-        let count_ptr = unsafe { GetSidSubAuthorityCount(label.label.sid) };
-        if !count_ptr.is_null() {
-            let count = unsafe { *count_ptr } as Dword;
-            if count > 0 {
-                let rid_ptr = unsafe { GetSidSubAuthority(label.label.sid, count - 1) };
-                if !rid_ptr.is_null() {
-                    report.windows_integrity_rid = unsafe { *rid_ptr };
+    let integrity_verified = match token_info_buf(token, TOKEN_INTEGRITY_LEVEL_CLASS) {
+        Ok(buf) if buf.len() >= size_of::<TokenMandatoryLabel>() => {
+            let label = unsafe { &*(buf.as_ptr() as *const TokenMandatoryLabel) };
+            if label.label.sid.is_null() {
+                false
+            } else {
+                let count_ptr = unsafe { GetSidSubAuthorityCount(label.label.sid) };
+                if count_ptr.is_null() {
+                    false
+                } else {
+                    let count = unsafe { *count_ptr } as Dword;
+                    if count == 0 {
+                        false
+                    } else {
+                        let rid_ptr = unsafe { GetSidSubAuthority(label.label.sid, count - 1) };
+                        if rid_ptr.is_null() {
+                            false
+                        } else {
+                            report.windows_integrity_rid = unsafe { *rid_ptr };
+                            report.windows_integrity_rid == 0x1000
+                        }
+                    }
                 }
             }
         }
-    }
+        Ok(_) => {
+            report
+                .limitations
+                .push("TokenIntegrityLevel query returned a truncated buffer".into());
+            false
+        }
+        Err(error) => {
+            report
+                .limitations
+                .push(format!("TokenIntegrityLevel query failed: {error}"));
+            false
+        }
+    };
 
     unsafe { CloseHandle(token) };
 
@@ -564,8 +604,10 @@ pub fn probe_worker_confinement() -> ConfinementReport {
     // Windows AppContainer retains only SeChangeNotifyPrivilege (LUID 23, bypass traverse
     // checking); any other enabled privilege breaks confinement.
     report.confined = report.windows_appcontainer_active
+        && privileges_verified
+        && integrity_verified
         && unexpected_privs == 0
-        && report.windows_integrity_rid <= 0x1000;
+        && report.windows_integrity_rid == 0x1000;
     report
 }
 
