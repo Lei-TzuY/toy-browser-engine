@@ -186,6 +186,11 @@ fn has_scheme_prefix(reference: &str) -> bool {
 }
 
 fn is_potentially_trustworthy(url: &Url) -> bool {
+    // A secure scheme without an authority is not a usable Reporting API
+    // network endpoint (the custom Url parser also represents opaque forms).
+    if url.host().is_empty() {
+        return false;
+    }
     if url.scheme() == "https" {
         return true;
     }
