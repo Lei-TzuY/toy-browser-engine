@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::async_nav::{conservative_same_site_url, AsyncNavOutcome, AsyncNavigationState};
-use crate::cookie_network::CookieJarRef;
+use crate::cookie_network::{
+    policy_registry_for_jar, CookieJarRef, CookiePolicyRegistry, CookieRequestPolicy,
+};
 use crate::cookie_same_site::SameSiteRequestContext;
 use crate::document::{
     committed_referrer_context_from_response, Document, LoopReport, PageAction, PointerState,
@@ -92,13 +94,18 @@ impl CommittedDocumentPolicies {
 /// unknown ids, so report ids must be captured before they reach that boundary.
 struct ReportingAwareNetwork {
     inner: Rc<dyn NetworkBackend>,
+    cookie_policy_registry: Option<CookiePolicyRegistry>,
     reporting_completions: RefCell<Vec<FetchCompletion>>,
 }
 
 impl ReportingAwareNetwork {
-    fn new(inner: Rc<dyn NetworkBackend>) -> Self {
+    fn new(
+        inner: Rc<dyn NetworkBackend>,
+        cookie_policy_registry: Option<CookiePolicyRegistry>,
+    ) -> Self {
         Self {
             inner,
+            cookie_policy_registry,
             reporting_completions: RefCell::new(Vec::new()),
         }
     }
@@ -110,6 +117,14 @@ impl ReportingAwareNetwork {
 
 impl NetworkBackend for ReportingAwareNetwork {
     fn start(&self, id: crate::net::FetchId, request: FetchRequest) {
+        if is_reporting_fetch_id(id) {
+            if let Some(registry) = &self.cookie_policy_registry {
+                registry.set(
+                    id,
+                    CookieRequestPolicy::omit(SameSiteRequestContext::same_site(request.method)),
+                );
+            }
+        }
         self.inner.start(id, request);
     }
 
@@ -323,8 +338,12 @@ impl Browser {
             .or_insert_with(|| Rc::new(RefCell::new(Vec::new())))
             .clone();
 
+        let cookie_policy_registry = policy_registry_for_jar(&cookie_jar);
         let session_network: Rc<dyn NetworkBackend> = Rc::new(session_network);
-        let reporting_network = Rc::new(ReportingAwareNetwork::new(session_network));
+        let reporting_network = Rc::new(ReportingAwareNetwork::new(
+            session_network,
+            cookie_policy_registry,
+        ));
         let network: Rc<dyn NetworkBackend> = reporting_network.clone();
         let reporting_coordinator = Rc::new(RefCell::new(ReportingCoordinator::with_id_base(
             committed_policies.reporting_endpoints.clone(),
