@@ -253,8 +253,13 @@ pub struct ReportingDeliveryRuntime {
 
 impl ReportingDeliveryRuntime {
     pub fn new(policy: ReportingRetryPolicy) -> Self {
+        Self::with_id_base(policy, crate::reporting_scheduler::REPORTING_FETCH_ID_BASE)
+    }
+
+    /// Create a runtime with a caller-reserved Reporting API id namespace.
+    pub fn with_id_base(policy: ReportingRetryPolicy, id_base: FetchId) -> Self {
         Self {
-            scheduler: ReportingDeliveryScheduler::new(),
+            scheduler: ReportingDeliveryScheduler::with_id_base(id_base),
             retries: ReportingRetryQueue::new(policy),
             attempts: HashMap::new(),
         }
@@ -271,6 +276,10 @@ impl ReportingDeliveryRuntime {
 
     pub fn retry_len(&self) -> usize {
         self.retries.len()
+    }
+
+    pub fn next_retry_at_ms(&self) -> Option<u64> {
+        self.retries.next_ready_at_ms()
     }
 
     pub fn is_idle(&self) -> bool {
