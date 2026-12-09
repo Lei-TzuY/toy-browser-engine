@@ -410,54 +410,76 @@ fn main() {
             } => {
                 if navigation_probe_render_then_stale {
                     navigation_probe_render_then_stale = false;
-                    let _ = send_renderer_message(
-                        &mut writer,
-                        &RendererToBroker::RenderResult {
-                            tab_id,
-                            width: 64,
-                            height: 64,
-                            non_white_pixels: 1,
-                            next_wakeup_ms: None,
-                            sha256_hex: encode_hex(&[0x42u8; 32]),
-                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
-                        },
-                    );
-                    let _ = send_renderer_message(
-                        &mut writer,
-                        &RendererToBroker::NavigationRequest {
-                            tab_id,
-                            gesture_token: gesture_token.unwrap_or(u128::MAX),
-                            url: "https://attacker.invalid/stale-navigation".into(),
-                            referrerpolicy: None,
-                            rel: None,
-                        },
-                    );
+                    if let Some(stale_token) = gesture_token {
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &RendererToBroker::RenderResult {
+                                tab_id,
+                                width: 64,
+                                height: 64,
+                                non_white_pixels: 1,
+                                next_wakeup_ms: None,
+                                sha256_hex: encode_hex(&[0x42u8; 32]),
+                                rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                            },
+                        );
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &RendererToBroker::NavigationRequest {
+                                tab_id,
+                                gesture_token: stale_token,
+                                url: "https://attacker.invalid/stale-navigation".into(),
+                                referrerpolicy: None,
+                                rel: None,
+                            },
+                        );
+                    } else {
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &RendererToBroker::Error {
+                                code: 96,
+                                message: "stale-token probe requires a Broker-issued gesture token"
+                                    .into(),
+                            },
+                        );
+                    }
                     continue;
                 }
                 if form_submission_probe_render_then_stale {
                     form_submission_probe_render_then_stale = false;
-                    let _ = send_renderer_message(
-                        &mut writer,
-                        &RendererToBroker::RenderResult {
-                            tab_id,
-                            width: 64,
-                            height: 64,
-                            non_white_pixels: 1,
-                            next_wakeup_ms: None,
-                            sha256_hex: encode_hex(&[0x42u8; 32]),
-                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
-                        },
-                    );
-                    let _ = send_renderer_message(
-                        &mut writer,
-                        &RendererToBroker::FormSubmission {
-                            tab_id,
-                            gesture_token: gesture_token.unwrap_or(u128::MAX),
-                            method: SubmissionMethod::Get,
-                            url: "https://attacker.invalid/stale-submit".into(),
-                            entries: vec![("probe".into(), "stale".into())],
-                        },
-                    );
+                    if let Some(stale_token) = gesture_token {
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &RendererToBroker::RenderResult {
+                                tab_id,
+                                width: 64,
+                                height: 64,
+                                non_white_pixels: 1,
+                                next_wakeup_ms: None,
+                                sha256_hex: encode_hex(&[0x42u8; 32]),
+                                rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                            },
+                        );
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &RendererToBroker::FormSubmission {
+                                tab_id,
+                                gesture_token: stale_token,
+                                method: SubmissionMethod::Get,
+                                url: "https://attacker.invalid/stale-submit".into(),
+                                entries: vec![("probe".into(), "stale".into())],
+                            },
+                        );
+                    } else {
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &RendererToBroker::Error {
+                                code: 96,
+                                message: "stale-token probe requires a Broker-issued gesture token"
+                                    .into(),
+                            },
+                        );
+                    }
                     continue;
                 }
                 if let Some(mode) = tick_probe_mode {
