@@ -45,6 +45,8 @@ fn main() {
     // Test-only modes: deliberately forge action responses after input so the
     // trusted Broker can prove its per-dispatch capability and tab gates.
     let mut navigation_probe_mode: Option<bool> = None;
+    let mut navigation_probe_render_then_stale = false;
+    let mut form_submission_probe_render_then_stale = false;
     let mut navigation_probe_wrong_token = false;
     let mut navigation_probe_duplicate = false;
     let mut form_submission_probe_mode: Option<bool> = None;
@@ -99,6 +101,38 @@ fn main() {
                 };
                 if let Some(mode) = tick_mode {
                     tick_probe_mode = Some(mode);
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            next_wakeup_ms: None,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    continue;
+                }
+                if html == "PROBE_NAVIGATION_RENDER_THEN_STALE" {
+                    navigation_probe_render_then_stale = true;
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            next_wakeup_ms: None,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    continue;
+                }
+                if html == "PROBE_FORM_RENDER_THEN_STALE" {
+                    form_submission_probe_render_then_stale = true;
                     let _ = send_renderer_message(
                         &mut writer,
                         &RendererToBroker::RenderResult {
@@ -374,6 +408,58 @@ fn main() {
                 gesture_token,
                 ..
             } => {
+                if navigation_probe_render_then_stale {
+                    navigation_probe_render_then_stale = false;
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            next_wakeup_ms: None,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::NavigationRequest {
+                            tab_id,
+                            gesture_token: gesture_token.unwrap_or(u128::MAX),
+                            url: "https://attacker.invalid/stale-navigation".into(),
+                            referrerpolicy: None,
+                            rel: None,
+                        },
+                    );
+                    continue;
+                }
+                if form_submission_probe_render_then_stale {
+                    form_submission_probe_render_then_stale = false;
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            next_wakeup_ms: None,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::FormSubmission {
+                            tab_id,
+                            gesture_token: gesture_token.unwrap_or(u128::MAX),
+                            method: SubmissionMethod::Get,
+                            url: "https://attacker.invalid/stale-submit".into(),
+                            entries: vec![("probe".into(), "stale".into())],
+                        },
+                    );
+                    continue;
+                }
                 if let Some(mode) = tick_probe_mode {
                     if matches!(event, RendererInputEvent::Tick) {
                         let response = match mode {
