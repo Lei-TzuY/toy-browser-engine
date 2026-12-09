@@ -108,6 +108,11 @@ impl ReportingRetryQueue {
         self.entries.len()
     }
 
+    /// Earliest monotonic deadline at which a delayed retry can be dispatched.
+    pub fn next_ready_at_ms(&self) -> Option<u64> {
+        self.entries.iter().map(|entry| entry.ready_at_ms).min()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
