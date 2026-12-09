@@ -1570,7 +1570,6 @@ fn adversarial_13_tick_never_authorizes_navigation_submission_or_clipboard() {
     assert_eq!(clipboard.text.as_deref(), Some("sentinel"));
 }
 
-
 // Category 14: One-shot IPC capabilities bind navigation and form actions to one dispatch.
 
 #[test]
@@ -1597,16 +1596,10 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
         pool.render_tab(context.tab_id, &context, None, mode, "", 64, 64, true)
             .unwrap_or_else(|error| panic!("{label} stale-prequeue render failed: {error}"));
         let error = pool
-            .dispatch_input_event_with_action(
-                context.tab_id,
-                &context,
-                None,
-                click(),
-                64,
-                64,
-                true,
-            )
-            .expect_err(&format!("stale same-tab {label} must not borrow a later click"));
+            .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
+            .expect_err(&format!(
+                "stale same-tab {label} must not borrow a later click"
+            ));
         println!("CAT-14 Stale {label} rejected => {error}");
         assert!(matches!(
             pool.state(context.tab_id),
@@ -1629,15 +1622,7 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
         )
         .expect("wrong-token form probe should initialize");
     let wrong_token_error = wrong_token_pool
-        .dispatch_input_event_with_action(
-            context.tab_id,
-            &context,
-            None,
-            click(),
-            64,
-            64,
-            true,
-        )
+        .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
         .expect_err("a wrong per-dispatch token must be rejected");
     println!("CAT-14 Wrong action token rejected => {wrong_token_error}");
     assert!(matches!(
@@ -1661,15 +1646,7 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
         )
         .expect("valid-current-dispatch form probe should initialize");
     let valid = valid_pool
-        .dispatch_input_event_with_action(
-            context.tab_id,
-            &context,
-            None,
-            click(),
-            64,
-            64,
-            true,
-        )
+        .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
         .expect("the current per-dispatch token and tab should authorize the action");
     assert!(matches!(
         valid,
@@ -1692,30 +1669,14 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
         )
         .expect("duplicate-token form probe should initialize");
     let first = duplicate_pool
-        .dispatch_input_event_with_action(
-            context.tab_id,
-            &context,
-            None,
-            click(),
-            64,
-            64,
-            true,
-        )
+        .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
         .expect("first current-dispatch action should be accepted");
     assert!(matches!(
         first,
         browser_engine::broker::TabInputOutcome::FormSubmission(_)
     ));
     let duplicate_error = duplicate_pool
-        .dispatch_input_event_with_action(
-            context.tab_id,
-            &context,
-            None,
-            click(),
-            64,
-            64,
-            true,
-        )
+        .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
         .expect_err("a duplicate action response must not authorize a second dispatch");
     println!("CAT-14 Duplicate action response rejected => {duplicate_error}");
     assert!(matches!(
@@ -1770,15 +1731,7 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
             )
             .expect("non-submit-key form probe should initialize");
         let keydown_error = keydown_pool
-            .dispatch_input_event_with_action(
-                context.tab_id,
-                &context,
-                None,
-                event,
-                64,
-                64,
-                true,
-            )
+            .dispatch_input_event_with_action(context.tab_id, &context, None, event, 64, 64, true)
             .expect_err(&format!("{label} must not authorize form submission"));
         println!("CAT-14 {label} rejected => {keydown_error}");
         assert!(matches!(
