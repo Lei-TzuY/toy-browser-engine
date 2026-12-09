@@ -1608,6 +1608,35 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
         assert!(pool.worker_pid(context.tab_id).is_none());
     }
 
+    // Reproduce the exact stale-queue sequence with a genuinely issued token:
+    // dispatch A -> RenderResult -> action carrying token A -> dispatch B.
+    for (mode, label) in [
+        ("PROBE_NAVIGATION_RENDER_THEN_STALE", "navigation"),
+        ("PROBE_FORM_RENDER_THEN_STALE", "form submission"),
+    ] {
+        let mut pool = TabRendererPool::new(probe_bin(), 1);
+        pool.render_tab(context.tab_id, &context, None, mode, "", 64, 64, true)
+            .unwrap_or_else(|error| panic!("{label} render-then-stale probe failed: {error}"));
+        let first = pool
+            .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
+            .expect("the first dispatch should return its RenderResult before the queued action");
+        assert!(matches!(
+            first,
+            browser_engine::broker::TabInputOutcome::Rendered(_)
+        ));
+        let error = pool
+            .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
+            .expect_err(&format!(
+                "a stale {label} carrying the previous valid token must not borrow dispatch B"
+            ));
+        println!("CAT-14 Prior-token stale {label} rejected after RenderResult => {error}");
+        assert!(matches!(
+            pool.state(context.tab_id),
+            Some(RendererLifecycleState::Crashed { .. })
+        ));
+        assert!(pool.worker_pid(context.tab_id).is_none());
+    }
+
     // NavigationRequest uses the same one-shot dispatch binding as FormSubmission.
     let mut wrong_token_navigation_pool = TabRendererPool::new(probe_bin(), 1);
     wrong_token_navigation_pool
