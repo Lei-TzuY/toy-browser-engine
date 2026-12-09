@@ -28,6 +28,18 @@ fn response_header_maps_named_reporting_endpoints() {
 }
 
 #[test]
+fn secure_reporting_endpoint_requires_a_nonempty_authority() {
+    let endpoints = ReportingEndpoints::parse(
+        r#"missing_authority="https:///report", opaque="https:report", valid="https://reports.test/report""#,
+    );
+
+    assert_eq!(endpoints.len(), 1);
+    assert!(endpoints.get("missing_authority").is_none());
+    assert!(endpoints.get("opaque").is_none());
+    assert!(endpoints.get("valid").is_some());
+}
+
+#[test]
 fn http_loopback_trust_requires_a_literal_loopback_ip() {
     let endpoints = ReportingEndpoints::parse(
         r#"v4="http://127.0.0.2/report", v6="http://[::1]/report", localhost="http://dev.localhost/report", spoofed="http://127.attacker.example/report", spoofed_suffix="http://127.0.0.1.attacker.example/report", public="http://192.0.2.1/report""#,
