@@ -26,10 +26,10 @@ pub struct DocumentPolicyContainer {
 pub struct NoCorsResponsePolicyResult {
     /// Whether the enforced policy allows the response to be consumed.
     pub allowed: bool,
-    /// Whether the report-only policy would have blocked the response.
-    ///
-    /// This never changes `allowed`; callers can use it to emit diagnostics or
-    /// reporting events without accidentally enforcing report-only policy.
+    /// Whether the enforced COEP, rather than CORP alone, caused a violation.
+    pub enforced_violation: bool,
+    /// Whether the report-only COEP would have blocked a response that CORP
+    /// alone would otherwise allow. This never changes `allowed`.
     pub report_only_violation: bool,
 }
 
@@ -74,10 +74,20 @@ impl DocumentPolicyContainer {
             request_includes_credentials,
             for_navigation,
         );
+        let corp_only_allowed = response_allows_cross_origin_resource_with_embedder_policy(
+            response_headers,
+            crate::cross_origin_resource_policy::CrossOriginEmbedderPolicy::UnsafeNone,
+            relation,
+            initiator_is_https,
+            response_is_https,
+            request_includes_credentials,
+            for_navigation,
+        );
 
         NoCorsResponsePolicyResult {
             allowed,
-            report_only_violation: !report_only_allowed,
+            enforced_violation: corp_only_allowed && !allowed,
+            report_only_violation: corp_only_allowed && !report_only_allowed,
         }
     }
 }
@@ -134,6 +144,44 @@ mod tests {
             false,
         );
         assert!(!result.allowed);
+        assert!(!result.report_only_violation);
+    }
+
+    #[test]
+    fn require_corp_reports_an_enforced_violation_when_corp_alone_would_allow() {
+        let container = DocumentPolicyContainer::from_response_headers(&document_headers(
+            Some("require-corp"),
+            None,
+        ));
+        let result = container.check_no_cors_response(
+            &resource_headers(None),
+            CorpOriginRelation::CrossSite,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(!result.allowed);
+        assert!(result.enforced_violation);
+        assert!(!result.report_only_violation);
+    }
+
+    #[test]
+    fn corp_only_block_is_not_misreported_as_a_coep_violation() {
+        let container = DocumentPolicyContainer::from_response_headers(&document_headers(
+            None,
+            Some("require-corp"),
+        ));
+        let result = container.check_no_cors_response(
+            &resource_headers(Some("same-origin")),
+            CorpOriginRelation::CrossSite,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(!result.allowed);
+        assert!(!result.enforced_violation);
         assert!(!result.report_only_violation);
     }
 
