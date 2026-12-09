@@ -11,6 +11,7 @@ use crate::integrity_policy::{
 use crate::net::Url;
 
 pub const INTEGRITY_VIOLATION_REPORT_TYPE: &str = "integrity-violation";
+pub const COEP_VIOLATION_REPORT_TYPE: &str = "coep";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegrityViolationReportBody {
@@ -25,6 +26,58 @@ pub struct IntegrityViolationReport {
     pub report_type: &'static str,
     pub endpoint: String,
     pub body: IntegrityViolationReportBody,
+}
+
+/// Build Reporting-API work items for one COEP response-policy decision.
+///
+/// The shared queue record keeps the common envelope fields. For reports whose
+/// type is `coep`, `body.report_only` encodes the COEP disposition:
+/// `false` serializes as `enforce`, and `true` as `reporting`. The delivery
+/// serializer emits the COEP-specific `type: "corp"` body shape.
+pub fn build_coep_violation_reports(
+    document_url: &Url,
+    blocked_url: &Url,
+    destination: &str,
+    enforced_violation: bool,
+    report_only_violation: bool,
+    enforced_report_to: Option<&str>,
+    report_only_report_to: Option<&str>,
+) -> Vec<IntegrityViolationReport> {
+    let document_url = strip_url_for_report(document_url);
+    let blocked_url = strip_url_for_report(blocked_url);
+    let mut reports = Vec::new();
+
+    if enforced_violation {
+        if let Some(endpoint) = enforced_report_to {
+            reports.push(IntegrityViolationReport {
+                report_type: COEP_VIOLATION_REPORT_TYPE,
+                endpoint: endpoint.to_string(),
+                body: IntegrityViolationReportBody {
+                    document_url: document_url.clone(),
+                    blocked_url: blocked_url.clone(),
+                    destination: destination.to_string(),
+                    report_only: false,
+                },
+            });
+        }
+    }
+
+    if report_only_violation {
+        if let Some(endpoint) = report_only_report_to {
+            reports.push(IntegrityViolationReport {
+                report_type: COEP_VIOLATION_REPORT_TYPE,
+                endpoint: endpoint.to_string(),
+                body: IntegrityViolationReportBody {
+                    document_url,
+                    blocked_url,
+                    destination: destination.to_string(),
+                    report_only: true,
+                },
+            });
+        }
+    }
+
+    reports
 }
 
 /// Build Reporting-API work items for one Integrity-Policy decision.
@@ -145,6 +198,52 @@ mod tests {
         assert_eq!(reports[0].body.destination, "script");
         assert_eq!(reports[0].body.document_url, "https://example.test/page");
         assert_eq!(reports[0].body.blocked_url, "https://cdn.test/app.js");
+    }
+
+    #[test]
+    fn builds_enforced_and_report_only_coep_reports_independently() {
+        let reports = build_coep_violation_reports(
+            &Url::parse("https://page.test/index.html#private").unwrap(),
+            &Url::parse("https://cdn.test/app.js#fragment").unwrap(),
+            "script",
+            true,
+            true,
+            Some("enforce-endpoint"),
+            Some("observe-endpoint"),
+        );
+
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].report_type, "coep");
+        assert_eq!(reports[0].endpoint, "enforce-endpoint");
+        assert!(!reports[0].body.report_only);
+        assert_eq!(reports[1].endpoint, "observe-endpoint");
+        assert!(reports[1].body.report_only);
+        assert_eq!(reports[0].body.document_url, "https://page.test/index.html");
+        assert_eq!(reports[0].body.blocked_url, "https://cdn.test/app.js");
+    }
+
+    #[test]
+    fn coep_reports_require_an_endpoint_and_a_real_violation() {
+        assert!(build_coep_violation_reports(
+            &Url::parse("https://page.test/").unwrap(),
+            &Url::parse("https://cdn.test/app.js").unwrap(),
+            "script",
+            true,
+            false,
+            None,
+            None,
+        )
+        .is_empty());
+        assert!(build_coep_violation_reports(
+            &Url::parse("https://page.test/").unwrap(),
+            &Url::parse("https://cdn.test/app.js").unwrap(),
+            "script",
+            false,
+            false,
+            Some("enforce"),
+            Some("observe"),
+        )
+        .is_empty());
     }
 
     #[test]
