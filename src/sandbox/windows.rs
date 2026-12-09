@@ -69,8 +69,7 @@ const PROCESS_CREATION_MITIGATION_POLICY_SEHOP_ENABLE: u64 = 0x04;
 const PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON: u64 = 0x01u64 << 28;
 const PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON: u64 = 0x01u64 << 32;
 const PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON: u64 = 0x01u64 << 36;
-const PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON: u64 =
-    0x01u64 << 60;
+const PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON: u64 = 0x01u64 << 60;
 
 // Token information classes (winnt.h)
 const TOKEN_QUERY: Dword = 0x0008;
@@ -305,7 +304,10 @@ extern "system" {
     fn TerminateProcess(h_process: Handle, u_exit_code: Dword) -> Bool;
     fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
     fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut Dword) -> Bool;
-    fn CreateJobObjectW(lp_job_attributes: *const SecurityAttributes, lp_name: *const u16) -> Handle;
+    fn CreateJobObjectW(
+        lp_job_attributes: *const SecurityAttributes,
+        lp_name: *const u16,
+    ) -> Handle;
     fn SetInformationJobObject(
         h_job: Handle,
         job_object_information_class: Dword,
@@ -324,7 +326,11 @@ extern "system" {
 
 #[link(name = "advapi32")]
 extern "system" {
-    fn OpenProcessToken(process_handle: Handle, desired_access: Dword, token_handle: *mut Handle) -> Bool;
+    fn OpenProcessToken(
+        process_handle: Handle,
+        desired_access: Dword,
+        token_handle: *mut Handle,
+    ) -> Bool;
     fn GetTokenInformation(
         token_handle: Handle,
         token_information_class: Dword,
@@ -643,7 +649,9 @@ fn create_app_container(profile_name: &str) -> io::Result<(String, *mut c_void)>
         }
     }
     if sid.is_null() {
-        return Err(io::Error::other("CreateAppContainerProfile returned null SID"));
+        return Err(io::Error::other(
+            "CreateAppContainerProfile returned null SID",
+        ));
     }
     Ok((profile_name.to_string(), sid))
 }
@@ -730,7 +738,9 @@ fn create_restricted_low_il_token() -> io::Result<Handle> {
 
     let result = (|| -> io::Result<Handle> {
         let user_buf = token_info_buf(current_token, TOKEN_USER_CLASS)?;
-        let user_sid = unsafe { &*(user_buf.as_ptr() as *const TokenUser) }.user.sid;
+        let user_sid = unsafe { &*(user_buf.as_ptr() as *const TokenUser) }
+            .user
+            .sid;
 
         let groups_buf = token_info_buf(current_token, TOKEN_GROUPS_CLASS)?;
         let groups_hdr = unsafe { &*(groups_buf.as_ptr() as *const TokenGroupsHeader) };
@@ -885,7 +895,10 @@ pub struct WindowsConfinedProcess {
 unsafe impl Send for WindowsConfinedProcess {}
 
 impl WindowsConfinedProcess {
-    pub fn spawn(worker_exe: &Path, config: &ConfinementConfig) -> io::Result<(Self, u32, ConfinementReport)> {
+    pub fn spawn(
+        worker_exe: &Path,
+        config: &ConfinementConfig,
+    ) -> io::Result<(Self, u32, ConfinementReport)> {
         if !worker_exe.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
