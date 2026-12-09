@@ -164,12 +164,10 @@ mod tests {
 
     #[test]
     fn fans_out_enforced_and_report_only_endpoints_independently() {
-        let enforced = IntegrityPolicy::parse(
-            "blocked-destinations=(script), endpoints=(primary backup)",
-        );
-        let report_only = IntegrityPolicy::parse(
-            "blocked-destinations=(script), endpoints=(observe)",
-        );
+        let enforced =
+            IntegrityPolicy::parse("blocked-destinations=(script), endpoints=(primary backup)");
+        let report_only =
+            IntegrityPolicy::parse("blocked-destinations=(script), endpoints=(observe)");
         let decision = evaluate_integrity_policy(
             &enforced,
             &report_only,
@@ -248,9 +246,7 @@ mod tests {
 
     #[test]
     fn strips_non_http_urls_to_their_scheme() {
-        let enforced = IntegrityPolicy::parse(
-            "blocked-destinations=(script), endpoints=(primary)",
-        );
+        let enforced = IntegrityPolicy::parse("blocked-destinations=(script), endpoints=(primary)");
         let decision = IntegrityPolicyDecision {
             blocked: true,
             enforced_violation: true,
