@@ -8,6 +8,54 @@ permissions:
   contents: read
 
 jobs:
+  rust-quality:
+    name: Rust formatting and Clippy audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+    steps:
+      # Use the event default: PRs check GitHub's synthetic merge ref;
+      # pushes check the exact pushed commit. Do not pin PRs to head.sha.
+      - uses: actions/checkout@v4
+      - name: Verify checked-out event revision
+        shell: bash
+        run: |
+          actual="$(git rev-parse HEAD)"
+          if [[ "$actual" != "$GITHUB_SHA" ]]; then
+            echo "::error::checkout mismatch: HEAD=$actual GITHUB_SHA=$GITHUB_SHA"
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            expected_ref="refs/pull/${{ github.event.pull_request.number }}/merge"
+            if [[ "$GITHUB_REF" != "$expected_ref" ]]; then
+              echo "::error::expected PR merge ref $expected_ref, got $GITHUB_REF"
+              exit 1
+            fi
+          fi
+          echo "Verified $GITHUB_EVENT_NAME checkout: $actual ($GITHUB_REF)"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting of Rust files changed by R9
+        run: >-
+          rustfmt --edition 2021 --check
+          src/bin/m3_adversarial_probe.rs
+          src/broker.rs
+          src/ipc.rs
+          src/renderer_worker.rs
+          src/sandbox/mod.rs
+          src/sandbox/windows.rs
+          src/browser_cookie_session_final.rs
+          src/main.rs
+          tests/m3_r5_form_submission.rs
+          tests/m3_sandbox_adversarial.rs
+          tests/browser_committed_policy_wiring.rs
+      - name: Run Clippy baseline audit (report warnings without gating legacy debt)
+        run: cargo clippy --locked --all-targets --message-format=short
+
   native:
     name: Native ${{ matrix.os }} locked tests and CLI
     strategy:
@@ -26,9 +74,25 @@ jobs:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 0
     steps:
+      # Use the event default: PRs check GitHub's synthetic merge ref;
+      # pushes check the exact pushed commit. Do not pin PRs to head.sha.
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify checked-out event revision
+        shell: bash
+        run: |
+          actual="$(git rev-parse HEAD)"
+          if [[ "$actual" != "$GITHUB_SHA" ]]; then
+            echo "::error::checkout mismatch: HEAD=$actual GITHUB_SHA=$GITHUB_SHA"
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            expected_ref="refs/pull/${{ github.event.pull_request.number }}/merge"
+            if [[ "$GITHUB_REF" != "$expected_ref" ]]; then
+              echo "::error::expected PR merge ref $expected_ref, got $GITHUB_REF"
+              exit 1
+            fi
+          fi
+          echo "Verified $GITHUB_EVENT_NAME checkout: $actual ($GITHUB_REF)"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
@@ -65,9 +129,25 @@ jobs:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 0
     steps:
+      # Use the event default: PRs check GitHub's synthetic merge ref;
+      # pushes check the exact pushed commit. Do not pin PRs to head.sha.
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify checked-out event revision
+        shell: bash
+        run: |
+          actual="$(git rev-parse HEAD)"
+          if [[ "$actual" != "$GITHUB_SHA" ]]; then
+            echo "::error::checkout mismatch: HEAD=$actual GITHUB_SHA=$GITHUB_SHA"
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            expected_ref="refs/pull/${{ github.event.pull_request.number }}/merge"
+            if [[ "$GITHUB_REF" != "$expected_ref" ]]; then
+              echo "::error::expected PR merge ref $expected_ref, got $GITHUB_REF"
+              exit 1
+            fi
+          fi
+          echo "Verified $GITHUB_EVENT_NAME checkout: $actual ($GITHUB_REF)"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install isolated runner GUI test dependencies
@@ -101,9 +181,25 @@ jobs:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 0
     steps:
+      # Use the event default: PRs check GitHub's synthetic merge ref;
+      # pushes check the exact pushed commit. Do not pin PRs to head.sha.
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify checked-out event revision
+        shell: bash
+        run: |
+          actual="$(git rev-parse HEAD)"
+          if [[ "$actual" != "$GITHUB_SHA" ]]; then
+            echo "::error::checkout mismatch: HEAD=$actual GITHUB_SHA=$GITHUB_SHA"
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            expected_ref="refs/pull/${{ github.event.pull_request.number }}/merge"
+            if [[ "$GITHUB_REF" != "$expected_ref" ]]; then
+              echo "::error::expected PR merge ref $expected_ref, got $GITHUB_REF"
+              exit 1
+            fi
+          fi
+          echo "Verified $GITHUB_EVENT_NAME checkout: $actual ($GITHUB_REF)"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
