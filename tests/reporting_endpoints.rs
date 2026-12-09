@@ -28,6 +28,20 @@ fn response_header_maps_named_reporting_endpoints() {
 }
 
 #[test]
+fn http_loopback_trust_requires_a_literal_loopback_ip() {
+    let endpoints = ReportingEndpoints::parse(
+        r#"v4="http://127.0.0.2/report", v6="http://[::1]/report", localhost="http://dev.localhost/report", spoofed="http://127.attacker.example/report", spoofed_suffix="http://127.0.0.1.attacker.example/report", public="http://192.0.2.1/report""#,
+    );
+
+    assert!(endpoints.get("v4").is_some());
+    assert!(endpoints.get("v6").is_some());
+    assert!(endpoints.get("localhost").is_some());
+    assert!(endpoints.get("spoofed").is_none());
+    assert!(endpoints.get("spoofed_suffix").is_none());
+    assert!(endpoints.get("public").is_none());
+}
+
+#[test]
 fn integrity_reports_resolve_only_declared_secure_endpoint_names() {
     let enforced = IntegrityPolicy::parse(
         "blocked-destinations=(script), endpoints=(primary missing)",
