@@ -385,7 +385,10 @@ impl ConfinedChild {
     }
 
     /// Receive one raw frame without role decode (used in negative tests).
-    pub fn recv_raw_timeout(&mut self, timeout: Duration) -> Result<crate::ipc::RawFrame, IpcError> {
+    pub fn recv_raw_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<crate::ipc::RawFrame, IpcError> {
         self.inner.reader().recv_raw_timeout(timeout)
     }
 
@@ -425,7 +428,8 @@ impl ConfinedChild {
                 if self.launch_report.windows_job_ui_restricted {
                     rep.windows_job_ui_restricted = true;
                 }
-                if self.launch_report.windows_appcontainer_active && !rep.windows_appcontainer_active
+                if self.launch_report.windows_appcontainer_active
+                    && !rep.windows_appcontainer_active
                 {
                     rep.windows_appcontainer_sid =
                         self.launch_report.windows_appcontainer_sid.clone();
