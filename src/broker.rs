@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cookie_network::CookieJarRef;
 use crate::cookie_same_site::SameSiteRequestContext;
-use crate::cross_origin_resource_policy::CorpOriginRelation;
+use crate::cross_origin_resource_policy::{CorpOriginRelation, CrossOriginEmbedderPolicy};
 use crate::document_policy_container::DocumentPolicyContainer;
 use crate::fetch_metadata::{
     apply_fetch_metadata_headers, FetchMetadataDestination, FetchMetadataMode, FetchMetadataSite,
@@ -246,6 +246,9 @@ impl BrokerResourceMediator {
         let mut hop_url = parsed_url;
         let mut tainted_origin = false;
         let mut chain_same_site = true;
+        // Updated for each redirect hop; COEP credentialless changes the
+        // credentials mode only for cross-origin no-CORS requests.
+        let mut final_request_includes_credentials = false;
 
         let response: FetchResponse = loop {
             if planner.followed() == 0 {
@@ -286,6 +289,13 @@ impl BrokerResourceMediator {
                     reason: "same-origin subresource policy denied cross-origin target".into(),
                 };
             }
+
+            let credentialless_no_cors = mode == "no-cors"
+                && target_origin != ctx.committed_origin
+                && ctx.policy_container.embedder_policy.policy
+                    == CrossOriginEmbedderPolicy::Credentialless;
+            let hop_includes_credentials = include_creds && !credentialless_no_cors;
+            final_request_includes_credentials = hop_includes_credentials;
 
             if effective_url.scheme() == "file" {
                 let Some(root) = ctx.local_root.as_ref() else {
@@ -344,7 +354,7 @@ impl BrokerResourceMediator {
                     .unwrap_or_else(|| "null".to_string());
                 req.headers.insert_raw("origin", &origin_val);
             }
-            if include_creds && matches!(effective_url.scheme(), "http" | "https") {
+            if hop_includes_credentials && matches!(effective_url.scheme(), "http" | "https") {
                 let ss_ctx = SameSiteRequestContext::new(chain_same_site, false, Method::Get);
                 if let Some(cookie_hdr) = ctx
                     .cookie_jar
@@ -367,7 +377,7 @@ impl BrokerResourceMediator {
 
             // Absorb Set-Cookie and STS strictly inside Broker; NEVER return cookies to Renderer.
             if matches!(resp.url.scheme(), "http" | "https") {
-                if include_creds {
+                if hop_includes_credentials {
                     let set_cookies: Vec<String> = resp
                         .headers
                         .iter()
@@ -465,7 +475,7 @@ impl BrokerResourceMediator {
                 relation,
                 init_https,
                 resp_https,
-                true,
+                final_request_includes_credentials,
                 false,
             );
             if !corp_res.allowed {
