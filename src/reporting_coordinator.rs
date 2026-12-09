@@ -25,6 +25,7 @@ use crate::reporting_scheduler::ReportingDeliveryOutcome;
 pub struct ReportingCoordinator {
     endpoints: ReportingEndpointState,
     runtime: ReportingDeliveryRuntime,
+    pending_reports: Vec<IntegrityViolationReport>,
 }
 
 impl ReportingCoordinator {
@@ -48,6 +49,7 @@ impl ReportingCoordinator {
         Self {
             endpoints: ReportingEndpointState::new(endpoints),
             runtime: ReportingDeliveryRuntime::with_id_base(retry_policy, id_base),
+            pending_reports: Vec::new(),
         }
     }
 
@@ -73,7 +75,7 @@ impl ReportingCoordinator {
     /// Returns `true` when the mapping was replaced and `false` while delivery
     /// work from the current mapping is still live.
     pub fn replace_endpoints(&mut self, endpoints: ReportingEndpoints) -> bool {
-        if !self.runtime.is_idle() {
+        if !self.is_idle() {
             return false;
         }
         self.endpoints = ReportingEndpointState::new(endpoints);
@@ -89,6 +91,42 @@ impl ReportingCoordinator {
     ) -> Vec<ReportingDeliveryBatch> {
         let resolved = self.endpoints.resolve(reports);
         batch_resolved_integrity_reports(&resolved)
+    }
+
+    /// Append policy reports to the current document's pending batch.
+    ///
+    /// Resolution and dispatch are deferred until the Browser pumps reporting,
+    /// allowing COEP and Integrity-Policy decisions from the same task to be
+    /// coalesced by their concrete Reporting-Endpoints URL.
+    pub fn enqueue_reports(&mut self, reports: impl IntoIterator<Item = IntegrityViolationReport>) {
+        self.pending_reports.extend(reports);
+    }
+
+    /// Resolve and queue all pending reports. Reports rejected by a temporary
+    /// scheduler-capacity limit are retained for the next Browser pump.
+    pub fn flush_pending_reports(&mut self, age_ms: u64, user_agent: &str) -> usize {
+        let pending = std::mem::take(&mut self.pending_reports);
+        if pending.is_empty() {
+            return 0;
+        }
+
+        let batches = self.resolve_and_batch(&pending);
+        let mut queued = 0;
+        let mut retry_later = Vec::new();
+        for batch in batches {
+            let original_reports = batch
+                .reports
+                .iter()
+                .map(|resolved| resolved.report.clone())
+                .collect::<Vec<_>>();
+            if self.queue_initial_batch(batch, age_ms, user_agent).is_ok() {
+                queued += 1;
+            } else {
+                retry_later.extend(original_reports);
+            }
+        }
+        self.pending_reports.extend(retry_later);
+        queued
     }
 
     /// Queue one already-resolved delivery batch as attempt 1.
@@ -147,7 +185,7 @@ impl ReportingCoordinator {
     }
 
     pub fn is_idle(&self) -> bool {
-        self.runtime.is_idle()
+        self.pending_reports.is_empty() && self.runtime.is_idle()
     }
 
     /// Route completions through the delivery runtime and immediately apply any
