@@ -127,8 +127,7 @@ impl ReportingCoordinator {
         age_ms: u64,
         user_agent: &str,
     ) -> Vec<(FetchId, u32)> {
-        self.runtime
-            .queue_ready_retries(now_ms, age_ms, user_agent)
+        self.runtime.queue_ready_retries(now_ms, age_ms, user_agent)
     }
 
     pub fn dispatch(&mut self, network: &dyn NetworkBackend) -> usize {
