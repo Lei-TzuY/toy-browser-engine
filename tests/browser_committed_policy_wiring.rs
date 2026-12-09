@@ -101,6 +101,16 @@ fn mediate(
     target: &str,
     destination: &str,
 ) -> BrokerToRenderer {
+    mediate_with_integrity(browser, request_id, target, destination, None)
+}
+
+fn mediate_with_integrity(
+    browser: &Browser,
+    request_id: u64,
+    target: &str,
+    destination: &str,
+    integrity: Option<&str>,
+) -> BrokerToRenderer {
     let tab_id = 17;
     let context = TabSecurityContext::from_document_url(
         tab_id,
@@ -120,7 +130,7 @@ fn mediate(
         url: target.to_string(),
         destination: destination.to_string(),
         mode: "no-cors".into(),
-        integrity: None,
+        integrity: integrity.map(str::to_string),
         extra_headers: Vec::new(),
     };
     mediator.handle_subresource_request(tab_id, &context, &request)
@@ -181,6 +191,37 @@ fn committed_integrity_policy_report_only_never_blocks_script() {
     assert!(
         matches!(result, BrokerToRenderer::SubresourceResponse { .. }),
         "report-only Integrity-Policy must not block delivery: {result:?}"
+    );
+}
+
+#[test]
+fn valid_element_sri_metadata_still_satisfies_enforced_integrity_policy() {
+    let loader = PolicyLoader::default();
+    loader.insert(response(
+        PAGE,
+        "text/html",
+        b"<html><body>policy</body></html>",
+        &[("integrity-policy", "blocked-destinations=(script)")],
+    ));
+    loader.insert(response(
+        SAME_ORIGIN_SCRIPT,
+        "application/javascript",
+        b"hello",
+        &[],
+    ));
+    let browser = Browser::open_sandboxed(Box::new(loader), &url(PAGE))
+        .expect("sandboxed document loads");
+
+    let result = mediate_with_integrity(
+        &browser,
+        8,
+        SAME_ORIGIN_SCRIPT,
+        "script",
+        Some("sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="),
+    );
+    assert!(
+        matches!(result, BrokerToRenderer::SubresourceResponse { .. }),
+        "valid same-origin element SRI metadata must continue to satisfy Integrity-Policy: {result:?}"
     );
 }
 
