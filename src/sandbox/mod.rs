@@ -487,7 +487,7 @@ impl ConfinementReport {
             "windows" => {
                 self.confined
                     && self.windows_appcontainer_active
-                    && self.windows_integrity_rid <= 0x1000
+                    && self.windows_integrity_rid == 0x1000
                     && self.windows_win32k_disabled
                     && self.windows_dynamic_code_disabled
                     && self.windows_child_process_restricted
@@ -537,6 +537,20 @@ mod admission_tests {
             ..ConfinementReport::default()
         };
         assert!(report.satisfies_required_isolation());
+
+        let mut missing_integrity = report.clone();
+        missing_integrity.windows_integrity_rid = 0;
+        assert!(
+            !missing_integrity.satisfies_required_isolation(),
+            "missing integrity telemetry must not be treated as Low IL"
+        );
+
+        let mut medium_integrity = report.clone();
+        medium_integrity.windows_integrity_rid = 0x2000;
+        assert!(
+            !medium_integrity.satisfies_required_isolation(),
+            "Medium IL must not satisfy the Low IL admission policy"
+        );
 
         let mut missing_mitigation = report.clone();
         missing_mitigation.windows_win32k_disabled = false;
