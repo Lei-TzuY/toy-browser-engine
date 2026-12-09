@@ -292,7 +292,6 @@ fn report_delivery_retries_after_backoff_and_completes_through_reporting_router(
     assert!(browser.reporting_coordinator_handle().borrow().is_idle());
 }
 
-
 #[test]
 fn endpoint_410_removes_group_and_prevents_future_delivery() {
     let (mut browser, network, _) = browser_with_policies(&[
@@ -317,13 +316,11 @@ fn endpoint_410_removes_group_and_prevents_future_delivery() {
 
     assert_eq!(browser.document_mut().deliver_network_completions(), 0);
     browser.pump_reporting();
-    assert!(
-        browser
-            .reporting_coordinator_handle()
-            .borrow()
-            .endpoint_state()
-            .is_removed(&url(REPORT_ENDPOINT))
-    );
+    assert!(browser
+        .reporting_coordinator_handle()
+        .borrow()
+        .endpoint_state()
+        .is_removed(&url(REPORT_ENDPOINT)));
 
     assert!(matches!(
         mediate_script(&browser, 5),
@@ -383,13 +380,9 @@ fn previous_document_reports_survive_navigation_with_separate_endpoint_maps() {
 
     let network = Rc::new(ManualNetwork::new());
     let clock = Rc::new(ManualClock::new());
-    let mut browser = Browser::open_with_network(
-        Box::new(loader),
-        network.clone(),
-        &url(PAGE),
-        clock,
-    )
-    .expect("Browser commits the old document");
+    let mut browser =
+        Browser::open_with_network(Box::new(loader), network.clone(), &url(PAGE), clock)
+            .expect("Browser commits the old document");
 
     network.respond_with(OLD_ENDPOINT, 204, "text/plain", Vec::new());
     network.respond_with(NEW_ENDPOINT, 204, "text/plain", Vec::new());
@@ -410,7 +403,10 @@ fn previous_document_reports_survive_navigation_with_separate_endpoint_maps() {
     browser.pump_reporting();
     let requests = network.requests();
     assert_eq!(requests.len(), 2);
-    let urls: Vec<String> = requests.iter().map(|request| request.url.to_string()).collect();
+    let urls: Vec<String> = requests
+        .iter()
+        .map(|request| request.url.to_string())
+        .collect();
     assert!(urls.iter().any(|value| value == OLD_ENDPOINT));
     assert!(urls.iter().any(|value| value == NEW_ENDPOINT));
 
