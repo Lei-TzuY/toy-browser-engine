@@ -1,0 +1,293 @@
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use browser_engine::broker::{BrokerResourceMediator, TabSecurityContext};
+use browser_engine::eventloop::ManualClock;
+use browser_engine::ipc::{BrokerToRenderer, RendererToBroker};
+use browser_engine::net::{
+    FetchError, FetchRequest, FetchResponse, LoadError, ManualNetwork, Resource,
+    ResourceLoader, Url,
+};
+use browser_engine::Browser;
+
+const PAGE: &str = "https://page.test/index.html";
+const CROSS_SITE_SCRIPT: &str = "https://cdn.test/app.js";
+const REPORT_ENDPOINT: &str = "https://reports.test/collect";
+
+fn url(value: &str) -> Url {
+    Url::parse(value).expect("valid URL")
+}
+
+#[derive(Clone, Default)]
+struct PolicyLoader {
+    responses: Arc<Mutex<HashMap<String, FetchResponse>>>,
+}
+
+impl PolicyLoader {
+    fn insert(&self, response: FetchResponse) {
+        self.responses
+            .lock()
+            .expect("response map lock")
+            .insert(response.url.to_string(), response);
+    }
+
+    fn response(&self, target: &Url) -> Option<FetchResponse> {
+        self.responses
+            .lock()
+            .expect("response map lock")
+            .get(&target.to_string())
+            .cloned()
+    }
+}
+
+impl ResourceLoader for PolicyLoader {
+    fn load(&self, target: &Url) -> Result<Resource, LoadError> {
+        let response = self
+            .response(target)
+            .ok_or_else(|| LoadError::NotFound(target.to_string()))?;
+        Ok(Resource::new(
+            response.url,
+            Some("text/html".into()),
+            response.body,
+        ))
+    }
+
+    fn load_response(&self, target: &Url) -> Result<FetchResponse, LoadError> {
+        self.response(target)
+            .ok_or_else(|| LoadError::NotFound(target.to_string()))
+    }
+
+    fn fetch_once(&self, request: &FetchRequest) -> Result<FetchResponse, FetchError> {
+        Ok(self.response(&request.url).unwrap_or_else(|| {
+            FetchResponse::synthetic(
+                request.url.clone(),
+                200,
+                Some("application/javascript"),
+                b"void 0;".to_vec(),
+            )
+        }))
+    }
+}
+
+fn response(target: &str, mime: &str, body: &[u8], headers: &[(&str, &str)]) -> FetchResponse {
+    let mut response = FetchResponse::synthetic(url(target), 200, Some(mime), body.to_vec());
+    for (name, value) in headers {
+        response.headers.append_raw(name, value);
+    }
+    response
+}
+
+fn browser_with_policies(
+    headers: &[(&str, &str)],
+) -> (Browser, Rc<ManualNetwork>, Rc<ManualClock>) {
+    let loader = PolicyLoader::default();
+    loader.insert(response(
+        PAGE,
+        "text/html",
+        b"<html><head><title>Reporting test</title></head><body></body></html>",
+        headers,
+    ));
+    loader.insert(response(
+        CROSS_SITE_SCRIPT,
+        "application/javascript",
+        b"void 0;",
+        &[],
+    ));
+
+    let network = Rc::new(ManualNetwork::new());
+    let clock = Rc::new(ManualClock::new());
+    let browser = Browser::open_with_network(
+        Box::new(loader),
+        network.clone(),
+        &url(PAGE),
+        clock.clone(),
+    )
+    .expect("Browser commits the top-level response");
+    (browser, network, clock)
+}
+
+fn mediate_script(browser: &Browser, request_id: u64) -> BrokerToRenderer {
+    let tab_id = 41;
+    let context = TabSecurityContext::from_document_url(
+        tab_id,
+        browser.url().clone(),
+        Some(browser.site()),
+        browser.cookie_jar(),
+        browser.hsts_cache(),
+    )
+    .with_committed_policies(
+        browser.document_policy_container(),
+        browser.integrity_policy_container(),
+    );
+    let mediator = BrokerResourceMediator::new(browser.loader_arc())
+        .with_reporting(browser.reporting_coordinator_handle());
+    mediator.handle_subresource_request(
+        tab_id,
+        &context,
+        &RendererToBroker::RequestSubresource {
+            tab_id,
+            request_id,
+            url: CROSS_SITE_SCRIPT.into(),
+            destination: "script".into(),
+            mode: "no-cors".into(),
+            integrity: None,
+            extra_headers: Vec::new(),
+        },
+    )
+}
+
+fn report_body(network: &ManualNetwork) -> String {
+    let requests = network.requests();
+    assert_eq!(requests.len(), 1, "one endpoint should receive one coalesced POST");
+    assert_eq!(requests[0].method.as_str(), "POST");
+    assert_eq!(requests[0].url, url(REPORT_ENDPOINT));
+    String::from_utf8(requests[0].body.clone().expect("report POST has a body"))
+        .expect("report body is UTF-8")
+}
+
+#[test]
+fn report_only_coep_and_integrity_violations_are_sent_without_blocking_or_credentials() {
+    let (mut browser, network, _) = browser_with_policies(&[
+        (
+            "Reporting-Endpoints",
+            r#"coep="https://reports.test/collect", sri="https://reports.test/collect""#,
+        ),
+        (
+            "Cross-Origin-Embedder-Policy-Report-Only",
+            r#"require-corp; report-to="coep""#,
+        ),
+        (
+            "Integrity-Policy-Report-Only",
+            "blocked-destinations=(script), endpoints=(sri)",
+        ),
+    ]);
+
+    assert!(browser.cookie_jar().borrow_mut().store_set_cookie(
+        "report-secret=1; Path=/; Secure; SameSite=None",
+        &url(REPORT_ENDPOINT),
+        0,
+    ));
+    let mut report_response = FetchResponse::synthetic(
+        url(REPORT_ENDPOINT),
+        204,
+        Some("text/plain"),
+        Vec::new(),
+    );
+    report_response
+        .headers
+        .insert_raw("set-cookie", "reply-secret=1; Path=/; Secure; SameSite=None");
+    network.respond(REPORT_ENDPOINT, report_response);
+    network.set_auto_complete(true);
+
+    let result = mediate_script(&browser, 1);
+    assert!(
+        matches!(result, BrokerToRenderer::SubresourceResponse { .. }),
+        "report-only policy violations must not block subresource delivery: {result:?}"
+    );
+
+    browser.pump_reporting();
+    let requests = network.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method.as_str(), "POST");
+    assert_eq!(requests[0].url, url(REPORT_ENDPOINT));
+    assert!(requests[0].headers.get("cookie").is_none());
+    assert!(requests[0].headers.get("origin").is_none());
+    assert!(requests[0].headers.get("referer").is_none());
+
+    let body = report_body(&network);
+    assert!(body.contains(r#""type":"coep""#));
+    assert!(body.contains(r#""disposition":"reporting""#));
+    assert!(body.contains(r#""type":"corp""#));
+    assert!(body.contains(r#""type":"integrity-violation""#));
+    assert!(body.contains(r#""reportOnly":true"#));
+
+    // The Document's page Fetch registry must never see a Reporting API
+    // completion, even though both use the same underlying transport.
+    assert_eq!(browser.document_mut().deliver_network_completions(), 0);
+    browser.pump_reporting();
+    assert!(browser.reporting_coordinator_handle().borrow().is_idle());
+
+    let cookies = browser
+        .cookie_jar()
+        .borrow()
+        .get_document_cookie(&url(REPORT_ENDPOINT), 0);
+    assert!(cookies.contains("report-secret=1"));
+    assert!(
+        !cookies.contains("reply-secret=1"),
+        "credentials=omit must ignore Set-Cookie from report delivery: {cookies}"
+    );
+}
+
+#[test]
+fn enforced_coep_and_integrity_violations_still_block_and_report() {
+    let (mut browser, network, _) = browser_with_policies(&[
+        (
+            "Reporting-Endpoints",
+            r#"coep="https://reports.test/collect", sri="https://reports.test/collect""#,
+        ),
+        (
+            "Cross-Origin-Embedder-Policy",
+            r#"require-corp; report-to="coep""#,
+        ),
+        (
+            "Integrity-Policy",
+            "blocked-destinations=(script), endpoints=(sri)",
+        ),
+    ]);
+    network.respond_with(REPORT_ENDPOINT, 204, "text/plain", Vec::new());
+    network.set_auto_complete(true);
+
+    let result = mediate_script(&browser, 2);
+    assert!(
+        matches!(result, BrokerToRenderer::SubresourceDenied { .. }),
+        "enforced policy violations must continue to block the resource: {result:?}"
+    );
+
+    browser.pump_reporting();
+    let body = report_body(&network);
+    assert!(body.contains(r#""type":"coep""#));
+    assert!(body.contains(r#""disposition":"enforce""#));
+    assert!(body.contains(r#""type":"integrity-violation""#));
+    assert!(body.contains(r#""reportOnly":false"#));
+
+    assert_eq!(browser.document_mut().deliver_network_completions(), 0);
+    browser.pump_reporting();
+    assert!(browser.reporting_coordinator_handle().borrow().is_idle());
+}
+
+#[test]
+fn report_delivery_retries_after_backoff_and_completes_through_reporting_router() {
+    let (mut browser, network, clock) = browser_with_policies(&[
+        (
+            "Reporting-Endpoints",
+            r#"sri="https://reports.test/collect""#,
+        ),
+        (
+            "Integrity-Policy-Report-Only",
+            "blocked-destinations=(script), endpoints=(sri)",
+        ),
+    ]);
+    network.respond_with(REPORT_ENDPOINT, 503, "text/plain", Vec::new());
+    network.set_auto_complete(true);
+
+    assert!(matches!(
+        mediate_script(&browser, 3),
+        BrokerToRenderer::SubresourceResponse { .. }
+    ));
+    browser.pump_reporting();
+    assert_eq!(network.requests().len(), 1);
+
+    assert_eq!(browser.document_mut().deliver_network_completions(), 0);
+    browser.pump_reporting();
+    assert_eq!(browser.reporting_coordinator_handle().borrow().retry_len(), 1);
+
+    network.respond_with(REPORT_ENDPOINT, 204, "text/plain", Vec::new());
+    clock.advance_ms(1_000.0);
+    browser.pump_reporting();
+    assert_eq!(network.requests().len(), 2, "the due retry must dispatch");
+
+    assert_eq!(browser.document_mut().deliver_network_completions(), 0);
+    browser.pump_reporting();
+    assert!(browser.reporting_coordinator_handle().borrow().is_idle());
+}
