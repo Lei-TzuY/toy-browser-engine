@@ -17,6 +17,10 @@ A missing token, wrong token, wrong tab, stale response, or duplicate response i
 
 The existing Clipboard token remains separate at the message level and keeps its exact operation check. The same per-dispatch capability field is shared in `DispatchInput`; Clipboard requests still require the allowed Ctrl+C/X/V operation and matching clipboard token.
 
+## Threat-model boundary
+
+The per-dispatch token is a freshness/correlation nonce, not a secret from the Worker after it receives the dispatch. It rejects action frames that were already queued under a previous dispatch and duplicate replays. It does **not** stop a fully compromised Worker from observing the current token and deliberately forging a response during the current authorized input event. Current-dispatch authorization still depends on the Broker's trusted input-class, tab, and committed-context checks. Independent review must confirm that this is the intended threat model; a stronger active-process-compromise threat model would require additional Broker-side semantic validation or moving more action authority out of the Renderer.
+
 ## User-activation policy
 
 - Navigation: `ClickAt` or primary-button `PointerUp`.
