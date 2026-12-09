@@ -443,8 +443,8 @@ impl Browser {
     ) -> Rc<RefCell<ReportingCoordinator>> {
         let namespace = self.next_reporting_namespace;
         self.next_reporting_namespace = self.next_reporting_namespace.saturating_add(1);
-        let id_base = REPORTING_FETCH_ID_BASE
-            | namespace.saturating_mul(REPORTING_FETCH_ID_NAMESPACE_SIZE);
+        let id_base =
+            REPORTING_FETCH_ID_BASE | namespace.saturating_mul(REPORTING_FETCH_ID_NAMESPACE_SIZE);
         Rc::new(RefCell::new(ReportingCoordinator::with_id_base(
             endpoints,
             ReportingRetryPolicy::default(),
