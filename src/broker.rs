@@ -282,7 +282,7 @@ impl BrokerResourceMediator {
         let mut chain_same_site = true;
         // Updated for each redirect hop; COEP credentialless changes the
         // credentials mode only for cross-origin no-CORS requests.
-        let mut final_request_includes_credentials = false;
+        let mut final_request_includes_credentials;
 
         let response: FetchResponse = loop {
             if planner.followed() == 0 {
