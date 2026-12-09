@@ -55,7 +55,11 @@ impl ReportingDeliveryBatch {
                 out.push_str(",\"disposition\":");
                 push_json_string(
                     &mut out,
-                    if report.body.report_only { "reporting" } else { "enforce" },
+                    if report.body.report_only {
+                        "reporting"
+                    } else {
+                        "enforce"
+                    },
                 );
                 out.push_str(",\"type\":\"corp\"");
             } else {
@@ -66,7 +70,11 @@ impl ReportingDeliveryBatch {
                 out.push_str(",\"destination\":");
                 push_json_string(&mut out, &report.body.destination);
                 out.push_str(",\"reportOnly\":");
-                out.push_str(if report.body.report_only { "true" } else { "false" });
+                out.push_str(if report.body.report_only {
+                    "true"
+                } else {
+                    "false"
+                });
             }
             out.push_str("}}");
         }
@@ -123,9 +131,15 @@ fn push_json_string(out: &mut String, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::integrity_policy_reporting::{IntegrityViolationReport, IntegrityViolationReportBody};
+    use crate::integrity_policy_reporting::{
+        IntegrityViolationReport, IntegrityViolationReportBody,
+    };
 
-    fn resolved(endpoint: &str, blocked: &str, report_only: bool) -> ResolvedIntegrityViolationReport {
+    fn resolved(
+        endpoint: &str,
+        blocked: &str,
+        report_only: bool,
+    ) -> ResolvedIntegrityViolationReport {
         let endpoint_url = Url::parse(endpoint).unwrap();
         ResolvedIntegrityViolationReport {
             endpoint_name: "default".to_string(),
@@ -152,11 +166,23 @@ mod tests {
         ];
         let batches = batch_resolved_integrity_reports(&input);
         assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].endpoint_url.to_string(), "https://reports.test/a");
+        assert_eq!(
+            batches[0].endpoint_url.to_string(),
+            "https://reports.test/a"
+        );
         assert_eq!(batches[0].reports.len(), 2);
-        assert_eq!(batches[0].reports[0].report.body.blocked_url, "https://cdn.test/1.js");
-        assert_eq!(batches[0].reports[1].report.body.blocked_url, "https://cdn.test/3.js");
-        assert_eq!(batches[1].endpoint_url.to_string(), "https://reports.test/b");
+        assert_eq!(
+            batches[0].reports[0].report.body.blocked_url,
+            "https://cdn.test/1.js"
+        );
+        assert_eq!(
+            batches[0].reports[1].report.body.blocked_url,
+            "https://cdn.test/3.js"
+        );
+        assert_eq!(
+            batches[1].endpoint_url.to_string(),
+            "https://reports.test/b"
+        );
     }
 
     #[test]
@@ -172,7 +198,9 @@ mod tests {
         assert!(json.starts_with("[{\"age\":125,\"type\":\"integrity-violation\""));
         assert!(json.contains("\"url\":\"https://example.test/page\""));
         assert!(json.contains("\"user_agent\":\"toy-browser/1.0 \\\"test\\\"\""));
-        assert!(json.contains("\"blockedURL\":\"https://cdn.test/app.js?x=\\\"quoted\\\"&line=one\\ntwo\""));
+        assert!(json.contains(
+            "\"blockedURL\":\"https://cdn.test/app.js?x=\\\"quoted\\\"&line=one\\ntwo\""
+        ));
         assert!(json.contains("\"reportOnly\":true"));
         assert!(json.ends_with("]"));
     }
