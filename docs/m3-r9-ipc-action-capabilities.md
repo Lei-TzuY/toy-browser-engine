@@ -13,7 +13,7 @@ The Broker mints a fresh 128-bit CSPRNG token for each input dispatch that may a
 - the response tab equals both the dispatch tab and the committed security-context tab;
 - the response token equals the token minted for this exact dispatch.
 
-A missing token, wrong token, wrong tab, stale response, or duplicate response is a protocol violation and terminates the Worker through the existing fail-closed path. A stale response queued after a prior `RenderResult` cannot borrow the token for the next event because the Broker has not yet sent that next token when the stale response is read.
+A missing token, wrong token, wrong tab, stale response, or duplicate response is a protocol violation and terminates the Worker through the existing fail-closed path. A stale response already queued after a prior `RenderResult` cannot borrow the next dispatch's token: its serialized frame already contains token A before the Broker sends token B, and the Broker compares the received token against B.
 
 The existing Clipboard token remains separate at the message level and keeps its exact operation check. The same per-dispatch capability field is shared in `DispatchInput`; Clipboard requests still require the allowed Ctrl+C/X/V operation and matching clipboard token.
 
