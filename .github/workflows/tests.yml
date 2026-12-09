@@ -46,8 +46,13 @@ jobs:
           src/broker.rs
           src/ipc.rs
           src/renderer_worker.rs
+          src/sandbox/mod.rs
+          src/sandbox/windows.rs
+          src/browser_cookie_session_final.rs
+          src/main.rs
           tests/m3_r5_form_submission.rs
           tests/m3_sandbox_adversarial.rs
+          tests/browser_committed_policy_wiring.rs
       - name: Run Clippy baseline audit (report warnings without gating legacy debt)
         run: cargo clippy --locked --all-targets --message-format=short
 
