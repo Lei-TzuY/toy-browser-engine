@@ -98,8 +98,15 @@ impl ReportingCoordinator {
     /// Resolution and dispatch are deferred until the Browser pumps reporting,
     /// allowing COEP and Integrity-Policy decisions from the same task to be
     /// coalesced by their concrete Reporting-Endpoints URL.
-    pub fn enqueue_reports(&mut self, reports: impl IntoIterator<Item = IntegrityViolationReport>) {
+    pub fn enqueue_reports(
+        &mut self,
+        reports: impl IntoIterator<Item = IntegrityViolationReport>,
+    ) {
         self.pending_reports.extend(reports);
+    }
+
+    pub fn has_pending_reports(&self) -> bool {
+        !self.pending_reports.is_empty()
     }
 
     /// Resolve and queue all pending reports. Reports rejected by a temporary
