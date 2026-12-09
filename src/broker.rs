@@ -953,18 +953,17 @@ impl TabRendererPool {
         let mut clipboard_request_seen = false;
         // Mint a new unguessable capability for each eligible input dispatch;
         // it is never carried over to the next event.
-        let dispatch_gesture_token =
-            if navigation_allowed
-                || submission_allowed
-                || (allowed_clipboard_operation.is_some() && clipboard.is_some())
-            {
-                let mut token_bytes = [0u8; 16];
-                getrandom::getrandom(&mut token_bytes)
-                    .ok()
-                    .map(|()| u128::from_le_bytes(token_bytes))
-            } else {
-                None
-            };
+        let dispatch_gesture_token = if navigation_allowed
+            || submission_allowed
+            || (allowed_clipboard_operation.is_some() && clipboard.is_some())
+        {
+            let mut token_bytes = [0u8; 16];
+            getrandom::getrandom(&mut token_bytes)
+                .ok()
+                .map(|()| u128::from_le_bytes(token_bytes))
+        } else {
+            None
+        };
         let timeout = self.base_timeout;
         let entry = self.renderers.get_mut(&tab_id).unwrap();
         let pid = entry.child.as_ref().map(ConfinedChild::pid).unwrap_or(0);
