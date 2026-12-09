@@ -31,10 +31,11 @@ Category 14 adds probes for:
 
 1. same-tab stale prequeued NavigationRequest;
 2. same-tab stale prequeued FormSubmission;
-3. wrong per-dispatch token;
-4. valid current-dispatch positive control;
-5. duplicate action response replayed on a subsequent dispatch;
-6. arbitrary non-submit KeyDown rejection.
+3. wrong per-dispatch token for both NavigationRequest and FormSubmission;
+4. wrong-tab NavigationRequest plus the existing wrong-tab FormSubmission control;
+5. valid current-dispatch positive controls for both action types;
+6. duplicate NavigationRequest and FormSubmission responses replayed on a subsequent dispatch;
+7. arbitrary non-submit KeyDown rejection for form submission and navigation.
 
 Existing Category 11 wrong-tab / non-gesture controls and Category 12 clipboard token controls remain in place. Existing Worker unit tests and M3 form-submission tests remain required.
 
