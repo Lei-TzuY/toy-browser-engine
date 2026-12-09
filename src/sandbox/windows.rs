@@ -69,8 +69,7 @@ const PROCESS_CREATION_MITIGATION_POLICY_SEHOP_ENABLE: u64 = 0x04;
 const PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON: u64 = 0x01u64 << 28;
 const PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON: u64 = 0x01u64 << 32;
 const PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON: u64 = 0x01u64 << 36;
-const PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON: u64 =
-    0x01u64 << 60;
+const PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON: u64 = 0x01u64 << 60;
 
 // Token information classes (winnt.h)
 const TOKEN_QUERY: Dword = 0x0008;
@@ -305,7 +304,10 @@ extern "system" {
     fn TerminateProcess(h_process: Handle, u_exit_code: Dword) -> Bool;
     fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
     fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut Dword) -> Bool;
-    fn CreateJobObjectW(lp_job_attributes: *const SecurityAttributes, lp_name: *const u16) -> Handle;
+    fn CreateJobObjectW(
+        lp_job_attributes: *const SecurityAttributes,
+        lp_name: *const u16,
+    ) -> Handle;
     fn SetInformationJobObject(
         h_job: Handle,
         job_object_information_class: Dword,
@@ -324,7 +326,11 @@ extern "system" {
 
 #[link(name = "advapi32")]
 extern "system" {
-    fn OpenProcessToken(process_handle: Handle, desired_access: Dword, token_handle: *mut Handle) -> Bool;
+    fn OpenProcessToken(
+        process_handle: Handle,
+        desired_access: Dword,
+        token_handle: *mut Handle,
+    ) -> Bool;
     fn GetTokenInformation(
         token_handle: Handle,
         token_information_class: Dword,
@@ -521,39 +527,79 @@ pub fn probe_worker_confinement() -> ConfinementReport {
     }
 
     let mut unexpected_privs = 0usize;
-    if let Ok(buf) = token_info_buf(token, TOKEN_PRIVILEGES_CLASS) {
-        let hdr = unsafe { &*(buf.as_ptr() as *const TokenPrivilegesHeader) };
-        let mut enabled = 0usize;
-        for i in 0..hdr.privilege_count as usize {
-            let entry = unsafe { *hdr.privileges.as_ptr().add(i) };
-            if (entry.attributes & SE_PRIVILEGE_ENABLED) != 0 {
-                enabled += 1;
-                let is_change_notify = entry.luid.low_part == 23 && entry.luid.high_part == 0;
-                if !is_change_notify {
-                    unexpected_privs += 1;
-                    report.limitations.push(format!(
-                        "unexpected enabled privilege LUID={}:{}",
-                        entry.luid.high_part, entry.luid.low_part
-                    ));
+    let privileges_verified = match token_info_buf(token, TOKEN_PRIVILEGES_CLASS) {
+        Ok(buf) if buf.len() >= size_of::<TokenPrivilegesHeader>() => {
+            let hdr = unsafe { &*(buf.as_ptr() as *const TokenPrivilegesHeader) };
+            let mut enabled = 0usize;
+            for i in 0..hdr.privilege_count as usize {
+                let entry = unsafe { *hdr.privileges.as_ptr().add(i) };
+                if (entry.attributes & SE_PRIVILEGE_ENABLED) != 0 {
+                    enabled += 1;
+                    let is_change_notify = entry.luid.low_part == 23 && entry.luid.high_part == 0;
+                    if !is_change_notify {
+                        unexpected_privs += 1;
+                        report.limitations.push(format!(
+                            "unexpected enabled privilege LUID={}:{}",
+                            entry.luid.high_part, entry.luid.low_part
+                        ));
+                    }
                 }
             }
+            report.windows_enabled_privileges = enabled;
+            true
         }
-        report.windows_enabled_privileges = enabled;
-    }
+        Ok(_) => {
+            report
+                .limitations
+                .push("TokenPrivileges query returned a truncated buffer".into());
+            false
+        }
+        Err(error) => {
+            report
+                .limitations
+                .push(format!("TokenPrivileges query failed: {error}"));
+            false
+        }
+    };
 
-    if let Ok(buf) = token_info_buf(token, TOKEN_INTEGRITY_LEVEL_CLASS) {
-        let label = unsafe { &*(buf.as_ptr() as *const TokenMandatoryLabel) };
-        let count_ptr = unsafe { GetSidSubAuthorityCount(label.label.sid) };
-        if !count_ptr.is_null() {
-            let count = unsafe { *count_ptr } as Dword;
-            if count > 0 {
-                let rid_ptr = unsafe { GetSidSubAuthority(label.label.sid, count - 1) };
-                if !rid_ptr.is_null() {
-                    report.windows_integrity_rid = unsafe { *rid_ptr };
+    let integrity_verified = match token_info_buf(token, TOKEN_INTEGRITY_LEVEL_CLASS) {
+        Ok(buf) if buf.len() >= size_of::<TokenMandatoryLabel>() => {
+            let label = unsafe { &*(buf.as_ptr() as *const TokenMandatoryLabel) };
+            if label.label.sid.is_null() {
+                false
+            } else {
+                let count_ptr = unsafe { GetSidSubAuthorityCount(label.label.sid) };
+                if count_ptr.is_null() {
+                    false
+                } else {
+                    let count = unsafe { *count_ptr } as Dword;
+                    if count == 0 {
+                        false
+                    } else {
+                        let rid_ptr = unsafe { GetSidSubAuthority(label.label.sid, count - 1) };
+                        if rid_ptr.is_null() {
+                            false
+                        } else {
+                            report.windows_integrity_rid = unsafe { *rid_ptr };
+                            report.windows_integrity_rid == 0x1000
+                        }
+                    }
                 }
             }
         }
-    }
+        Ok(_) => {
+            report
+                .limitations
+                .push("TokenIntegrityLevel query returned a truncated buffer".into());
+            false
+        }
+        Err(error) => {
+            report
+                .limitations
+                .push(format!("TokenIntegrityLevel query failed: {error}"));
+            false
+        }
+    };
 
     unsafe { CloseHandle(token) };
 
@@ -563,9 +609,11 @@ pub fn probe_worker_confinement() -> ConfinementReport {
 
     // Windows AppContainer retains only SeChangeNotifyPrivilege (LUID 23, bypass traverse
     // checking); any other enabled privilege breaks confinement.
-    report.confined = ((report.windows_appcontainer_active && unexpected_privs == 0)
-        || (report.windows_restricted_token && report.windows_enabled_privileges == 0))
-        && report.windows_integrity_rid <= 0x1000;
+    report.confined = report.windows_appcontainer_active
+        && privileges_verified
+        && integrity_verified
+        && unexpected_privs == 0
+        && report.windows_integrity_rid == 0x1000;
     report
 }
 
@@ -601,7 +649,9 @@ fn create_app_container(profile_name: &str) -> io::Result<(String, *mut c_void)>
         }
     }
     if sid.is_null() {
-        return Err(io::Error::other("CreateAppContainerProfile returned null SID"));
+        return Err(io::Error::other(
+            "CreateAppContainerProfile returned null SID",
+        ));
     }
     Ok((profile_name.to_string(), sid))
 }
@@ -688,7 +738,9 @@ fn create_restricted_low_il_token() -> io::Result<Handle> {
 
     let result = (|| -> io::Result<Handle> {
         let user_buf = token_info_buf(current_token, TOKEN_USER_CLASS)?;
-        let user_sid = unsafe { &*(user_buf.as_ptr() as *const TokenUser) }.user.sid;
+        let user_sid = unsafe { &*(user_buf.as_ptr() as *const TokenUser) }
+            .user
+            .sid;
 
         let groups_buf = token_info_buf(current_token, TOKEN_GROUPS_CLASS)?;
         let groups_hdr = unsafe { &*(groups_buf.as_ptr() as *const TokenGroupsHeader) };
@@ -843,7 +895,10 @@ pub struct WindowsConfinedProcess {
 unsafe impl Send for WindowsConfinedProcess {}
 
 impl WindowsConfinedProcess {
-    pub fn spawn(worker_exe: &Path, config: &ConfinementConfig) -> io::Result<(Self, u32, ConfinementReport)> {
+    pub fn spawn(
+        worker_exe: &Path,
+        config: &ConfinementConfig,
+    ) -> io::Result<(Self, u32, ConfinementReport)> {
         if !worker_exe.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1258,8 +1313,7 @@ impl WindowsConfinedProcess {
 
         let _ = &mut launch_exe;
         report.pid = pi.dw_process_id;
-        report.confined = report.windows_appcontainer_active
-            || (report.windows_restricted_token && report.windows_integrity_rid <= 0x1000);
+        report.confined = report.windows_appcontainer_active;
 
         let stdin_file = unsafe { File::from_raw_handle(stdin_write) };
         let stdout_file = unsafe { File::from_raw_handle(stdout_read) };

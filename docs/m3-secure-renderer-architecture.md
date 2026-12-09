@@ -85,7 +85,7 @@ sequenceDiagram
 | Trust Domain | Trusted **Broker** (`browser_engine`) | Confined **Renderer** (`renderer_worker`) |
 |---|---|---|
 | **Windowing, Input, Clipboard** | Owns OS HWND, keyboard/pointer events, `SystemClipboard` (`CF_UNICODETEXT`), and user gestures | Zero window handles; **zero** static `user32.dll`, `gdi32.dll`, `imm32.dll`, or `win32u.dll` PE imports |
-| **Credentials & Origin Policy** | Owns `CookieJarRef`, `HstsCacheRef`, `DocumentPolicyContainer`, `IntegrityPolicyContainer`, `TabSecurityContext` | Never reads or writes cookies/HSTS directly; `Set-Cookie` is stripped before responses reach IPC |
+| **Credentials & Origin Policy** | Owns `CookieJarRef`, `HstsCacheRef` and `TabSecurityContext`; committed COEP / Integrity-Policy propagation is pending (#310) | Never reads or writes cookies/HSTS directly; `Set-Cookie` is stripped before responses reach IPC |
 | **Network & Filesystem I/O** | Executes TCP/TLS (`rustls`), HTTP/1.1 redirects, and `local_root` scoped `FileLoader::load_within` | Zero ambient socket creation, zero arbitrary disk R/W outside read-only font preload (`preload_primary_font`) |
 | **Parsing, Style, Layout, Paint** | In the M3-R2 headless path, fetches top-level bytes, mediates subresources and composites validated RGBA pixels; the default interactive path still owns its in-process Document | In the M3-R2 headless path, executes `html::parse_html`, DOM construction, inline/external scripts, linked CSS, `img src` decoding, `style_tree`, `layout_tree`, `paint`; no HWND or page-input ownership |
 
@@ -129,9 +129,28 @@ Security invariants enforced prior to and during decoding:
 
 ---
 
+
+## 5A. Fail-Closed Renderer Admission
+
+The Broker admits a Renderer only after its handshake report satisfies the
+minimum platform-specific isolation policy:
+
+- **Windows:** a real capabilityless AppContainer must be active, integrity must
+  be Low, and Win32k lockdown, dynamic-code mitigation, child-process
+  restriction and Job Object UI restrictions must all be verified.
+- **Linux:** both `PR_SET_NO_NEW_PRIVS` and the worker seccomp-BPF allowlist must
+  be active. A network namespace is desirable but is not required when the
+  seccomp policy is active and denies socket-related syscalls.
+- **Fallbacks:** Restricted Token + Low Integrity on Windows is telemetry only;
+  it is not admitted as an untrusted Renderer because it does not provide
+  AppContainer network/filesystem isolation.
+- **Failure:** if any required condition is missing or cannot be verified, the
+  Broker terminates the worker before sending it a document. No in-process or
+  reduced-sandbox fallback is permitted for the sandboxed Renderer path.
+
 ## 6. Confused-Deputy Prevention & Non-Blocking Async Navigation
 
-- **Broker Resource Mediation (`src/broker.rs`):** `BrokerResourceMediator` binds every IPC stream to its Broker-owned `expected_tab_id` and `TabSecurityContext` (`committed_url`, `committed_origin`, `local_root`). Renderer-supplied credential/policy headers are discarded, cross-tab `tab_id` mismatches are rejected, and `file://` access is checked against the Broker's `local_root`. CORS (`validate_subresource_cors_response_with_origin`), CORP/COEP and SRI are enforced in the Broker. After a cross-origin redirect taints the request origin, subsequent hops send `Origin: null` and the final CORS response must authorize `null`; local opaque origins also serialize as `null`.
+- **Broker Resource Mediation (`src/broker.rs`):** `BrokerResourceMediator` binds every IPC stream to its Broker-owned `expected_tab_id` and `TabSecurityContext` (`committed_url`, `committed_origin`, `local_root`). Renderer-supplied credential/policy headers are discarded, cross-tab `tab_id` mismatches are rejected, and `file://` access is checked against the Broker's `local_root`. CORS (`validate_subresource_cors_response_with_origin`), explicit CORP response policy, and element-provided SRI metadata are enforced in the Broker. COEP and response-header Integrity-Policy containers are currently initialized to defaults by the production UI context builders and are not yet enforced there; tracked in [issue #310](https://github.com/Lei-TzuY/toy-browser-engine/issues/310). After a cross-origin redirect taints the request origin, subsequent hops send `Origin: null` and the final CORS response must authorize `null`; local opaque origins also serialize as `null`.
 - **Request Metadata & Image Cache:** Stylesheet, script and image requests carry destination, CORS mode and integrity metadata over IPC. Image cache keys include URL plus request policy (destination/mode/integrity/headers), preventing a cached no-CORS image from satisfying a later CORS/SRI request.
 - **Non-Blocking Top-Level Navigation (`src/async_nav.rs`):** `Browser::begin_async_navigate`, `Browser::begin_async_reload`, and `Browser::poll_async_navigate` move blocking `ResourceLoader::fetch_once` hops off the 60 Hz `--window` loop in `src/tabs.rs` & `src/main.rs`. Redirect planning (`RedirectPlanner`), HSTS upgrades, `Set-Cookie` absorption, and SameSite classification stay on the Broker thread between hops, while `drop` cleanly cancels superseded slow navigations without touching active history or U22/U23 error recovery.
 
