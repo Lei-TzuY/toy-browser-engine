@@ -148,6 +148,44 @@ mod tests {
     }
 
     #[test]
+    fn require_corp_reports_an_enforced_violation_when_corp_alone_would_allow() {
+        let container = DocumentPolicyContainer::from_response_headers(&document_headers(
+            Some("require-corp"),
+            None,
+        ));
+        let result = container.check_no_cors_response(
+            &resource_headers(None),
+            CorpOriginRelation::CrossSite,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(!result.allowed);
+        assert!(result.enforced_violation);
+        assert!(!result.report_only_violation);
+    }
+
+    #[test]
+    fn corp_only_block_is_not_misreported_as_a_coep_violation() {
+        let container = DocumentPolicyContainer::from_response_headers(&document_headers(
+            None,
+            Some("require-corp"),
+        ));
+        let result = container.check_no_cors_response(
+            &resource_headers(Some("same-origin")),
+            CorpOriginRelation::CrossSite,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(!result.allowed);
+        assert!(!result.enforced_violation);
+        assert!(!result.report_only_violation);
+    }
+
+    #[test]
     fn explicit_cross_origin_corp_satisfies_require_corp() {
         let container = DocumentPolicyContainer::from_response_headers(&document_headers(
             Some("require-corp"),
