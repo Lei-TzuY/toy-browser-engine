@@ -412,11 +412,12 @@ impl ConfinedChild {
                         "ping nonce mismatch: expected {nonce}, got {got}"
                     )));
                 }
-                let mut rep = ConfinementReport::from_json_line(&confinement_json).ok_or_else(|| {
-                    IpcError::BrokenPipe(
-                        "renderer returned a malformed confinement report".into(),
-                    )
-                })?;
+                let mut rep =
+                    ConfinementReport::from_json_line(&confinement_json).ok_or_else(|| {
+                        IpcError::BrokenPipe(
+                            "renderer returned a malformed confinement report".into(),
+                        )
+                    })?;
                 if rep.pid == 0 {
                     rep.pid = pid;
                 }
@@ -478,7 +479,6 @@ fn _keep_imports(_: &TimedFrameReader, _: &fn(&mut Vec<u8>, u16, &[u8]) -> Resul
     let _ = decode_renderer_message;
 }
 
-
 impl ConfinementReport {
     /// Whether the live worker report satisfies the minimum platform-specific
     /// isolation required before any untrusted document is sent to the worker.
@@ -497,9 +497,7 @@ impl ConfinementReport {
                     && self.windows_child_process_restricted
                     && self.windows_job_ui_restricted
             }
-            "linux" => {
-                self.confined && self.linux_no_new_privs && self.linux_seccomp_active
-            }
+            "linux" => self.confined && self.linux_no_new_privs && self.linux_seccomp_active,
             _ => false,
         }
     }
