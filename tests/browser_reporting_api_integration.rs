@@ -291,3 +291,130 @@ fn report_delivery_retries_after_backoff_and_completes_through_reporting_router(
     browser.pump_reporting();
     assert!(browser.reporting_coordinator_handle().borrow().is_idle());
 }
+
+
+#[test]
+fn endpoint_410_removes_group_and_prevents_future_delivery() {
+    let (mut browser, network, _) = browser_with_policies(&[
+        (
+            "Reporting-Endpoints",
+            r#"sri="https://reports.test/collect""#,
+        ),
+        (
+            "Integrity-Policy-Report-Only",
+            "blocked-destinations=(script), endpoints=(sri)",
+        ),
+    ]);
+    network.respond_with(REPORT_ENDPOINT, 410, "text/plain", Vec::new());
+    network.set_auto_complete(true);
+
+    assert!(matches!(
+        mediate_script(&browser, 4),
+        BrokerToRenderer::SubresourceResponse { .. }
+    ));
+    browser.pump_reporting();
+    assert_eq!(network.requests().len(), 1);
+
+    assert_eq!(browser.document_mut().deliver_network_completions(), 0);
+    browser.pump_reporting();
+    assert!(
+        browser
+            .reporting_coordinator_handle()
+            .borrow()
+            .endpoint_state()
+            .is_removed(&url(REPORT_ENDPOINT))
+    );
+
+    assert!(matches!(
+        mediate_script(&browser, 5),
+        BrokerToRenderer::SubresourceResponse { .. }
+    ));
+    browser.pump_reporting();
+    assert_eq!(
+        network.requests().len(),
+        1,
+        "a removed endpoint must not receive later reports"
+    );
+}
+
+#[test]
+fn previous_document_reports_survive_navigation_with_separate_endpoint_maps() {
+    const NEXT_PAGE: &str = "https://page.test/next.html";
+    const OLD_ENDPOINT: &str = "https://reports.test/old";
+    const NEW_ENDPOINT: &str = "https://reports.test/new";
+
+    let loader = PolicyLoader::default();
+    loader.insert(response(
+        PAGE,
+        "text/html",
+        b"<html><body>old document</body></html>",
+        &[
+            (
+                "Reporting-Endpoints",
+                r#"sri-old="https://reports.test/old""#,
+            ),
+            (
+                "Integrity-Policy-Report-Only",
+                "blocked-destinations=(script), endpoints=(sri-old)",
+            ),
+        ],
+    ));
+    loader.insert(response(
+        NEXT_PAGE,
+        "text/html",
+        b"<html><body>new document</body></html>",
+        &[
+            (
+                "Reporting-Endpoints",
+                r#"sri-new="https://reports.test/new""#,
+            ),
+            (
+                "Integrity-Policy-Report-Only",
+                "blocked-destinations=(script), endpoints=(sri-new)",
+            ),
+        ],
+    ));
+    loader.insert(response(
+        CROSS_SITE_SCRIPT,
+        "application/javascript",
+        b"void 0;",
+        &[],
+    ));
+
+    let network = Rc::new(ManualNetwork::new());
+    let clock = Rc::new(ManualClock::new());
+    let mut browser = Browser::open_with_network(
+        Box::new(loader),
+        network.clone(),
+        &url(PAGE),
+        clock,
+    )
+    .expect("Browser commits the old document");
+
+    network.respond_with(OLD_ENDPOINT, 204, "text/plain", Vec::new());
+    network.respond_with(NEW_ENDPOINT, 204, "text/plain", Vec::new());
+    network.set_auto_complete(true);
+
+    assert!(matches!(
+        mediate_script(&browser, 6),
+        BrokerToRenderer::SubresourceResponse { .. }
+    ));
+    browser
+        .navigate(&url(NEXT_PAGE))
+        .expect("navigation commits the replacement document");
+    assert!(matches!(
+        mediate_script(&browser, 7),
+        BrokerToRenderer::SubresourceResponse { .. }
+    ));
+
+    browser.pump_reporting();
+    let requests = network.requests();
+    assert_eq!(requests.len(), 2);
+    let urls: Vec<String> = requests.iter().map(|request| request.url.to_string()).collect();
+    assert!(urls.iter().any(|value| value == OLD_ENDPOINT));
+    assert!(urls.iter().any(|value| value == NEW_ENDPOINT));
+
+    assert_eq!(browser.document_mut().deliver_network_completions(), 0);
+    browser.pump_reporting();
+    assert!(browser.reporting_coordinator_handle().borrow().is_idle());
+}
