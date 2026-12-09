@@ -29,13 +29,14 @@ The existing Clipboard token remains separate at the message level and keeps its
 
 Category 14 adds probes for:
 
-1. same-tab stale prequeued NavigationRequest;
-2. same-tab stale prequeued FormSubmission;
-3. wrong per-dispatch token for both NavigationRequest and FormSubmission;
-4. wrong-tab NavigationRequest plus the existing wrong-tab FormSubmission control;
-5. valid current-dispatch positive controls for both action types;
-6. duplicate NavigationRequest and FormSubmission responses replayed on a subsequent dispatch;
-7. arbitrary non-submit KeyDown rejection for form submission and navigation.
+1. same-tab NavigationRequest prequeued after RenderResult with the prior dispatch's genuinely issued token, then rejected on the next dispatch;
+2. same-tab FormSubmission prequeued after RenderResult with the prior dispatch's genuinely issued token, then rejected on the next dispatch;
+3. initial-render stale NavigationRequest / FormSubmission controls with invalid tokens;
+4. wrong per-dispatch token for both NavigationRequest and FormSubmission;
+5. wrong-tab NavigationRequest plus the existing wrong-tab FormSubmission control;
+6. valid current-dispatch positive controls for both action types;
+7. duplicate NavigationRequest and FormSubmission responses replayed on a subsequent dispatch;
+8. arbitrary non-submit KeyDown rejection for form submission and navigation.
 
 Existing Category 11 wrong-tab / non-gesture controls and Category 12 clipboard token controls remain in place. Existing Worker unit tests and M3 form-submission tests remain required.
 
