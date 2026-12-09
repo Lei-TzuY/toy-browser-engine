@@ -818,7 +818,8 @@ fn sandboxed_tab_context(tab: &tabs::Tab) -> (TabSecurityContext, BrokerResource
         tab.browser.document_policy_container(),
         tab.browser.integrity_policy_container(),
     );
-    let mediator = BrokerResourceMediator::new(tab.browser.loader_arc());
+    let mediator = BrokerResourceMediator::new(tab.browser.loader_arc())
+        .with_reporting(tab.browser.reporting_coordinator_handle());
     (ctx, mediator)
 }
 
@@ -912,7 +913,8 @@ fn render_browser_sandboxed(
         browser.document_policy_container(),
         browser.integrity_policy_container(),
     );
-    let mediator = BrokerResourceMediator::new(browser.loader_arc());
+    let mediator = BrokerResourceMediator::new(browser.loader_arc())
+        .with_reporting(browser.reporting_coordinator_handle());
     let outcome = pool.render_tab(
         tab_id,
         &ctx,
@@ -1357,6 +1359,8 @@ fn run_window(
             tab.poll_async_navigation();
             if !tab.browser.is_renderer_only() {
                 tab.browser.tick();
+            } else {
+                tab.browser.pump_reporting_with_poll();
             }
         }
 
