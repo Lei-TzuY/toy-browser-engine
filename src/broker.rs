@@ -503,6 +503,7 @@ impl BrokerResourceMediator {
         };
         let init_https = ctx.committed_url.scheme() == "https";
         let resp_https = response.url.scheme() == "https";
+        let mut coep_denied = false;
         if crossorigin_attr.is_none() {
             let corp_res = ctx.policy_container.check_no_cors_response(
                 &response.headers,
@@ -525,12 +526,7 @@ impl BrokerResourceMediator {
                     .as_deref(),
             );
             self.enqueue_reports(coep_reports);
-            if !corp_res.allowed {
-                return BrokerToRenderer::SubresourceDenied {
-                    request_id: *request_id,
-                    reason: "CORP/COEP policy blocked cross-origin subresource".into(),
-                };
-            }
+            coep_denied = !corp_res.allowed;
         }
 
         // 6. Enforce Subresource Integrity + document Integrity-Policy.
@@ -576,6 +572,13 @@ impl BrokerResourceMediator {
             return BrokerToRenderer::SubresourceDenied {
                 request_id: *request_id,
                 reason: format!("SRI/Integrity-Policy denied resource: {err:?}"),
+            };
+        }
+
+        if coep_denied {
+            return BrokerToRenderer::SubresourceDenied {
+                request_id: *request_id,
+                reason: "CORP/COEP policy blocked cross-origin subresource".into(),
             };
         }
 
