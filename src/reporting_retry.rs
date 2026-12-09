@@ -148,13 +148,7 @@ impl ReportingRetryQueue {
         now_ms: u64,
         age_ms: u64,
     ) -> ReportingRetryDecision {
-        self.schedule_failure_with_age_and_minimum_delay(
-            batch,
-            failed_attempt,
-            now_ms,
-            age_ms,
-            0,
-        )
+        self.schedule_failure_with_age_and_minimum_delay(batch, failed_attempt, now_ms, age_ms, 0)
     }
 
     /// Schedule a failed delivery while honoring a server-requested minimum
@@ -208,9 +202,9 @@ impl ReportingRetryQueue {
     ) -> Option<ReportingRetryDecision> {
         match outcome {
             ReportingDeliveryOutcome::Delivered { .. } => None,
-            ReportingDeliveryOutcome::Retryable { batch, .. } => Some(
-                self.schedule_failure_with_age(batch, attempt, now_ms, age_ms),
-            ),
+            ReportingDeliveryOutcome::Retryable { batch, .. } => {
+                Some(self.schedule_failure_with_age(batch, attempt, now_ms, age_ms))
+            }
         }
     }
 
@@ -240,7 +234,9 @@ impl ReportingRetryQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::integrity_policy_reporting::{IntegrityViolationReport, IntegrityViolationReportBody};
+    use crate::integrity_policy_reporting::{
+        IntegrityViolationReport, IntegrityViolationReportBody,
+    };
     use crate::reporting_endpoints::ResolvedIntegrityViolationReport;
 
     fn batch(endpoint: &str) -> ReportingDeliveryBatch {
@@ -299,13 +295,22 @@ mod tests {
 
         let first = queue.drain_ready_up_to(10, 2);
         assert_eq!(first.len(), 2);
-        assert_eq!(first[0].batch.endpoint_url.to_string(), "https://reports.test/a");
-        assert_eq!(first[1].batch.endpoint_url.to_string(), "https://reports.test/b");
+        assert_eq!(
+            first[0].batch.endpoint_url.to_string(),
+            "https://reports.test/a"
+        );
+        assert_eq!(
+            first[1].batch.endpoint_url.to_string(),
+            "https://reports.test/b"
+        );
         assert_eq!(queue.len(), 1);
 
         let second = queue.drain_ready_up_to(10, 2);
         assert_eq!(second.len(), 1);
-        assert_eq!(second[0].batch.endpoint_url.to_string(), "https://reports.test/c");
+        assert_eq!(
+            second[0].batch.endpoint_url.to_string(),
+            "https://reports.test/c"
+        );
         assert!(queue.is_empty());
     }
 
@@ -321,7 +326,10 @@ mod tests {
         assert_eq!(queue.len(), 1);
         let ready = queue.drain_ready(10);
         assert_eq!(ready.len(), 1);
-        assert_eq!(ready[0].batch.endpoint_url.to_string(), "https://reports.test/b");
+        assert_eq!(
+            ready[0].batch.endpoint_url.to_string(),
+            "https://reports.test/b"
+        );
         assert_eq!(queue.remove_endpoint(&endpoint), 0);
     }
 
