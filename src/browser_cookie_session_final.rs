@@ -18,12 +18,12 @@ use crate::cookie_same_site::SameSiteRequestContext;
 use crate::document::{
     committed_referrer_context_from_response, Document, LoopReport, PageAction, PointerState,
 };
-use crate::document_referrer::DocumentReferrerContext;
 use crate::document_policy_container::DocumentPolicyContainer;
-use crate::integrity_policy_headers::IntegrityPolicyContainer;
+use crate::document_referrer::DocumentReferrerContext;
 use crate::eventloop::{Clock, RealClock};
 use crate::forms::{self, encode_form_entries, Submission, SubmissionMethod};
 use crate::input::{Key, KeyEvent};
+use crate::integrity_policy_headers::IntegrityPolicyContainer;
 use crate::navigation_network::NavigationNetwork;
 use crate::net::{
     DefaultNetwork, FetchError, FetchRequest, FetchResponse, HeaderMap, LoadError, Method,
@@ -524,13 +524,8 @@ impl Browser {
     /// same way a real browser jumps within the current page.
     pub fn navigate(&mut self, url: &Url) -> Result<(), LoadError> {
         let history_url = if !url.same_document(self.url()) {
-            let (
-                document,
-                final_url,
-                document_referrer,
-                renderer_source_html,
-                committed_policies,
-            ) = self.load_navigation_document(url, Method::Get)?;
+            let (document, final_url, document_referrer, renderer_source_html, committed_policies) =
+                self.load_navigation_document(url, Method::Get)?;
             self.replace_document(
                 document,
                 document_referrer,
@@ -605,13 +600,8 @@ impl Browser {
     /// and same-document fragment semantics.
     fn navigate_hyperlink(&mut self, activation: &HyperlinkActivation) -> Result<(), LoadError> {
         let history_url = if !activation.url.same_document(self.url()) {
-            let (
-                document,
-                final_url,
-                document_referrer,
-                renderer_source_html,
-                committed_policies,
-            ) = self.load_hyperlink_document(activation)?;
+            let (document, final_url, document_referrer, renderer_source_html, committed_policies) =
+                self.load_hyperlink_document(activation)?;
             self.replace_document(
                 document,
                 document_referrer,
@@ -631,13 +621,8 @@ impl Browser {
     /// Reload the current entry from its source.
     pub fn reload(&mut self) -> Result<(), LoadError> {
         let url = self.url().clone();
-        let (
-            document,
-            _final_url,
-            document_referrer,
-            renderer_source_html,
-            committed_policies,
-        ) = self.load_navigation_document(&url, Method::Get)?;
+        let (document, _final_url, document_referrer, renderer_source_html, committed_policies) =
+            self.load_navigation_document(&url, Method::Get)?;
         self.replace_document(
             document,
             document_referrer,
