@@ -19,6 +19,7 @@ fn url(value: &str) -> Url {
 #[derive(Clone, Default)]
 struct PolicyLoader {
     responses: Arc<Mutex<HashMap<String, FetchResponse>>>,
+    requests: Arc<Mutex<Vec<FetchRequest>>>,
 }
 
 impl PolicyLoader {
@@ -35,6 +36,13 @@ impl PolicyLoader {
             .expect("response map lock")
             .get(&target.to_string())
             .cloned()
+    }
+
+    fn requests(&self) -> Vec<FetchRequest> {
+        self.requests
+            .lock()
+            .expect("request log lock")
+            .clone()
     }
 }
 
@@ -56,6 +64,10 @@ impl ResourceLoader for PolicyLoader {
     }
 
     fn fetch_once(&self, request: &FetchRequest) -> Result<FetchResponse, FetchError> {
+        self.requests
+            .lock()
+            .expect("request log lock")
+            .push(request.clone());
         Ok(self.response(&request.url).unwrap_or_else(|| {
             FetchResponse::synthetic(
                 request.url.clone(),
@@ -162,6 +174,46 @@ fn committed_coep_report_only_never_blocks_cross_site_no_cors_subresource() {
     assert!(
         matches!(result, BrokerToRenderer::SubresourceResponse { .. }),
         "report-only COEP must not block delivery: {result:?}"
+    );
+}
+
+#[test]
+fn committed_credentialless_coep_omits_cross_origin_cookies_and_set_cookie() {
+    let (browser, loader) = sandboxed_browser(
+        &[("Cross-Origin-Embedder-Policy", "credentialless")],
+        CROSS_SITE_SCRIPT,
+    );
+    loader.insert(response(
+        CROSS_SITE_SCRIPT,
+        "application/javascript",
+        b"void 0;",
+        &[("set-cookie", "response-secret=1; Path=/; Secure; SameSite=None")],
+    ));
+    assert!(browser.cookie_jar().borrow_mut().store_set_cookie(
+        "request-secret=1; Path=/; Secure; SameSite=None",
+        &url("https://cdn.test/"),
+        0,
+    ));
+
+    let result = mediate(&browser, 9, CROSS_SITE_SCRIPT, "script");
+    assert!(
+        matches!(result, BrokerToRenderer::SubresourceResponse { .. }),
+        "credentialless COEP should allow an uncredentialed cross-origin no-CORS response: {result:?}"
+    );
+
+    let requests = loader.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].headers.get("cookie").is_none(),
+        "COEP credentialless must suppress cross-origin Cookie headers"
+    );
+    let visible = browser
+        .cookie_jar()
+        .borrow()
+        .get_document_cookie(&url("https://cdn.test/"), 0);
+    assert!(
+        !visible.contains("response-secret=1"),
+        "Set-Cookie from a credentialless request must not enter the Browser cookie jar: {visible}"
     );
 }
 
