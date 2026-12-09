@@ -323,7 +323,14 @@ impl Browser {
             .or_insert_with(|| Rc::new(RefCell::new(Vec::new())))
             .clone();
 
-        let network: Rc<dyn NetworkBackend> = Rc::new(session_network);
+        let session_network: Rc<dyn NetworkBackend> = Rc::new(session_network);
+        let reporting_network = Rc::new(ReportingAwareNetwork::new(session_network));
+        let network: Rc<dyn NetworkBackend> = reporting_network.clone();
+        let reporting_coordinator = Rc::new(RefCell::new(ReportingCoordinator::with_id_base(
+            committed_policies.reporting_endpoints.clone(),
+            ReportingRetryPolicy::default(),
+            REPORTING_FETCH_ID_BASE,
+        )));
         let renderer_source_html =
             renderer_only.then(|| String::from_utf8_lossy(&initial.body).into_owned());
         let mut document = if renderer_only {
@@ -351,6 +358,10 @@ impl Browser {
         Ok(Browser {
             loader,
             network,
+            reporting_network,
+            reporting_coordinator,
+            retired_reporting_coordinators: Vec::new(),
+            next_reporting_namespace: 1,
             navigation,
             cookie_jar,
             history: vec![document.url.clone()],
