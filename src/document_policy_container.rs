@@ -122,7 +122,10 @@ mod tests {
             Some("credentialless; report-to=\"observe\""),
         ));
 
-        assert_eq!(container.embedder_policy.report_to.as_deref(), Some("enforced"));
+        assert_eq!(
+            container.embedder_policy.report_to.as_deref(),
+            Some("enforced")
+        );
         assert_eq!(
             container.embedder_policy_report_only.report_to.as_deref(),
             Some("observe")
