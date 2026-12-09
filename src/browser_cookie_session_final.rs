@@ -1190,9 +1190,34 @@ impl Browser {
     /// driver can block on input instead of spinning.
     pub fn next_wakeup_in_ms(&self) -> Option<f64> {
         let now = self.now_ms();
-        self.document
+        let page_wakeup = self
+            .document
             .next_wakeup_ms()
-            .map(|deadline| (deadline - now).max(0.0))
+            .map(|deadline| (deadline - now).max(0.0));
+
+        let coordinators = self
+            .retired_reporting_coordinators
+            .iter()
+            .chain(std::iter::once(&self.reporting_coordinator));
+        let pending_reports = coordinators
+            .clone()
+            .any(|coordinator| coordinator.borrow().has_pending_reports());
+        let session_now = self.clock.now_ms().max(0.0) as u64;
+        let reporting_wakeup = if pending_reports {
+            Some(0.0)
+        } else {
+            coordinators
+                .filter_map(|coordinator| coordinator.borrow().next_retry_at_ms())
+                .min()
+                .map(|deadline| deadline.saturating_sub(session_now) as f64)
+        };
+
+        match (page_wakeup, reporting_wakeup) {
+            (Some(page), Some(reporting)) => Some(page.min(reporting)),
+            (Some(page), None) => Some(page),
+            (None, Some(reporting)) => Some(reporting),
+            (None, None) => None,
+        }
     }
 
     /// True while the page has timers, frame callbacks or requests outstanding.
