@@ -52,11 +52,11 @@ pub(crate) mod http_structured_field;
 pub mod hyperlink_referrer;
 pub mod image;
 pub mod input;
-pub mod ipc;
 pub mod integrity_policy;
 pub mod integrity_policy_headers;
 pub mod integrity_policy_reporting;
 pub mod integrity_report_queue;
+pub mod ipc;
 pub mod layout;
 #[path = "navigation_network_with_credentials.rs"]
 pub mod navigation_network;
