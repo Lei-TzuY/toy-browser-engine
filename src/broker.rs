@@ -688,9 +688,7 @@ impl TabRendererPool {
         };
 
         if !report.satisfies_required_isolation() {
-            let reason = format!(
-                "required OS isolation policy was not established: {report:?}"
-            );
+            let reason = format!("required OS isolation policy was not established: {report:?}");
             child.terminate_now();
             self.renderers.insert(
                 tab_id,
