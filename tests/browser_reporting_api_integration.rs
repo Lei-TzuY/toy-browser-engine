@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use browser_engine::broker::{BrokerResourceMediator, TabSecurityContext};
-use browser_engine::eventloop::ManualClock;
+use browser_engine::eventloop::{Clock, ManualClock};
 use browser_engine::ipc::{BrokerToRenderer, RendererToBroker};
 use browser_engine::net::{
     FetchError, FetchRequest, FetchResponse, LoadError, ManualNetwork, Resource, ResourceLoader,
