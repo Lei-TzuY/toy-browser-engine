@@ -412,6 +412,75 @@ impl Browser {
         &self.committed_policies.integrity
     }
 
+    /// Shared active-document Reporting API coordinator for Broker-mediated
+    /// subresource violations.
+    pub fn reporting_coordinator_handle(&self) -> Rc<RefCell<ReportingCoordinator>> {
+        self.reporting_coordinator.clone()
+    }
+
+    fn allocate_reporting_coordinator(
+        &mut self,
+        endpoints: ReportingEndpoints,
+    ) -> Rc<RefCell<ReportingCoordinator>> {
+        let namespace = self.next_reporting_namespace;
+        self.next_reporting_namespace = self.next_reporting_namespace.saturating_add(1);
+        let id_base = REPORTING_FETCH_ID_BASE
+            | namespace.saturating_mul(REPORTING_FETCH_ID_NAMESPACE_SIZE);
+        Rc::new(RefCell::new(ReportingCoordinator::with_id_base(
+            endpoints,
+            ReportingRetryPolicy::default(),
+            id_base,
+        )))
+    }
+
+    fn rotate_reporting_coordinator(&mut self, endpoints: ReportingEndpoints) {
+        let replacement = self.allocate_reporting_coordinator(endpoints);
+        let previous = std::mem::replace(&mut self.reporting_coordinator, replacement);
+        if !previous.borrow().is_idle() {
+            self.retired_reporting_coordinators.push(previous);
+        }
+    }
+
+    /// Process browser-owned report completions, queue due retries and dispatch
+    /// deliveries. Report completions are isolated from page Fetch completions.
+    pub fn pump_reporting(&mut self) {
+        let now_ms = self.clock.now_ms().max(0.0) as u64;
+        let mut unhandled = self.reporting_network.take_reporting_completions();
+
+        for coordinator in self
+            .retired_reporting_coordinators
+            .iter()
+            .chain(std::iter::once(&self.reporting_coordinator))
+        {
+            let (_, remaining, _) = coordinator
+                .borrow_mut()
+                .process_completions(unhandled, now_ms);
+            unhandled = remaining;
+        }
+
+        for coordinator in self
+            .retired_reporting_coordinators
+            .iter()
+            .chain(std::iter::once(&self.reporting_coordinator))
+        {
+            let mut coordinator = coordinator.borrow_mut();
+            coordinator.queue_ready_retries(now_ms, 0, REPORTING_USER_AGENT);
+            coordinator.dispatch(self.network.as_ref());
+        }
+
+        // Completed old-document coordinators can now be released. A
+        // coordinator with an in-flight attempt or delayed retry stays alive.
+        self.retired_reporting_coordinators
+            .retain(|coordinator| !coordinator.borrow().is_idle());
+    }
+
+    /// Renderer-only tabs do not run the shadow Document event loop, so they
+    /// explicitly poll the shared backend before driving Reporting API work.
+    pub fn pump_reporting_with_poll(&mut self) {
+        let _ = self.network.poll();
+        self.pump_reporting();
+    }
+
     /// Whether page content is owned by a confined Renderer rather than the
     /// Broker's shadow Document.
     pub fn is_renderer_only(&self) -> bool {
@@ -914,6 +983,7 @@ impl Browser {
         document.set_network(self.network.clone());
         self.document = document;
         self.document_referrer = document_referrer;
+        self.rotate_reporting_coordinator(committed_policies.reporting_endpoints.clone());
         self.committed_policies = committed_policies;
         self.renderer_source_html = renderer_source_html;
         if self.renderer_source_html.is_some() {
@@ -1077,6 +1147,7 @@ impl Browser {
             self.document
                 .refresh_images_with_committed_referrer(&self.navigation, &referrer);
         }
+        self.pump_reporting();
         report
     }
 
@@ -1122,6 +1193,11 @@ impl Browser {
     /// True while the page has timers, frame callbacks or requests outstanding.
     pub fn has_pending_tasks(&self) -> bool {
         self.document.has_pending_tasks()
+            || !self.reporting_coordinator.borrow().is_idle()
+            || self
+                .retired_reporting_coordinators
+                .iter()
+                .any(|coordinator| !coordinator.borrow().is_idle())
     }
 
     /// The browser-policy network this session fetches through.
