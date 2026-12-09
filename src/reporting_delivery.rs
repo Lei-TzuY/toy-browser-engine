@@ -1,7 +1,7 @@
-//! Reporting API delivery batching for resolved Integrity-Policy violations.
+//! Reporting API delivery batching for resolved browser policy violations.
 //!
 //! The policy/reporting layers intentionally stop short of doing network I/O.
-//! This module provides the next deterministic boundary: reports that have
+//! This module provides the next deterministic boundary: policy reports that have
 //! already been resolved through `Reporting-Endpoints` are grouped by concrete
 //! endpoint and serialized into Reporting API JSON arrays suitable for an HTTP
 //! POST body.
@@ -47,14 +47,27 @@ impl ReportingDeliveryBatch {
             out.push_str(",\"user_agent\":");
             push_json_string(&mut out, user_agent);
             out.push_str(",\"body\":{");
-            out.push_str("\"documentURL\":");
-            push_json_string(&mut out, &report.body.document_url);
-            out.push_str(",\"blockedURL\":");
-            push_json_string(&mut out, &report.body.blocked_url);
-            out.push_str(",\"destination\":");
-            push_json_string(&mut out, &report.body.destination);
-            out.push_str(",\"reportOnly\":");
-            out.push_str(if report.body.report_only { "true" } else { "false" });
+            if report.report_type == "coep" {
+                out.push_str("\"blockedURL\":");
+                push_json_string(&mut out, &report.body.blocked_url);
+                out.push_str(",\"destination\":");
+                push_json_string(&mut out, &report.body.destination);
+                out.push_str(",\"disposition\":");
+                push_json_string(
+                    &mut out,
+                    if report.body.report_only { "reporting" } else { "enforce" },
+                );
+                out.push_str(",\"type\":\"corp\"");
+            } else {
+                out.push_str("\"documentURL\":");
+                push_json_string(&mut out, &report.body.document_url);
+                out.push_str(",\"blockedURL\":");
+                push_json_string(&mut out, &report.body.blocked_url);
+                out.push_str(",\"destination\":");
+                push_json_string(&mut out, &report.body.destination);
+                out.push_str(",\"reportOnly\":");
+                out.push_str(if report.body.report_only { "true" } else { "false" });
+            }
             out.push_str("}}");
         }
         out.push(']');
@@ -162,6 +175,37 @@ mod tests {
         assert!(json.contains("\"blockedURL\":\"https://cdn.test/app.js?x=\\\"quoted\\\"&line=one\\ntwo\""));
         assert!(json.contains("\"reportOnly\":true"));
         assert!(json.ends_with("]"));
+    }
+
+    #[test]
+    fn serializes_coep_reports_with_the_specified_body_shape() {
+        let endpoint_url = Url::parse("https://reports.test/coep").unwrap();
+        let batch = ReportingDeliveryBatch {
+            endpoint_url: endpoint_url.clone(),
+            reports: vec![ResolvedIntegrityViolationReport {
+                endpoint_name: "coep".into(),
+                endpoint_url,
+                report: IntegrityViolationReport {
+                    report_type: "coep",
+                    endpoint: "coep".into(),
+                    body: IntegrityViolationReportBody {
+                        document_url: "https://page.test/".into(),
+                        blocked_url: "https://cdn.test/app.js".into(),
+                        destination: "script".into(),
+                        report_only: true,
+                    },
+                },
+            }],
+        };
+
+        let json = batch.to_json(42, "toy-browser/1");
+        assert!(json.contains("\"type\":\"coep\""));
+        assert!(json.contains("\"blockedURL\":\"https://cdn.test/app.js\""));
+        assert!(json.contains("\"destination\":\"script\""));
+        assert!(json.contains("\"disposition\":\"reporting\""));
+        assert!(json.contains("\"type\":\"corp\""));
+        assert!(!json.contains("documentURL"));
+        assert!(!json.contains("reportOnly"));
     }
 
     #[test]
