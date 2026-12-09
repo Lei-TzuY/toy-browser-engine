@@ -43,12 +43,9 @@ fn http_loopback_trust_requires_a_literal_loopback_ip() {
 
 #[test]
 fn integrity_reports_resolve_only_declared_secure_endpoint_names() {
-    let enforced = IntegrityPolicy::parse(
-        "blocked-destinations=(script), endpoints=(primary missing)",
-    );
-    let report_only = IntegrityPolicy::parse(
-        "blocked-destinations=(script), endpoints=(observe)",
-    );
+    let enforced =
+        IntegrityPolicy::parse("blocked-destinations=(script), endpoints=(primary missing)");
+    let report_only = IntegrityPolicy::parse("blocked-destinations=(script), endpoints=(observe)");
     let decision = evaluate_integrity_policy(
         &enforced,
         &report_only,
@@ -105,9 +102,7 @@ fn invalid_dictionary_cannot_redirect_integrity_reports() {
     );
     assert!(endpoints.is_empty());
 
-    let policy = IntegrityPolicy::parse(
-        "blocked-destinations=(style), endpoints=(primary)",
-    );
+    let policy = IntegrityPolicy::parse("blocked-destinations=(style), endpoints=(primary)");
     let reports = build_integrity_violation_reports(
         &Url::parse("https://example.test/").unwrap(),
         &Url::parse("https://cdn.test/app.css").unwrap(),
