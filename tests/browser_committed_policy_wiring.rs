@@ -39,10 +39,7 @@ impl PolicyLoader {
     }
 
     fn requests(&self) -> Vec<FetchRequest> {
-        self.requests
-            .lock()
-            .expect("request log lock")
-            .clone()
+        self.requests.lock().expect("request log lock").clone()
     }
 }
 
@@ -80,8 +77,7 @@ impl ResourceLoader for PolicyLoader {
 }
 
 fn response(target: &str, mime: &str, body: &[u8], headers: &[(&str, &str)]) -> FetchResponse {
-    let mut response =
-        FetchResponse::synthetic(url(target), 200, Some(mime), body.to_vec());
+    let mut response = FetchResponse::synthetic(url(target), 200, Some(mime), body.to_vec());
     for (name, value) in headers {
         response.headers.append_raw(name, value);
     }
@@ -187,7 +183,10 @@ fn committed_credentialless_coep_omits_cross_origin_cookies_and_set_cookie() {
         CROSS_SITE_SCRIPT,
         "application/javascript",
         b"void 0;",
-        &[("set-cookie", "response-secret=1; Path=/; Secure; SameSite=None")],
+        &[(
+            "set-cookie",
+            "response-secret=1; Path=/; Secure; SameSite=None",
+        )],
     ));
     assert!(browser.cookie_jar().borrow_mut().store_set_cookie(
         "request-secret=1; Path=/; Secure; SameSite=None",
@@ -227,7 +226,10 @@ fn report_only_credentialless_does_not_change_cross_origin_credentials() {
         CROSS_SITE_SCRIPT,
         "application/javascript",
         b"void 0;",
-        &[("set-cookie", "report-only-response=1; Path=/; Secure; SameSite=None")],
+        &[(
+            "set-cookie",
+            "report-only-response=1; Path=/; Secure; SameSite=None",
+        )],
     ));
     assert!(browser.cookie_jar().borrow_mut().store_set_cookie(
         "report-only-request=1; Path=/; Secure; SameSite=None",
@@ -290,7 +292,10 @@ fn integrity_policy_only_blocks_the_configured_destination() {
 #[test]
 fn committed_integrity_policy_report_only_never_blocks_script() {
     let (browser, _) = sandboxed_browser(
-        &[("integrity-policy-report-only", "blocked-destinations=(script)")],
+        &[(
+            "integrity-policy-report-only",
+            "blocked-destinations=(script)",
+        )],
         SAME_ORIGIN_SCRIPT,
     );
 
@@ -316,8 +321,8 @@ fn valid_element_sri_metadata_still_satisfies_enforced_integrity_policy() {
         b"hello",
         &[],
     ));
-    let browser = Browser::open_sandboxed(Box::new(loader), &url(PAGE))
-        .expect("sandboxed document loads");
+    let browser =
+        Browser::open_sandboxed(Box::new(loader), &url(PAGE)).expect("sandboxed document loads");
 
     let result = mediate_with_integrity(
         &browser,
@@ -369,8 +374,8 @@ fn redirect_response_policy_is_not_inherited_by_the_final_document() {
         &[],
     ));
 
-    let mut browser = Browser::open_sandboxed(Box::new(loader), &url(PAGE))
-        .expect("initial document loads");
+    let mut browser =
+        Browser::open_sandboxed(Box::new(loader), &url(PAGE)).expect("initial document loads");
     browser
         .navigate(&url("https://page.test/redirect"))
         .expect("redirect navigation commits");
