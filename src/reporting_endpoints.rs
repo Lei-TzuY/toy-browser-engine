@@ -7,6 +7,7 @@
 //! destination.
 
 use std::collections::HashSet;
+use std::net::IpAddr;
 
 use crate::http_structured_field::{parse_quoted_string, structured_bare_item_len};
 use crate::integrity_policy_reporting::IntegrityViolationReport;
@@ -193,12 +194,18 @@ fn is_potentially_trustworthy(url: &Url) -> bool {
     }
 
     let host = url.host().to_ascii_lowercase();
-    host == "localhost"
-        || host.ends_with(".localhost")
-        || host == "127.0.0.1"
-        || host.starts_with("127.")
-        || host == "::1"
-        || host == "[::1]"
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+
+    // Only literal IP addresses in the loopback range are trustworthy.
+    // A DNS name such as "127.attacker.example" is not an IPv4 loopback
+    // address even though its first label begins with "127.".
+    let ip_host = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(&host);
+    matches!(ip_host.parse::<IpAddr>(), Ok(address) if address.is_loopback())
 }
 
 fn valid_dictionary_key(key: &str) -> bool {
