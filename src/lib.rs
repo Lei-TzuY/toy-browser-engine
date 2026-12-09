@@ -150,8 +150,8 @@ pub use integrity_policy_headers::{
     IntegrityPolicyContainer, INTEGRITY_POLICY_HEADER, INTEGRITY_POLICY_REPORT_ONLY_HEADER,
 };
 pub use integrity_policy_reporting::{
-    build_integrity_violation_reports, IntegrityViolationReport, IntegrityViolationReportBody,
-    INTEGRITY_VIOLATION_REPORT_TYPE,
+    build_coep_violation_reports, build_integrity_violation_reports, IntegrityViolationReport,
+    IntegrityViolationReportBody, COEP_VIOLATION_REPORT_TYPE, INTEGRITY_VIOLATION_REPORT_TYPE,
 };
 pub use integrity_report_queue::IntegrityReportQueue;
 pub use navigation_network::NavigationNetwork;
