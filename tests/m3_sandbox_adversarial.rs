@@ -1630,7 +1630,9 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
         wrong_token_navigation_pool.state(context.tab_id),
         Some(RendererLifecycleState::Crashed { .. })
     ));
-    assert!(wrong_token_navigation_pool.worker_pid(context.tab_id).is_none());
+    assert!(wrong_token_navigation_pool
+        .worker_pid(context.tab_id)
+        .is_none());
 
     let mut wrong_tab_navigation_pool = TabRendererPool::new(probe_bin(), 1);
     wrong_tab_navigation_pool
@@ -1653,7 +1655,9 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
         wrong_tab_navigation_pool.state(context.tab_id),
         Some(RendererLifecycleState::Crashed { .. })
     ));
-    assert!(wrong_tab_navigation_pool.worker_pid(context.tab_id).is_none());
+    assert!(wrong_tab_navigation_pool
+        .worker_pid(context.tab_id)
+        .is_none());
 
     let mut valid_navigation_pool = TabRendererPool::new(probe_bin(), 1);
     valid_navigation_pool
@@ -1705,7 +1709,9 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
         duplicate_navigation_pool.state(context.tab_id),
         Some(RendererLifecycleState::Crashed { .. })
     ));
-    assert!(duplicate_navigation_pool.worker_pid(context.tab_id).is_none());
+    assert!(duplicate_navigation_pool
+        .worker_pid(context.tab_id)
+        .is_none());
 
     let mut no_gesture_navigation_pool = TabRendererPool::new(probe_bin(), 1);
     no_gesture_navigation_pool
@@ -1741,7 +1747,9 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
         no_gesture_navigation_pool.state(context.tab_id),
         Some(RendererLifecycleState::Crashed { .. })
     ));
-    assert!(no_gesture_navigation_pool.worker_pid(context.tab_id).is_none());
+    assert!(no_gesture_navigation_pool
+        .worker_pid(context.tab_id)
+        .is_none());
 
     let mut wrong_token_pool = TabRendererPool::new(probe_bin(), 1);
     wrong_token_pool
