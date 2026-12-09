@@ -21,13 +21,19 @@ use crate::document::{
 use crate::document_referrer::DocumentReferrerContext;
 use crate::document_policy_container::DocumentPolicyContainer;
 use crate::integrity_policy_headers::IntegrityPolicyContainer;
+use crate::reporting_coordinator::ReportingCoordinator;
+use crate::reporting_endpoints::ReportingEndpoints;
+use crate::reporting_retry::ReportingRetryPolicy;
+use crate::reporting_scheduler::{
+    is_reporting_fetch_id, REPORTING_FETCH_ID_BASE, REPORTING_FETCH_ID_NAMESPACE_SIZE,
+};
 use crate::eventloop::{Clock, RealClock};
 use crate::forms::{self, encode_form_entries, Submission, SubmissionMethod};
 use crate::input::{Key, KeyEvent};
 use crate::navigation_network::NavigationNetwork;
 use crate::net::{
-    DefaultNetwork, FetchError, FetchRequest, FetchResponse, HeaderMap, LoadError, Method,
-    NetworkBackend, ResourceLoader, Url,
+    DefaultNetwork, FetchCompletion, FetchError, FetchRequest, FetchResponse, HeaderMap,
+    LoadError, Method, NetworkBackend, ResourceLoader, Url,
 };
 use crate::script::interp::{EventInit, JsValue, StorageRef};
 use crate::script::NodePath;
@@ -37,6 +43,7 @@ use crate::validation;
 /// How long one idle turn of [`Browser::settle_network`] waits on the network
 /// before giving the loop another go.
 const NETWORK_WAIT: Duration = Duration::from_millis(250);
+const REPORTING_USER_AGENT: &str = "toy-browser/1.0";
 
 /// What happened when a click was delivered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +74,7 @@ struct HyperlinkActivation {
 struct CommittedDocumentPolicies {
     coep: DocumentPolicyContainer,
     integrity: IntegrityPolicyContainer,
+    reporting_endpoints: ReportingEndpoints,
 }
 
 impl CommittedDocumentPolicies {
@@ -74,7 +82,59 @@ impl CommittedDocumentPolicies {
         Self {
             coep: DocumentPolicyContainer::from_response_headers(&response.headers),
             integrity: IntegrityPolicyContainer::from_response(response),
+            reporting_endpoints: ReportingEndpoints::from_response(response),
         }
+    }
+}
+
+/// Routes browser-owned Reporting API completions away from the page Fetch
+/// registry. Document::deliver_network_completions deliberately discards
+/// unknown ids, so report ids must be captured before they reach that boundary.
+struct ReportingAwareNetwork {
+    inner: Rc<dyn NetworkBackend>,
+    reporting_completions: RefCell<Vec<FetchCompletion>>,
+}
+
+impl ReportingAwareNetwork {
+    fn new(inner: Rc<dyn NetworkBackend>) -> Self {
+        Self {
+            inner,
+            reporting_completions: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn take_reporting_completions(&self) -> Vec<FetchCompletion> {
+        std::mem::take(&mut *self.reporting_completions.borrow_mut())
+    }
+}
+
+impl NetworkBackend for ReportingAwareNetwork {
+    fn start(&self, id: crate::net::FetchId, request: FetchRequest) {
+        self.inner.start(id, request);
+    }
+
+    fn poll(&self) -> Vec<FetchCompletion> {
+        let mut page_completions = Vec::new();
+        for completion in self.inner.poll() {
+            if is_reporting_fetch_id(completion.id) {
+                self.reporting_completions.borrow_mut().push(completion);
+            } else {
+                page_completions.push(completion);
+            }
+        }
+        page_completions
+    }
+
+    fn cancel(&self, id: crate::net::FetchId) {
+        self.inner.cancel(id);
+    }
+
+    fn is_busy(&self) -> bool {
+        self.inner.is_busy()
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        self.inner.wait(timeout)
     }
 }
 
@@ -87,6 +147,14 @@ pub struct Browser {
     /// shows. `SessionNetwork` applies HSTS before cookie selection so Secure
     /// cookies observe the URL that actually reaches transport.
     network: Rc<dyn NetworkBackend>,
+    /// Retains Reporting API completions that the page Fetch registry must not see.
+    reporting_network: Rc<ReportingAwareNetwork>,
+    /// Active document's endpoint mapping and delivery/retry state.
+    reporting_coordinator: Rc<RefCell<ReportingCoordinator>>,
+    /// Previous documents may still own in-flight reports or delayed retries.
+    retired_reporting_coordinators: Vec<Rc<RefCell<ReportingCoordinator>>>,
+    /// Namespace counter prevents old-document report IDs colliding after navigation.
+    next_reporting_namespace: u64,
     /// Synchronous top-level navigation policy sharing the exact CookieJar,
     /// HSTS cache and clock used by `network`.
     navigation: NavigationNetwork,
