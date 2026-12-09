@@ -1731,15 +1731,7 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
             )
             .expect("non-submit-key form probe should initialize");
         let keydown_error = keydown_pool
-            .dispatch_input_event_with_action(
-                context.tab_id,
-                &context,
-                None,
-                event,
-                64,
-                64,
-                true,
-            )
+            .dispatch_input_event_with_action(context.tab_id, &context, None, event, 64, 64, true)
             .expect_err(&format!("{label} must not authorize form submission"));
         println!("CAT-14 {label} rejected => {keydown_error}");
         assert!(matches!(
