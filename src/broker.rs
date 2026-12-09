@@ -178,12 +178,7 @@ impl BrokerResourceMediator {
             return;
         };
 
-        let mut coordinator = reporting.borrow_mut();
-        for batch in coordinator.resolve_and_batch(&reports) {
-            // Reporting must never change the subresource allow/block result.
-            // A bounded queue can reject excess work without affecting loading.
-            let _ = coordinator.queue_initial_batch(batch, 0, "toy-browser/1.0");
-        }
+        reporting.borrow_mut().enqueue_reports(reports);
     }
 
     /// Evaluate a Renderer's `RequestSubresource` strictly under Broker policy.
