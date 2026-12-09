@@ -914,13 +914,21 @@ impl TabRendererPool {
                 RendererInputEvent::ClickAt { .. }
                     | RendererInputEvent::PointerUp { button: 0, .. }
             );
+        let submission_key_allowed = matches!(
+            &event,
+            RendererInputEvent::KeyDown {
+                key,
+                shift: false,
+                ctrl: false,
+                alt: false,
+            } if key.eq_ignore_ascii_case("Enter") || key == " "
+        );
         let submission_allowed = !is_tick
-            && matches!(
+            && (matches!(
                 &event,
                 RendererInputEvent::ClickAt { .. }
                     | RendererInputEvent::PointerUp { button: 0, .. }
-                    | RendererInputEvent::KeyDown { .. }
-            );
+            ) || submission_key_allowed);
         let allowed_clipboard_operation = match &event {
             RendererInputEvent::KeyDown {
                 key,
@@ -943,15 +951,19 @@ impl TabRendererPool {
             _ => None,
         };
         let mut clipboard_request_seen = false;
-        let clipboard_gesture_token =
-            if allowed_clipboard_operation.is_some() && clipboard.is_some() {
-                let mut token_bytes = [0u8; 16];
-                getrandom::getrandom(&mut token_bytes)
-                    .ok()
-                    .map(|()| u128::from_le_bytes(token_bytes))
-            } else {
-                None
-            };
+        // Mint a new unguessable capability for each eligible input dispatch;
+        // it is never carried over to the next event.
+        let dispatch_gesture_token = if navigation_allowed
+            || submission_allowed
+            || (allowed_clipboard_operation.is_some() && clipboard.is_some())
+        {
+            let mut token_bytes = [0u8; 16];
+            getrandom::getrandom(&mut token_bytes)
+                .ok()
+                .map(|()| u128::from_le_bytes(token_bytes))
+        } else {
+            None
+        };
         let timeout = self.base_timeout;
         let entry = self.renderers.get_mut(&tab_id).unwrap();
         let pid = entry.child.as_ref().map(ConfinedChild::pid).unwrap_or(0);
@@ -963,7 +975,7 @@ impl TabRendererPool {
             width,
             height,
             return_pixels,
-            gesture_token: clipboard_gesture_token,
+            gesture_token: dispatch_gesture_token,
         }) {
             return Err(Self::fail_entry(entry, err));
         }
@@ -998,11 +1010,16 @@ impl TabRendererPool {
                 }
                 Ok(RendererToBroker::NavigationRequest {
                     tab_id: got_tab,
+                    gesture_token: got_token,
                     url,
                     referrerpolicy,
                     rel,
                 }) => {
-                    if !navigation_allowed || got_tab != tab_id || got_tab != ctx.tab_id {
+                    if !navigation_allowed
+                        || Some(got_token) != dispatch_gesture_token
+                        || got_tab != tab_id
+                        || got_tab != ctx.tab_id
+                    {
                         return Err(Self::fail_entry(
                             entry,
                             IpcError::UnauthorizedMessage(0x0016),
@@ -1022,11 +1039,16 @@ impl TabRendererPool {
                 }
                 Ok(RendererToBroker::FormSubmission {
                     tab_id: got_tab,
+                    gesture_token: got_token,
                     method,
                     url,
                     entries,
                 }) => {
-                    if !submission_allowed || got_tab != tab_id || got_tab != ctx.tab_id {
+                    if !submission_allowed
+                        || Some(got_token) != dispatch_gesture_token
+                        || got_tab != tab_id
+                        || got_tab != ctx.tab_id
+                    {
                         return Err(Self::fail_entry(
                             entry,
                             IpcError::UnauthorizedMessage(crate::ipc::MSG_FORM_SUBMISSION),
@@ -1049,7 +1071,7 @@ impl TabRendererPool {
                 }) => {
                     if clipboard_request_seen
                         || allowed_clipboard_operation != Some(operation)
-                        || Some(got_token) != clipboard_gesture_token
+                        || Some(got_token) != dispatch_gesture_token
                         || got_tab != tab_id
                         || got_tab != ctx.tab_id
                     {

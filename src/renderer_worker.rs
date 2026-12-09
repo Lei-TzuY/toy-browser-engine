@@ -444,21 +444,29 @@ impl RendererSession {
                 );
                 if let Some(result) = self.handle_implicit_key_submission(&event) {
                     if let Some(submission) = result {
-                        return self.form_submission(submission);
+                        if let Some(token) = gesture_token {
+                            return self.form_submission(submission, token);
+                        }
                     }
                 } else if let Some(result) = self.handle_keyboard_submitter(&event) {
                     if let Some(submission) = result {
-                        return self.form_submission(submission);
+                        if let Some(token) = gesture_token {
+                            return self.form_submission(submission, token);
+                        }
                     }
                 } else {
                     let (action, prevented) = self.document.key_down_outcome(&event);
                     let requested = self.document.apply_pending_actions();
                     self.document.run_microtask_checkpoint();
                     if let Some(submission) = requested {
-                        return self.form_submission(submission);
+                        if let Some(token) = gesture_token {
+                            return self.form_submission(submission, token);
+                        }
                     }
                     if let crate::document::PageAction::Submit(submission) = action {
-                        return self.form_submission(submission);
+                        if let Some(token) = gesture_token {
+                            return self.form_submission(submission, token);
+                        }
                     }
                     if !prevented {
                         if let Some(request) = self.clipboard_request_for_key(&event, gesture_token)
@@ -523,7 +531,9 @@ impl RendererSession {
                             *shift,
                         );
                     }
-                    if let Some(reply) = self.activate_click_target(&target, *x, *y, *shift) {
+                    if let Some(reply) =
+                        self.activate_click_target(&target, *x, *y, *shift, gesture_token)
+                    {
                         return reply;
                     }
                 }
@@ -730,7 +740,9 @@ impl RendererSession {
                 if !was_dragged && *button == 0 && down_button == Some(*button) {
                     if let (Some(down), Some(up)) = (down_target, target) {
                         if down == up {
-                            if let Some(reply) = self.activate_click_target(&up, *x, *y, *shift) {
+                            if let Some(reply) =
+                                self.activate_click_target(&up, *x, *y, *shift, gesture_token)
+                            {
                                 return reply;
                             }
                         }
@@ -813,11 +825,11 @@ impl RendererSession {
                     }
                 }
             }
-            let requested = self.document.apply_pending_actions();
+            // A clipboard gesture is not a form-submit activation. Consume any
+            // script-requested submission locally instead of forwarding it.
+            let _ = self.document.apply_pending_actions();
             self.document.run_microtask_checkpoint();
-            if let Some(submission) = requested {
-                return self.form_submission(submission);
-            }
+            let _ = self.document.apply_pending_actions();
         }
         self.document.refresh_images(loader);
         self.render(width, height, return_pixels)
@@ -971,13 +983,14 @@ impl RendererSession {
         x: i32,
         y: i32,
         shift: bool,
+        gesture_token: Option<u128>,
     ) -> Option<RendererToBroker> {
         let click_prevented =
             self.dispatch_input_dom_event(target, "click", x, y, 0, 0, shift, true, true);
         let submitted = self.document.apply_pending_actions();
         self.document.run_microtask_checkpoint();
         if let Some(submission) = submitted {
-            return Some(self.form_submission(submission));
+            return Some(self.form_submission(submission, gesture_token?));
         }
         if !click_prevented {
             let submit_context = self.submitter_for_activation(target);
@@ -996,7 +1009,7 @@ impl RendererSession {
                 let requested = self.document.apply_pending_actions();
                 self.document.run_microtask_checkpoint();
                 if let Some(submission) = requested {
-                    return Some(self.form_submission(submission));
+                    return Some(self.form_submission(submission, gesture_token?));
                 }
                 if let crate::document::PageAction::Submit(fallback) = action {
                     let submission = submit_context
@@ -1009,10 +1022,10 @@ impl RendererSession {
                             )
                         })
                         .unwrap_or(fallback);
-                    return Some(self.form_submission(submission));
+                    return Some(self.form_submission(submission, gesture_token?));
                 }
                 if let Some(request) =
-                    renderer_navigation_request(&self.document, self.tab_id, target)
+                    renderer_navigation_request(&self.document, self.tab_id, target, gesture_token?)
                 {
                     return Some(request);
                 }
@@ -1021,9 +1034,14 @@ impl RendererSession {
         None
     }
 
-    fn form_submission(&self, submission: crate::forms::Submission) -> RendererToBroker {
+    fn form_submission(
+        &self,
+        submission: crate::forms::Submission,
+        gesture_token: u128,
+    ) -> RendererToBroker {
         RendererToBroker::FormSubmission {
             tab_id: self.tab_id,
+            gesture_token,
             method: submission.method,
             url: submission.url.to_string(),
             entries: submission.entries,
@@ -1234,6 +1252,7 @@ fn renderer_navigation_request(
     document: &Document,
     tab_id: u64,
     path: &[usize],
+    gesture_token: u128,
 ) -> Option<RendererToBroker> {
     for ancestor in crate::script::dom_api::ancestor_paths(path) {
         let node = crate::script::dom_api::node_at(&document.dom, &ancestor)?;
@@ -1247,6 +1266,7 @@ fn renderer_navigation_request(
         let url = document.resolve(href)?;
         return Some(RendererToBroker::NavigationRequest {
             tab_id,
+            gesture_token,
             url: url.to_string(),
             referrerpolicy: element.get_attr("referrerpolicy").map(str::to_string),
             rel: element.get_attr("rel").map(str::to_string),
@@ -1790,7 +1810,7 @@ mod tests {
             320,
             200,
             true,
-            None,
+            Some(1),
         );
         match response {
             RendererToBroker::NavigationRequest { url, .. } => {
@@ -1829,7 +1849,7 @@ mod tests {
             320,
             200,
             true,
-            None,
+            Some(1),
         );
         match response {
             RendererToBroker::FormSubmission { url, entries, .. } => {
