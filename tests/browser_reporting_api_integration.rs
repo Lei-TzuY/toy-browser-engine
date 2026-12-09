@@ -6,8 +6,8 @@ use browser_engine::broker::{BrokerResourceMediator, TabSecurityContext};
 use browser_engine::eventloop::ManualClock;
 use browser_engine::ipc::{BrokerToRenderer, RendererToBroker};
 use browser_engine::net::{
-    FetchError, FetchRequest, FetchResponse, LoadError, ManualNetwork, Resource,
-    ResourceLoader, Url,
+    FetchError, FetchRequest, FetchResponse, LoadError, ManualNetwork, Resource, ResourceLoader,
+    Url,
 };
 use browser_engine::Browser;
 
@@ -97,13 +97,9 @@ fn browser_with_policies(
 
     let network = Rc::new(ManualNetwork::new());
     let clock = Rc::new(ManualClock::new());
-    let browser = Browser::open_with_network(
-        Box::new(loader),
-        network.clone(),
-        &url(PAGE),
-        clock.clone(),
-    )
-    .expect("Browser commits the top-level response");
+    let browser =
+        Browser::open_with_network(Box::new(loader), network.clone(), &url(PAGE), clock.clone())
+            .expect("Browser commits the top-level response");
     (browser, network, clock)
 }
 
@@ -139,7 +135,11 @@ fn mediate_script(browser: &Browser, request_id: u64) -> BrokerToRenderer {
 
 fn report_body(network: &ManualNetwork) -> String {
     let requests = network.requests();
-    assert_eq!(requests.len(), 1, "one endpoint should receive one coalesced POST");
+    assert_eq!(
+        requests.len(),
+        1,
+        "one endpoint should receive one coalesced POST"
+    );
     assert_eq!(requests[0].method.as_str(), "POST");
     assert_eq!(requests[0].url, url(REPORT_ENDPOINT));
     String::from_utf8(requests[0].body.clone().expect("report POST has a body"))
@@ -168,15 +168,12 @@ fn report_only_coep_and_integrity_violations_are_sent_without_blocking_or_creden
         &url(REPORT_ENDPOINT),
         0,
     ));
-    let mut report_response = FetchResponse::synthetic(
-        url(REPORT_ENDPOINT),
-        204,
-        Some("text/plain"),
-        Vec::new(),
+    let mut report_response =
+        FetchResponse::synthetic(url(REPORT_ENDPOINT), 204, Some("text/plain"), Vec::new());
+    report_response.headers.insert_raw(
+        "set-cookie",
+        "reply-secret=1; Path=/; Secure; SameSite=None",
     );
-    report_response
-        .headers
-        .insert_raw("set-cookie", "reply-secret=1; Path=/; Secure; SameSite=None");
     network.respond(REPORT_ENDPOINT, report_response);
     network.set_auto_complete(true);
 
@@ -280,7 +277,10 @@ fn report_delivery_retries_after_backoff_and_completes_through_reporting_router(
 
     assert_eq!(browser.document_mut().deliver_network_completions(), 0);
     browser.pump_reporting();
-    assert_eq!(browser.reporting_coordinator_handle().borrow().retry_len(), 1);
+    assert_eq!(
+        browser.reporting_coordinator_handle().borrow().retry_len(),
+        1
+    );
 
     network.respond_with(REPORT_ENDPOINT, 204, "text/plain", Vec::new());
     clock.advance_ms(1_000.0);
