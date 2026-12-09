@@ -157,7 +157,7 @@ fn committed_coep_require_corp_blocks_cross_site_no_cors_subresource() {
 
     let result = mediate(&browser, 1, CROSS_SITE_SCRIPT, "script");
     assert!(
-        matches!(result, BrokerToRenderer::SubresourceDenied { reason, .. }
+        matches!(result, BrokerToRenderer::SubresourceDenied { ref reason, .. }
             if reason.contains("CORP/COEP")),
         "enforced COEP must be applied to the committed Broker context: {result:?}"
     );
@@ -267,7 +267,7 @@ fn committed_integrity_policy_blocks_script_without_integrity_metadata() {
 
     let result = mediate(&browser, 3, SAME_ORIGIN_SCRIPT, "script");
     assert!(
-        matches!(result, BrokerToRenderer::SubresourceDenied { reason, .. }
+        matches!(result, BrokerToRenderer::SubresourceDenied { ref reason, .. }
             if reason.contains("Integrity-Policy")),
         "enforced Integrity-Policy must reach the Broker: {result:?}"
     );
