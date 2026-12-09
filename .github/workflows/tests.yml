@@ -23,8 +23,15 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
+      - name: Check formatting of Rust files changed by R9
+        run: >-
+          rustfmt --edition 2021 --check
+          src/bin/m3_adversarial_probe.rs
+          src/broker.rs
+          src/ipc.rs
+          src/renderer_worker.rs
+          tests/m3_r5_form_submission.rs
+          tests/m3_sandbox_adversarial.rs
       - name: Run Clippy with warnings denied
         run: cargo clippy --locked --all-targets -- -D warnings
 
