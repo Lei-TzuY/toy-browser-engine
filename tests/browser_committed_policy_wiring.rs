@@ -410,8 +410,8 @@ fn navigation_replaces_old_document_policy_instead_of_leaking_it_forward() {
         &[],
     ));
 
-    let mut browser = Browser::open_sandboxed(Box::new(loader), &url(PAGE))
-        .expect("initial document loads");
+    let mut browser =
+        Browser::open_sandboxed(Box::new(loader), &url(PAGE)).expect("initial document loads");
     let denied = mediate(&browser, 6, CROSS_SITE_SCRIPT, "script");
     assert!(matches!(denied, BrokerToRenderer::SubresourceDenied { .. }));
 
