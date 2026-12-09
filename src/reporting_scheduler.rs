@@ -11,7 +11,14 @@ use crate::reporting_delivery::ReportingDeliveryBatch;
 use crate::reporting_request::{build_reporting_delivery_request, reporting_delivery_succeeded};
 
 /// Keep browser-owned report ids out of the ordinary page Fetch id range.
-const REPORTING_FETCH_ID_BASE: FetchId = 1 << 63;
+pub const REPORTING_FETCH_ID_BASE: FetchId = 1 << 63;
+/// Reserve 2^32 ids for each committed-document reporting coordinator.
+pub const REPORTING_FETCH_ID_NAMESPACE_SIZE: FetchId = 1 << 32;
+
+/// Reporting requests are recognized by their high-bit id namespace.
+pub const fn is_reporting_fetch_id(id: FetchId) -> bool {
+    id & REPORTING_FETCH_ID_BASE != 0
+}
 
 /// Default maximum number of concurrently pending Reporting API deliveries.
 pub const MAX_IN_FLIGHT_REPORTING_DELIVERIES: usize = 6;
@@ -63,8 +70,17 @@ impl Default for ReportingDeliveryScheduler {
 
 impl ReportingDeliveryScheduler {
     pub fn new() -> Self {
+        Self::with_id_base(REPORTING_FETCH_ID_BASE)
+    }
+
+    /// Create a scheduler in a caller-reserved high-bit namespace.
+    ///
+    /// Browsing sessions use a distinct namespace for each committed document
+    /// so deliveries from a previous page can finish without colliding with
+    /// requests created by the replacement document.
+    pub fn with_id_base(id_base: FetchId) -> Self {
         Self {
-            next_id: REPORTING_FETCH_ID_BASE,
+            next_id: id_base | REPORTING_FETCH_ID_BASE,
             pending: Vec::new(),
             outbox: Vec::new(),
             limit: MAX_IN_FLIGHT_REPORTING_DELIVERIES,
