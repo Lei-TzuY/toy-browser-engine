@@ -13,7 +13,7 @@ use crate::reporting_request::{build_reporting_delivery_request, reporting_deliv
 /// Keep browser-owned report ids out of the ordinary page Fetch id range.
 pub const REPORTING_FETCH_ID_BASE: FetchId = 1 << 63;
 /// Reserve 2^48 ids for each committed-document reporting coordinator.
-pub const REPORTING_FETCH_ID_NAMESPACE_SIZE: FetchId = 1 << 48;
+pub const REPORTING_FETCH_ID_NAMESPACE_SIZE: FetchId = 1 << 32;
 
 /// Reporting requests are recognized by their high-bit id namespace.
 pub const fn is_reporting_fetch_id(id: FetchId) -> bool {
