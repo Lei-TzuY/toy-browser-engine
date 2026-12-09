@@ -274,6 +274,20 @@ fn committed_integrity_policy_blocks_script_without_integrity_metadata() {
 }
 
 #[test]
+fn integrity_policy_only_blocks_the_configured_destination() {
+    let (browser, _) = sandboxed_browser(
+        &[("integrity-policy", "blocked-destinations=(script)")],
+        SAME_ORIGIN_SCRIPT,
+    );
+
+    let result = mediate(&browser, 11, SAME_ORIGIN_SCRIPT, "style");
+    assert!(
+        matches!(result, BrokerToRenderer::SubresourceResponse { .. }),
+        "a script-only Integrity-Policy must not block a style destination: {result:?}"
+    );
+}
+
+#[test]
 fn committed_integrity_policy_report_only_never_blocks_script() {
     let (browser, _) = sandboxed_browser(
         &[("integrity-policy-report-only", "blocked-destinations=(script)")],
