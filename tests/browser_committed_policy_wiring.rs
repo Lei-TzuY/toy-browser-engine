@@ -218,6 +218,47 @@ fn committed_credentialless_coep_omits_cross_origin_cookies_and_set_cookie() {
 }
 
 #[test]
+fn report_only_credentialless_does_not_change_cross_origin_credentials() {
+    let (browser, loader) = sandboxed_browser(
+        &[("Cross-Origin-Embedder-Policy-Report-Only", "credentialless")],
+        CROSS_SITE_SCRIPT,
+    );
+    loader.insert(response(
+        CROSS_SITE_SCRIPT,
+        "application/javascript",
+        b"void 0;",
+        &[("set-cookie", "report-only-response=1; Path=/; Secure; SameSite=None")],
+    ));
+    assert!(browser.cookie_jar().borrow_mut().store_set_cookie(
+        "report-only-request=1; Path=/; Secure; SameSite=None",
+        &url("https://cdn.test/"),
+        0,
+    ));
+
+    let result = mediate(&browser, 10, CROSS_SITE_SCRIPT, "script");
+    assert!(
+        matches!(result, BrokerToRenderer::SubresourceResponse { .. }),
+        "report-only COEP must not block the response: {result:?}"
+    );
+
+    let requests = loader.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].headers.get("cookie").as_deref(),
+        Some("report-only-request=1"),
+        "report-only credentialless must not alter the enforced credentials mode"
+    );
+    let visible = browser
+        .cookie_jar()
+        .borrow()
+        .get_document_cookie(&url("https://cdn.test/"), 0);
+    assert!(
+        visible.contains("report-only-response=1"),
+        "report-only credentialless must not suppress Set-Cookie processing: {visible}"
+    );
+}
+
+#[test]
 fn committed_integrity_policy_blocks_script_without_integrity_metadata() {
     let (browser, _) = sandboxed_browser(
         &[("integrity-policy", "blocked-destinations=(script)")],
