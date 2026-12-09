@@ -1235,11 +1235,12 @@ impl Browser {
         &self.network
     }
 
-    /// Turn the loop until nothing is outstanding, at the current time.
+    /// Drain page Fetch work and currently-dispatchable Reporting API deliveries.
     ///
     /// A request needs one turn to be sent and another to be collected, and
     /// its reactions may start more work, so a caller that just wants the
     /// network to settle would otherwise have to guess how many ticks to run.
+    /// Future backoff retries remain scheduled for the normal event loop.
     ///
     /// When a turn finds nothing to do but something is still in flight, this
     /// blocks on the network rather than spinning — the same thing an idle
@@ -1250,7 +1251,7 @@ impl Browser {
         self.pump_reporting();
         let mut combined = LoopReport::default();
         for _ in 0..limit {
-            if !self.document.has_pending_network() {
+            if !self.document.has_pending_network() && !self.has_pending_reporting_transport() {
                 break;
             }
             let report = self.tick();
@@ -1260,7 +1261,9 @@ impl Browser {
             combined.network_completions += report.network_completions;
             combined.requests_sent += report.requests_sent;
 
-            if idle && self.document.has_pending_network() {
+            if idle
+                && (self.document.has_pending_network() || self.has_pending_reporting_transport())
+            {
                 // Nothing to run and an answer still owed: wait for it. A wait
                 // that times out only means "not yet" — a slow connection can
                 // take several. It is a backend with no work in progress that
@@ -1272,6 +1275,16 @@ impl Browser {
             }
         }
         combined
+    }
+
+    fn has_pending_reporting_transport(&self) -> bool {
+        self.retired_reporting_coordinators
+            .iter()
+            .chain(std::iter::once(&self.reporting_coordinator))
+            .any(|coordinator| {
+                let coordinator = coordinator.borrow();
+                coordinator.has_pending_reports() || coordinator.in_flight_len() > 0
+            })
     }
 
     // ── Keyboard ──────────────────────────────────────────────────────────
