@@ -175,7 +175,7 @@ pub use reporting_request::{
 pub use reporting_retry::{
     ReportingRetryDecision, ReportingRetryEntry, ReportingRetryPolicy, ReportingRetryQueue,
     DEFAULT_REPORTING_MAX_ATTEMPTS, DEFAULT_REPORTING_RETRY_INITIAL_DELAY_MS,
-    DEFAULT_REPORTING_RETRY_MAX_DELAY_MS,
+    DEFAULT_REPORTING_RETRY_MAX_DELAY_MS, MAX_REPORTING_RETRY_REPORTS,
 };
 pub use reporting_runtime::{ReportingDeliveryRuntime, ReportingRuntimeCompletion};
 pub use reporting_scheduler::{
