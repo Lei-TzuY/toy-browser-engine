@@ -16,6 +16,10 @@ use crate::reporting_retry::ReportingRetryPolicy;
 use crate::reporting_runtime::{ReportingDeliveryRuntime, ReportingRuntimeCompletion};
 use crate::reporting_scheduler::ReportingDeliveryOutcome;
 
+/// Bound the pre-dispatch report queue so a hostile page cannot grow it
+/// without limit by triggering policy violations faster than transport drains.
+pub const MAX_PENDING_POLICY_REPORTS: usize = 256;
+
 /// End-to-end Reporting API state for one committed endpoint mapping.
 ///
 /// The coordinator keeps endpoint-removal state synchronized with terminal
@@ -101,8 +105,16 @@ impl ReportingCoordinator {
     pub fn enqueue_reports(
         &mut self,
         reports: impl IntoIterator<Item = IntegrityViolationReport>,
-    ) {
-        self.pending_reports.extend(reports);
+    ) -> usize {
+        let mut accepted = 0;
+        for report in reports {
+            if self.pending_reports.len() >= MAX_PENDING_POLICY_REPORTS {
+                break;
+            }
+            self.pending_reports.push(report);
+            accepted += 1;
+        }
+        accepted
     }
 
     pub fn has_pending_reports(&self) -> bool {
