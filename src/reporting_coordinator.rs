@@ -29,9 +29,25 @@ pub struct ReportingCoordinator {
 
 impl ReportingCoordinator {
     pub fn new(endpoints: ReportingEndpoints, retry_policy: ReportingRetryPolicy) -> Self {
+        Self::with_id_base(
+            endpoints,
+            retry_policy,
+            crate::reporting_scheduler::REPORTING_FETCH_ID_BASE,
+        )
+    }
+
+    /// Create a coordinator with a caller-reserved Reporting API id namespace.
+    ///
+    /// A Browser session allocates one namespace per committed document so
+    /// previous-document deliveries and retries can safely outlive navigation.
+    pub fn with_id_base(
+        endpoints: ReportingEndpoints,
+        retry_policy: ReportingRetryPolicy,
+        id_base: FetchId,
+    ) -> Self {
         Self {
             endpoints: ReportingEndpointState::new(endpoints),
-            runtime: ReportingDeliveryRuntime::new(retry_policy),
+            runtime: ReportingDeliveryRuntime::with_id_base(retry_policy, id_base),
         }
     }
 
