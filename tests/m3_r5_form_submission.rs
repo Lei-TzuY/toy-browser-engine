@@ -552,7 +552,6 @@ fn enter_on_submit_button_runs_validation_and_returns_submitter_data() {
     }
 }
 
-
 #[test]
 fn unmodified_space_on_submit_button_uses_the_broker_submission_path() {
     let html = concat!(
