@@ -31,7 +31,6 @@ use crate::integrity_policy_headers::IntegrityPolicyContainer;
 use crate::integrity_policy_reporting::{
     build_coep_violation_reports, build_integrity_violation_reports, IntegrityViolationReport,
 };
-use crate::reporting_coordinator::ReportingCoordinator;
 use crate::ipc::{
     checked_rgba_len, BrokerToRenderer, ClipboardOperation, IpcError, RendererInputEvent,
     RendererToBroker, MAX_IPC_CLIPBOARD_TEXT_BYTES, MAX_IPC_SUBRESOURCE_BYTES,
@@ -39,6 +38,7 @@ use crate::ipc::{
 use crate::net::scope::Requester;
 use crate::net::{FetchRequest, FetchResponse, HeaderMap, Method, Origin, ResourceLoader, Url};
 use crate::redirect_policy::RedirectPlanner;
+use crate::reporting_coordinator::ReportingCoordinator;
 use crate::sandbox::{ConfinedChild, ConfinementConfig, ConfinementReport};
 use crate::subresource_cors::validate_subresource_cors_response_with_origin;
 use crate::subresource_integrity_policy::{
@@ -165,10 +165,7 @@ impl BrokerResourceMediator {
     }
 
     /// Attach the active committed-document Reporting API coordinator.
-    pub fn with_reporting(
-        mut self,
-        reporting: Rc<RefCell<ReportingCoordinator>>,
-    ) -> Self {
+    pub fn with_reporting(mut self, reporting: Rc<RefCell<ReportingCoordinator>>) -> Self {
         self.reporting = Some(reporting);
         self
     }
@@ -779,9 +776,7 @@ impl TabRendererPool {
         };
 
         if !report.satisfies_required_isolation() {
-            let reason = format!(
-                "required OS isolation policy was not established: {report:?}"
-            );
+            let reason = format!("required OS isolation policy was not established: {report:?}");
             child.terminate_now();
             self.renderers.insert(
                 tab_id,
@@ -1065,18 +1060,17 @@ impl TabRendererPool {
         let mut clipboard_request_seen = false;
         // Mint a new unguessable capability for each eligible input dispatch;
         // it is never carried over to the next event.
-        let dispatch_gesture_token =
-            if navigation_allowed
-                || submission_allowed
-                || (allowed_clipboard_operation.is_some() && clipboard.is_some())
-            {
-                let mut token_bytes = [0u8; 16];
-                getrandom::getrandom(&mut token_bytes)
-                    .ok()
-                    .map(|()| u128::from_le_bytes(token_bytes))
-            } else {
-                None
-            };
+        let dispatch_gesture_token = if navigation_allowed
+            || submission_allowed
+            || (allowed_clipboard_operation.is_some() && clipboard.is_some())
+        {
+            let mut token_bytes = [0u8; 16];
+            getrandom::getrandom(&mut token_bytes)
+                .ok()
+                .map(|()| u128::from_le_bytes(token_bytes))
+        } else {
+            None
+        };
         let timeout = self.base_timeout;
         let entry = self.renderers.get_mut(&tab_id).unwrap();
         let pid = entry.child.as_ref().map(ConfinedChild::pid).unwrap_or(0);
