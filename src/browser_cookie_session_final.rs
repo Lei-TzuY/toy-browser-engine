@@ -1247,6 +1247,7 @@ impl Browser {
     /// sleep to be waited for. `limit` bounds the number of turns, so a page
     /// that fetches in a loop cannot hang a driver.
     pub fn settle_network(&mut self, limit: usize) -> LoopReport {
+        self.pump_reporting();
         let mut combined = LoopReport::default();
         for _ in 0..limit {
             if !self.document.has_pending_network() {
