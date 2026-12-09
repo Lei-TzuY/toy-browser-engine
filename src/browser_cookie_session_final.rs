@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::async_nav::{conservative_same_site_url, AsyncNavOutcome, AsyncNavigationState};
-use crate::cookie_network::CookieJarRef;
+use crate::cookie_network::{
+    policy_registry_for_jar, CookieJarRef, CookiePolicyRegistry, CookieRequestPolicy,
+};
 use crate::cookie_same_site::SameSiteRequestContext;
 use crate::document::{
     committed_referrer_context_from_response, Document, LoopReport, PageAction, PointerState,
@@ -26,8 +28,14 @@ use crate::input::{Key, KeyEvent};
 use crate::integrity_policy_headers::IntegrityPolicyContainer;
 use crate::navigation_network::NavigationNetwork;
 use crate::net::{
-    DefaultNetwork, FetchError, FetchRequest, FetchResponse, HeaderMap, LoadError, Method,
-    NetworkBackend, ResourceLoader, Url,
+    DefaultNetwork, FetchCompletion, FetchError, FetchRequest, FetchResponse, HeaderMap, LoadError,
+    Method, NetworkBackend, ResourceLoader, Url,
+};
+use crate::reporting_coordinator::ReportingCoordinator;
+use crate::reporting_endpoints::ReportingEndpoints;
+use crate::reporting_retry::ReportingRetryPolicy;
+use crate::reporting_scheduler::{
+    is_reporting_fetch_id, REPORTING_FETCH_ID_BASE, REPORTING_FETCH_ID_NAMESPACE_SIZE,
 };
 use crate::script::interp::{EventInit, JsValue, StorageRef};
 use crate::script::NodePath;
@@ -37,6 +45,7 @@ use crate::validation;
 /// How long one idle turn of [`Browser::settle_network`] waits on the network
 /// before giving the loop another go.
 const NETWORK_WAIT: Duration = Duration::from_millis(250);
+const REPORTING_USER_AGENT: &str = "toy-browser/1.0";
 
 /// What happened when a click was delivered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +76,7 @@ struct HyperlinkActivation {
 struct CommittedDocumentPolicies {
     coep: DocumentPolicyContainer,
     integrity: IntegrityPolicyContainer,
+    reporting_endpoints: ReportingEndpoints,
 }
 
 impl CommittedDocumentPolicies {
@@ -74,7 +84,72 @@ impl CommittedDocumentPolicies {
         Self {
             coep: DocumentPolicyContainer::from_response_headers(&response.headers),
             integrity: IntegrityPolicyContainer::from_response(response),
+            reporting_endpoints: ReportingEndpoints::from_response(response),
         }
+    }
+}
+
+/// Routes browser-owned Reporting API completions away from the page Fetch
+/// registry. Document::deliver_network_completions deliberately discards
+/// unknown ids, so report ids must be captured before they reach that boundary.
+struct ReportingAwareNetwork {
+    inner: Rc<dyn NetworkBackend>,
+    cookie_policy_registry: Option<CookiePolicyRegistry>,
+    reporting_completions: RefCell<Vec<FetchCompletion>>,
+}
+
+impl ReportingAwareNetwork {
+    fn new(
+        inner: Rc<dyn NetworkBackend>,
+        cookie_policy_registry: Option<CookiePolicyRegistry>,
+    ) -> Self {
+        Self {
+            inner,
+            cookie_policy_registry,
+            reporting_completions: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn take_reporting_completions(&self) -> Vec<FetchCompletion> {
+        std::mem::take(&mut *self.reporting_completions.borrow_mut())
+    }
+}
+
+impl NetworkBackend for ReportingAwareNetwork {
+    fn start(&self, id: crate::net::FetchId, request: FetchRequest) {
+        if is_reporting_fetch_id(id) {
+            if let Some(registry) = &self.cookie_policy_registry {
+                registry.set(
+                    id,
+                    CookieRequestPolicy::omit(SameSiteRequestContext::same_site(request.method)),
+                );
+            }
+        }
+        self.inner.start(id, request);
+    }
+
+    fn poll(&self) -> Vec<FetchCompletion> {
+        let mut page_completions = Vec::new();
+        for completion in self.inner.poll() {
+            if is_reporting_fetch_id(completion.id) {
+                self.reporting_completions.borrow_mut().push(completion);
+            } else {
+                page_completions.push(completion);
+            }
+        }
+        page_completions
+    }
+
+    fn cancel(&self, id: crate::net::FetchId) {
+        self.inner.cancel(id);
+    }
+
+    fn is_busy(&self) -> bool {
+        self.inner.is_busy()
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        self.inner.wait(timeout)
     }
 }
 
@@ -87,6 +162,14 @@ pub struct Browser {
     /// shows. `SessionNetwork` applies HSTS before cookie selection so Secure
     /// cookies observe the URL that actually reaches transport.
     network: Rc<dyn NetworkBackend>,
+    /// Retains Reporting API completions that the page Fetch registry must not see.
+    reporting_network: Rc<ReportingAwareNetwork>,
+    /// Active document's endpoint mapping and delivery/retry state.
+    reporting_coordinator: Rc<RefCell<ReportingCoordinator>>,
+    /// Previous documents may still own in-flight reports or delayed retries.
+    retired_reporting_coordinators: Vec<Rc<RefCell<ReportingCoordinator>>>,
+    /// Namespace counter prevents old-document report IDs colliding after navigation.
+    next_reporting_namespace: u64,
     /// Synchronous top-level navigation policy sharing the exact CookieJar,
     /// HSTS cache and clock used by `network`.
     navigation: NavigationNetwork,
@@ -255,7 +338,18 @@ impl Browser {
             .or_insert_with(|| Rc::new(RefCell::new(Vec::new())))
             .clone();
 
-        let network: Rc<dyn NetworkBackend> = Rc::new(session_network);
+        let cookie_policy_registry = policy_registry_for_jar(&cookie_jar);
+        let session_network: Rc<dyn NetworkBackend> = Rc::new(session_network);
+        let reporting_network = Rc::new(ReportingAwareNetwork::new(
+            session_network,
+            cookie_policy_registry,
+        ));
+        let network: Rc<dyn NetworkBackend> = reporting_network.clone();
+        let reporting_coordinator = Rc::new(RefCell::new(ReportingCoordinator::with_id_base(
+            committed_policies.reporting_endpoints.clone(),
+            ReportingRetryPolicy::default(),
+            REPORTING_FETCH_ID_BASE,
+        )));
         let renderer_source_html =
             renderer_only.then(|| String::from_utf8_lossy(&initial.body).into_owned());
         let mut document = if renderer_only {
@@ -283,6 +377,10 @@ impl Browser {
         Ok(Browser {
             loader,
             network,
+            reporting_network,
+            reporting_coordinator,
+            retired_reporting_coordinators: Vec::new(),
+            next_reporting_namespace: 1,
             navigation,
             cookie_jar,
             history: vec![document.url.clone()],
@@ -331,6 +429,75 @@ impl Browser {
     /// Integrity-Policy state parsed from the final response that committed this document.
     pub fn integrity_policy_container(&self) -> &IntegrityPolicyContainer {
         &self.committed_policies.integrity
+    }
+
+    /// Shared active-document Reporting API coordinator for Broker-mediated
+    /// subresource violations.
+    pub fn reporting_coordinator_handle(&self) -> Rc<RefCell<ReportingCoordinator>> {
+        self.reporting_coordinator.clone()
+    }
+
+    fn allocate_reporting_coordinator(
+        &mut self,
+        endpoints: ReportingEndpoints,
+    ) -> Rc<RefCell<ReportingCoordinator>> {
+        let namespace = self.next_reporting_namespace;
+        self.next_reporting_namespace = self.next_reporting_namespace.saturating_add(1);
+        let id_base = REPORTING_FETCH_ID_BASE
+            | namespace.saturating_mul(REPORTING_FETCH_ID_NAMESPACE_SIZE);
+        Rc::new(RefCell::new(ReportingCoordinator::with_id_base(
+            endpoints,
+            ReportingRetryPolicy::default(),
+            id_base,
+        )))
+    }
+
+    fn rotate_reporting_coordinator(&mut self, endpoints: ReportingEndpoints) {
+        let replacement = self.allocate_reporting_coordinator(endpoints);
+        let previous = std::mem::replace(&mut self.reporting_coordinator, replacement);
+        if !previous.borrow().is_idle() {
+            self.retired_reporting_coordinators.push(previous);
+        }
+    }
+
+    /// Process browser-owned report completions, queue due retries and dispatch
+    /// deliveries. Report completions are isolated from page Fetch completions.
+    pub fn pump_reporting(&mut self) {
+        let now_ms = self.clock.now_ms().max(0.0) as u64;
+        let mut unhandled = self.reporting_network.take_reporting_completions();
+
+        for coordinator in self
+            .retired_reporting_coordinators
+            .iter()
+            .chain(std::iter::once(&self.reporting_coordinator))
+        {
+            let (_, remaining, _) = coordinator
+                .borrow_mut()
+                .process_completions(unhandled, now_ms);
+            unhandled = remaining;
+        }
+
+        for coordinator in self
+            .retired_reporting_coordinators
+            .iter()
+            .chain(std::iter::once(&self.reporting_coordinator))
+        {
+            let mut coordinator = coordinator.borrow_mut();
+            coordinator.queue_ready_retries(now_ms, 0, REPORTING_USER_AGENT);
+            coordinator.dispatch(self.network.as_ref());
+        }
+
+        // Completed old-document coordinators can now be released. A
+        // coordinator with an in-flight attempt or delayed retry stays alive.
+        self.retired_reporting_coordinators
+            .retain(|coordinator| !coordinator.borrow().is_idle());
+    }
+
+    /// Renderer-only tabs do not run the shadow Document event loop, so they
+    /// explicitly poll the shared backend before driving Reporting API work.
+    pub fn pump_reporting_with_poll(&mut self) {
+        let _ = self.network.poll();
+        self.pump_reporting();
     }
 
     /// Whether page content is owned by a confined Renderer rather than the
@@ -820,6 +987,7 @@ impl Browser {
         document.set_network(self.network.clone());
         self.document = document;
         self.document_referrer = document_referrer;
+        self.rotate_reporting_coordinator(committed_policies.reporting_endpoints.clone());
         self.committed_policies = committed_policies;
         self.renderer_source_html = renderer_source_html;
         if self.renderer_source_html.is_some() {
@@ -983,6 +1151,7 @@ impl Browser {
             self.document
                 .refresh_images_with_committed_referrer(&self.navigation, &referrer);
         }
+        self.pump_reporting();
         report
     }
 
@@ -1028,6 +1197,11 @@ impl Browser {
     /// True while the page has timers, frame callbacks or requests outstanding.
     pub fn has_pending_tasks(&self) -> bool {
         self.document.has_pending_tasks()
+            || !self.reporting_coordinator.borrow().is_idle()
+            || self
+                .retired_reporting_coordinators
+                .iter()
+                .any(|coordinator| !coordinator.borrow().is_idle())
     }
 
     /// The browser-policy network this session fetches through.
