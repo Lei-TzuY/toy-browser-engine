@@ -483,6 +483,7 @@ impl Browser {
             .chain(std::iter::once(&self.reporting_coordinator))
         {
             let mut coordinator = coordinator.borrow_mut();
+            coordinator.flush_pending_reports(0, REPORTING_USER_AGENT);
             coordinator.queue_ready_retries(now_ms, 0, REPORTING_USER_AGENT);
             coordinator.dispatch(self.network.as_ref());
         }
