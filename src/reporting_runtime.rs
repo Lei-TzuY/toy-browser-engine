@@ -10,9 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::net::{FetchCompletion, FetchError, FetchId, NetworkBackend, Url};
 use crate::reporting_delivery::ReportingDeliveryBatch;
-use crate::reporting_retry::{
-    ReportingRetryDecision, ReportingRetryPolicy, ReportingRetryQueue,
-};
+use crate::reporting_retry::{ReportingRetryDecision, ReportingRetryPolicy, ReportingRetryQueue};
 use crate::reporting_scheduler::{ReportingDeliveryOutcome, ReportingDeliveryScheduler};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,9 +59,13 @@ fn parse_http_date_unix_ms(value: &str, now_unix_ms: u64) -> Option<u64> {
 fn parse_imf_fixdate_unix_ms(value: &str) -> Option<u64> {
     // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
     let bytes = value.as_bytes();
-    if bytes.len() != 29 || &bytes[3..5] != b", " || &bytes[7..8] != b" "
-        || &bytes[11..12] != b" " || &bytes[16..17] != b" "
-        || &bytes[19..20] != b":" || &bytes[22..23] != b":"
+    if bytes.len() != 29
+        || &bytes[3..5] != b", "
+        || &bytes[7..8] != b" "
+        || &bytes[11..12] != b" "
+        || &bytes[16..17] != b" "
+        || &bytes[19..20] != b":"
+        || &bytes[22..23] != b":"
         || &bytes[25..29] != b" GMT"
     {
         return None;
@@ -89,9 +91,13 @@ fn parse_rfc850_date_unix_ms(value: &str, now_unix_ms: u64) -> Option<u64> {
         return None;
     }
     let rest = value.get(comma + 1..)?;
-    if rest.len() != 23 || !rest.starts_with(' ') || &rest[3..4] != "-"
-        || &rest[7..8] != "-" || &rest[10..11] != " "
-        || &rest[13..14] != ":" || &rest[16..17] != ":"
+    if rest.len() != 23
+        || !rest.starts_with(' ')
+        || &rest[3..4] != "-"
+        || &rest[7..8] != "-"
+        || &rest[10..11] != " "
+        || &rest[13..14] != ":"
+        || &rest[16..17] != ":"
         || &rest[19..23] != " GMT"
     {
         return None;
@@ -114,9 +120,13 @@ fn parse_rfc850_date_unix_ms(value: &str, now_unix_ms: u64) -> Option<u64> {
 fn parse_asctime_date_unix_ms(value: &str) -> Option<u64> {
     // asctime: Sun Nov  6 08:49:37 1994
     let bytes = value.as_bytes();
-    if bytes.len() != 24 || &bytes[3..4] != b" " || &bytes[7..8] != b" "
-        || &bytes[10..11] != b" " || &bytes[13..14] != b":"
-        || &bytes[16..17] != b":" || &bytes[19..20] != b" "
+    if bytes.len() != 24
+        || &bytes[3..4] != b" "
+        || &bytes[7..8] != b" "
+        || &bytes[10..11] != b" "
+        || &bytes[13..14] != b":"
+        || &bytes[16..17] != b":"
+        || &bytes[19..20] != b" "
     {
         return None;
     }
@@ -301,7 +311,8 @@ impl ReportingDeliveryRuntime {
         user_agent: &str,
     ) -> Result<FetchId, FetchError> {
         let id = self.scheduler.queue(batch, age_ms, user_agent)?;
-        self.attempts.insert(id, ReportingAttemptState { attempt: 1, age_ms });
+        self.attempts
+            .insert(id, ReportingAttemptState { attempt: 1, age_ms });
         Ok(id)
     }
 
@@ -384,15 +395,15 @@ impl ReportingDeliveryRuntime {
             });
             let retry = match &outcome {
                 ReportingDeliveryOutcome::Delivered { .. } => None,
-                ReportingDeliveryOutcome::Retryable { batch, .. } => Some(
-                    self.retries.schedule_failure_with_age_and_minimum_delay(
+                ReportingDeliveryOutcome::Retryable { batch, .. } => {
+                    Some(self.retries.schedule_failure_with_age_and_minimum_delay(
                         batch.clone(),
                         state.attempt,
                         now_ms,
                         state.age_ms,
                         retry_after_by_id.get(&id).copied().unwrap_or(0),
-                    ),
-                ),
+                    ))
+                }
             };
             completed.push(ReportingRuntimeCompletion {
                 attempt: state.attempt,
@@ -408,7 +419,9 @@ impl ReportingDeliveryRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::integrity_policy_reporting::{IntegrityViolationReport, IntegrityViolationReportBody};
+    use crate::integrity_policy_reporting::{
+        IntegrityViolationReport, IntegrityViolationReportBody,
+    };
     use crate::net::{FetchResponse, ManualNetwork};
     use crate::reporting_endpoints::ResolvedIntegrityViolationReport;
     use crate::reporting_scheduler::ReportingDeliveryFailure;
@@ -437,7 +450,12 @@ mod tests {
     #[test]
     fn failed_delivery_reenters_scheduler_after_backoff() {
         let network = ManualNetwork::new();
-        network.respond_with("https://reports.test/collect", 503, "text/plain", Vec::new());
+        network.respond_with(
+            "https://reports.test/collect",
+            503,
+            "text/plain",
+            Vec::new(),
+        );
         network.set_auto_complete(true);
 
         let mut runtime = ReportingDeliveryRuntime::new(ReportingRetryPolicy::new(100, 1000, 3));
@@ -476,22 +494,43 @@ mod tests {
     #[test]
     fn retry_after_http_date_parser_accepts_all_http_date_forms() {
         let base = parse_imf_fixdate_unix_ms("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
-        assert_eq!(retry_after_delay_ms("Sun, 06 Nov 1994 08:49:40 GMT", base), Some(3_000));
-        assert_eq!(retry_after_delay_ms("Sunday, 06-Nov-94 08:49:40 GMT", base), Some(3_000));
-        assert_eq!(retry_after_delay_ms("Sun Nov  6 08:49:40 1994", base), Some(3_000));
-        assert_eq!(retry_after_delay_ms("Sun, 06 Nov 1994 08:49:30 GMT", base), Some(0));
-        assert_eq!(retry_after_delay_ms("Sun, 31 Feb 1994 08:49:40 GMT", base), None);
+        assert_eq!(
+            retry_after_delay_ms("Sun, 06 Nov 1994 08:49:40 GMT", base),
+            Some(3_000)
+        );
+        assert_eq!(
+            retry_after_delay_ms("Sunday, 06-Nov-94 08:49:40 GMT", base),
+            Some(3_000)
+        );
+        assert_eq!(
+            retry_after_delay_ms("Sun Nov  6 08:49:40 1994", base),
+            Some(3_000)
+        );
+        assert_eq!(
+            retry_after_delay_ms("Sun, 06 Nov 1994 08:49:30 GMT", base),
+            Some(0)
+        );
+        assert_eq!(
+            retry_after_delay_ms("Sun, 31 Feb 1994 08:49:40 GMT", base),
+            None
+        );
     }
 
     #[test]
     fn rfc850_two_digit_year_uses_fifty_year_rule() {
         let now = parse_imf_fixdate_unix_ms("Thu, 01 Jan 1970 00:00:00 GMT").unwrap();
         let expected = parse_imf_fixdate_unix_ms("Sun, 06 Nov 1994 08:49:40 GMT").unwrap();
-        assert_eq!(parse_rfc850_date_unix_ms("Sunday, 06-Nov-94 08:49:40 GMT", now), Some(expected));
+        assert_eq!(
+            parse_rfc850_date_unix_ms("Sunday, 06-Nov-94 08:49:40 GMT", now),
+            Some(expected)
+        );
 
         let now = parse_imf_fixdate_unix_ms("Mon, 01 Jan 2091 00:00:00 GMT").unwrap();
         let expected = parse_imf_fixdate_unix_ms("Sat, 06 Nov 2094 08:49:40 GMT").unwrap();
-        assert_eq!(parse_rfc850_date_unix_ms("Sunday, 06-Nov-94 08:49:40 GMT", now), Some(expected));
+        assert_eq!(
+            parse_rfc850_date_unix_ms("Sunday, 06-Nov-94 08:49:40 GMT", now),
+            Some(expected)
+        );
     }
 
     #[test]
