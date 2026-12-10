@@ -14,6 +14,7 @@ use browser_engine::Browser;
 const PAGE: &str = "https://page.test/index.html";
 const CROSS_SITE_SCRIPT: &str = "https://cdn.test/app.js";
 const REPORT_ENDPOINT: &str = "https://reports.test/collect";
+const SAME_ORIGIN_ENDPOINT: &str = "https://page.test/collect";
 
 fn url(value: &str) -> Url {
     Url::parse(value).expect("valid URL")
@@ -97,9 +98,13 @@ fn browser_with_policies(
 
     let network = Rc::new(ManualNetwork::new());
     let clock = Rc::new(ManualClock::new());
-    let browser =
-        Browser::open_with_network(Box::new(loader), network.clone(), &url(PAGE), clock.clone())
-            .expect("Browser commits the top-level response");
+    let browser = Browser::open_with_single_hop_network(
+        Box::new(loader),
+        network.clone(),
+        &url(PAGE),
+        clock.clone(),
+    )
+    .expect("Browser commits the top-level response");
     (browser, network, clock)
 }
 
@@ -164,15 +169,26 @@ fn mediate_script(browser: &Browser, request_id: u64) -> BrokerToRenderer {
 
 fn report_body(network: &ManualNetwork) -> String {
     let requests = network.requests();
+    let posts: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .collect();
     assert_eq!(
-        requests.len(),
+        posts.len(),
         1,
         "one endpoint should receive one coalesced POST"
     );
-    assert_eq!(requests[0].method.as_str(), "POST");
-    assert_eq!(requests[0].url, url(REPORT_ENDPOINT));
-    String::from_utf8(requests[0].body.clone().expect("report POST has a body"))
+    assert_eq!(posts[0].url, url(REPORT_ENDPOINT));
+    String::from_utf8(posts[0].body.clone().expect("report POST has a body"))
         .expect("report body is UTF-8")
+}
+
+fn cors_report_response(target: &str, status: u16) -> FetchResponse {
+    let mut response = FetchResponse::synthetic(url(target), status, Some("text/plain"), Vec::new());
+    response.headers.insert_raw("access-control-allow-origin", "*");
+    response.headers.insert_raw("access-control-allow-methods", "POST");
+    response.headers.insert_raw("access-control-allow-headers", "content-type");
+    response
 }
 
 #[test]
@@ -197,8 +213,7 @@ fn report_only_coep_and_integrity_violations_are_sent_without_blocking_or_creden
         &url(REPORT_ENDPOINT),
         0,
     ));
-    let mut report_response =
-        FetchResponse::synthetic(url(REPORT_ENDPOINT), 204, Some("text/plain"), Vec::new());
+    let mut report_response = cors_report_response(REPORT_ENDPOINT, 204);
     report_response.headers.insert_raw(
         "set-cookie",
         "reply-secret=1; Path=/; Secure; SameSite=None",
@@ -214,12 +229,26 @@ fn report_only_coep_and_integrity_violations_are_sent_without_blocking_or_creden
 
     browser.pump_reporting();
     let requests = network.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].method.as_str(), "POST");
-    assert_eq!(requests[0].url, url(REPORT_ENDPOINT));
-    assert!(requests[0].headers.get("cookie").is_none());
-    assert!(requests[0].headers.get("origin").is_none());
-    assert!(requests[0].headers.get("referer").is_none());
+    assert_eq!(requests.len(), 2, "cross-origin report delivery needs preflight");
+    let preflight = requests
+        .iter()
+        .find(|request| request.method.as_str() == "OPTIONS")
+        .expect("cross-origin report must preflight");
+    let post = requests
+        .iter()
+        .find(|request| request.method.as_str() == "POST")
+        .expect("successful preflight must be followed by report POST");
+    assert_eq!(post.url, url(REPORT_ENDPOINT));
+    assert!(post.headers.get("cookie").is_none());
+    assert_eq!(
+        post.headers.get("origin").as_deref(),
+        Some("https://page.test")
+    );
+    assert!(post.headers.get("referer").is_none());
+    assert_eq!(
+        preflight.headers.get("origin").as_deref(),
+        Some("https://page.test")
+    );
 
     let body = report_body(&network);
     assert!(body.contains(r#""type":"coep""#));
