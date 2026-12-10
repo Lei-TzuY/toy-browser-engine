@@ -46,6 +46,8 @@ use crate::validation;
 /// before giving the loop another go.
 const NETWORK_WAIT: Duration = Duration::from_millis(250);
 const REPORTING_USER_AGENT: &str = "toy-browser/1.0";
+/// Keep report delivery from previous documents bounded across the whole session.
+pub const MAX_RETIRED_REPORTING_COORDINATORS: usize = 4;
 
 /// What happened when a click was delivered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +170,8 @@ pub struct Browser {
     reporting_coordinator: Rc<RefCell<ReportingCoordinator>>,
     /// Previous documents may still own in-flight reports or delayed retries.
     retired_reporting_coordinators: Vec<Rc<RefCell<ReportingCoordinator>>>,
+    /// Reports intentionally discarded when old-document coordinators hit the session cap.
+    discarded_reporting_reports: usize,
     /// Namespace counter prevents old-document report IDs colliding after navigation.
     next_reporting_namespace: u64,
     /// Synchronous top-level navigation policy sharing the exact CookieJar,
@@ -380,6 +384,7 @@ impl Browser {
             reporting_network,
             reporting_coordinator,
             retired_reporting_coordinators: Vec::new(),
+            discarded_reporting_reports: 0,
             next_reporting_namespace: 1,
             navigation,
             cookie_jar,
@@ -437,6 +442,16 @@ impl Browser {
         self.reporting_coordinator.clone()
     }
 
+    /// Number of old-document coordinators currently retained for delivery.
+    pub fn retired_reporting_coordinator_count(&self) -> usize {
+        self.retired_reporting_coordinators.len()
+    }
+
+    /// Total report records discarded to enforce the session-wide retention cap.
+    pub fn discarded_reporting_report_count(&self) -> usize {
+        self.discarded_reporting_reports
+    }
+
     fn allocate_reporting_coordinator(
         &mut self,
         endpoints: ReportingEndpoints,
@@ -455,9 +470,21 @@ impl Browser {
     fn rotate_reporting_coordinator(&mut self, endpoints: ReportingEndpoints) {
         let replacement = self.allocate_reporting_coordinator(endpoints);
         let previous = std::mem::replace(&mut self.reporting_coordinator, replacement);
-        if !previous.borrow().is_idle() {
-            self.retired_reporting_coordinators.push(previous);
+        if previous.borrow().is_idle() {
+            return;
         }
+
+        // Per-document limits are not enough: rapid navigation can otherwise
+        // retain an unbounded number of old coordinators and their network work.
+        // Evict the oldest coordinator before retaining another one, cancelling
+        // dispatched IDs and dropping pending/retry reports as one bounded unit.
+        if self.retired_reporting_coordinators.len() >= MAX_RETIRED_REPORTING_COORDINATORS {
+            let oldest = self.retired_reporting_coordinators.remove(0);
+            let discarded = oldest.borrow_mut().discard_all(self.network.as_ref());
+            self.discarded_reporting_reports =
+                self.discarded_reporting_reports.saturating_add(discarded);
+        }
+        self.retired_reporting_coordinators.push(previous);
     }
 
     /// Process browser-owned report completions, queue due retries and dispatch
