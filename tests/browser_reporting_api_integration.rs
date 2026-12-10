@@ -584,3 +584,77 @@ fn previous_document_reports_survive_navigation_with_separate_endpoint_maps() {
     browser.pump_reporting();
     assert!(browser.reporting_coordinator_handle().borrow().is_idle());
 }
+
+
+#[test]
+fn retired_reporting_coordinators_are_bounded_and_cancel_old_in_flight_deliveries() {
+    const DOCUMENTS_WITH_REPORTS: usize = 8;
+    const MAX_RETIRED: usize = 4;
+
+    let loader = PolicyLoader::default();
+    for index in 0..=DOCUMENTS_WITH_REPORTS {
+        let page_url = format!("https://page.test/{index}.html");
+        loader.insert(response(
+            &page_url,
+            "text/html",
+            b"<html><body>reporting retention test</body></html>",
+            &[
+                (
+                    "Reporting-Endpoints",
+                    r#"sri="https://reports.test/collect""#,
+                ),
+                (
+                    "Integrity-Policy-Report-Only",
+                    "blocked-destinations=(script), endpoints=(sri)",
+                ),
+            ],
+        ));
+    }
+    loader.insert(response(
+        CROSS_SITE_SCRIPT,
+        "application/javascript",
+        b"void 0;",
+        &[],
+    ));
+
+    let network = Rc::new(ManualNetwork::new());
+    let clock = Rc::new(ManualClock::new());
+    let mut browser = Browser::open_with_network(
+        Box::new(loader),
+        network.clone(),
+        &url("https://page.test/0.html"),
+        clock,
+    )
+    .expect("Browser commits the first document");
+
+    for index in 0..DOCUMENTS_WITH_REPORTS {
+        assert!(matches!(
+            mediate_script(&browser, 100 + index as u64),
+            BrokerToRenderer::SubresourceResponse { .. }
+        ));
+        browser.pump_reporting();
+
+        let next_url = url(&format!("https://page.test/{}.html", index + 1));
+        browser
+            .navigate(&next_url)
+            .expect("navigation commits the next document");
+
+        assert_eq!(
+            browser.retired_reporting_coordinator_count(),
+            (index + 1).min(MAX_RETIRED),
+            "retired coordinator count must remain session-bounded"
+        );
+        assert_eq!(
+            network.pending_count(),
+            (index + 1).min(MAX_RETIRED),
+            "eviction must cancel the oldest in-flight reporting request"
+        );
+    }
+
+    assert_eq!(network.requests().len(), DOCUMENTS_WITH_REPORTS);
+    assert_eq!(
+        browser.discarded_reporting_report_count(),
+        DOCUMENTS_WITH_REPORTS - MAX_RETIRED,
+        "evicted document reports must be accounted for"
+    );
+}
