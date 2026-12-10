@@ -217,6 +217,117 @@ fn report_only_coep_and_integrity_violations_are_sent_without_blocking_or_creden
 }
 
 #[test]
+fn report_delivery_same_origin_redirect_preserves_credentials_omit() {
+    const REDIRECTED_ENDPOINT: &str = "https://reports.test/collect-v2";
+    let (mut browser, network, _) = browser_with_policies(&[
+        (
+            "Reporting-Endpoints",
+            r#"sri="https://reports.test/collect""#,
+        ),
+        (
+            "Integrity-Policy-Report-Only",
+            "blocked-destinations=(script), endpoints=(sri)",
+        ),
+    ]);
+    assert!(browser.cookie_jar().borrow_mut().store_set_cookie(
+        "report-secret=1; Path=/; Secure; SameSite=None",
+        &url(REPORT_ENDPOINT),
+        0,
+    ));
+
+    let mut redirect =
+        FetchResponse::synthetic(url(REPORT_ENDPOINT), 302, Some("text/plain"), Vec::new());
+    redirect
+        .headers
+        .insert_raw("location", REDIRECTED_ENDPOINT);
+    redirect
+        .headers
+        .insert_raw("set-cookie", "redirect-secret=1; Path=/; Secure; SameSite=None");
+    network.respond(REPORT_ENDPOINT, redirect);
+
+    let mut final_response =
+        FetchResponse::synthetic(url(REDIRECTED_ENDPOINT), 204, Some("text/plain"), Vec::new());
+    final_response
+        .headers
+        .insert_raw("set-cookie", "final-secret=1; Path=/; Secure; SameSite=None");
+    network.respond(REDIRECTED_ENDPOINT, final_response);
+    network.set_auto_complete(true);
+
+    assert!(matches!(
+        mediate_script(&browser, 9),
+        BrokerToRenderer::SubresourceResponse { .. }
+    ));
+    browser.pump_reporting();
+
+    assert_eq!(network.requests().len(), 1);
+    assert!(network.requests()[0].headers.get("cookie").is_none());
+
+    // The first poll consumes the 302 and starts the same-origin redirected
+    // request. The second poll consumes its 204 response.
+    assert_eq!(browser.document_mut().deliver_network_completions(), 0);
+    assert_eq!(network.requests().len(), 2);
+    assert!(network.requests()[1].headers.get("cookie").is_none());
+    assert!(network.requests()[1].headers.get("origin").is_none());
+    assert!(network.requests()[1].headers.get("referer").is_none());
+
+    assert_eq!(browser.document_mut().deliver_network_completions(), 0);
+    browser.pump_reporting();
+    assert!(browser.reporting_coordinator_handle().borrow().is_idle());
+
+    let cookies = browser
+        .cookie_jar()
+        .borrow()
+        .get_document_cookie(&url(REPORT_ENDPOINT), 0);
+    assert!(cookies.contains("report-secret=1"));
+    assert!(!cookies.contains("redirect-secret=1"));
+    assert!(!cookies.contains("final-secret=1"));
+}
+
+#[test]
+fn report_delivery_cross_origin_redirect_is_blocked() {
+    const ATTACKER_ENDPOINT: &str = "https://attacker.test/collect";
+    let (mut browser, network, _) = browser_with_policies(&[
+        (
+            "Reporting-Endpoints",
+            r#"sri="https://reports.test/collect""#,
+        ),
+        (
+            "Integrity-Policy-Report-Only",
+            "blocked-destinations=(script), endpoints=(sri)",
+        ),
+    ]);
+
+    let mut redirect =
+        FetchResponse::synthetic(url(REPORT_ENDPOINT), 302, Some("text/plain"), Vec::new());
+    redirect
+        .headers
+        .insert_raw("location", ATTACKER_ENDPOINT);
+    network.respond(REPORT_ENDPOINT, redirect);
+    network.respond_with(ATTACKER_ENDPOINT, 204, "text/plain", Vec::new());
+    network.set_auto_complete(true);
+
+    assert!(matches!(
+        mediate_script(&browser, 10),
+        BrokerToRenderer::SubresourceResponse { .. }
+    ));
+    browser.pump_reporting();
+    assert_eq!(network.requests().len(), 1);
+
+    assert_eq!(browser.document_mut().deliver_network_completions(), 0);
+    browser.pump_reporting();
+    assert_eq!(
+        network.requests().len(),
+        1,
+        "a Reporting API endpoint must not redirect its report to another origin"
+    );
+    assert_eq!(
+        browser.reporting_coordinator_handle().borrow().retry_len(),
+        1,
+        "a rejected redirect is retained under the bounded retry policy"
+    );
+}
+
+#[test]
 fn enforced_coep_and_integrity_violations_still_block_and_report() {
     let (mut browser, network, _) = browser_with_policies(&[
         (
