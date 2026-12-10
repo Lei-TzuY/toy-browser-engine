@@ -23,6 +23,10 @@ use crate::document::{
 use crate::document_policy_container::DocumentPolicyContainer;
 use crate::document_referrer::DocumentReferrerContext;
 use crate::eventloop::{Clock, RealClock};
+use crate::fetch_cors_redirect::{
+    cors_redirect_policy_registry_for_jar, FetchCorsRedirectPolicy,
+    FetchCorsRedirectPolicyRegistry, FetchCredentialsMode, FetchRequestMode,
+};
 use crate::forms::{self, encode_form_entries, Submission, SubmissionMethod};
 use crate::input::{Key, KeyEvent};
 use crate::integrity_policy_headers::IntegrityPolicyContainer;
@@ -34,6 +38,7 @@ use crate::net::{
 use crate::reporting_coordinator::ReportingCoordinator;
 use crate::reporting_endpoints::ReportingEndpoints;
 use crate::reporting_retry::ReportingRetryPolicy;
+use crate::referrer_policy::RedirectReferrerState;
 use crate::reporting_scheduler::{
     is_reporting_fetch_id, REPORTING_FETCH_ID_BASE, REPORTING_FETCH_ID_NAMESPACE_SIZE,
 };
@@ -97,6 +102,7 @@ impl CommittedDocumentPolicies {
 struct ReportingAwareNetwork {
     inner: Rc<dyn NetworkBackend>,
     cookie_policy_registry: Option<CookiePolicyRegistry>,
+    cors_redirect_policy_registry: Option<FetchCorsRedirectPolicyRegistry>,
     reporting_completions: RefCell<Vec<FetchCompletion>>,
 }
 
@@ -104,10 +110,12 @@ impl ReportingAwareNetwork {
     fn new(
         inner: Rc<dyn NetworkBackend>,
         cookie_policy_registry: Option<CookiePolicyRegistry>,
+        cors_redirect_policy_registry: Option<FetchCorsRedirectPolicyRegistry>,
     ) -> Self {
         Self {
             inner,
             cookie_policy_registry,
+            cors_redirect_policy_registry,
             reporting_completions: RefCell::new(Vec::new()),
         }
     }
@@ -120,6 +128,44 @@ impl ReportingAwareNetwork {
 impl NetworkBackend for ReportingAwareNetwork {
     fn start(&self, id: crate::net::FetchId, request: FetchRequest) {
         if is_reporting_fetch_id(id) {
+            let Some(source_origin) = request.initiator.clone() else {
+                self.reporting_completions.borrow_mut().push(FetchCompletion {
+                    id,
+                    result: Err(FetchError::Blocked(
+                        "Reporting API request has no committed document origin".into(),
+                    )),
+                });
+                return;
+            };
+            let Ok(source_url) = Url::parse(&source_origin.header_value()) else {
+                self.reporting_completions.borrow_mut().push(FetchCompletion {
+                    id,
+                    result: Err(FetchError::Blocked(
+                        "Reporting API request has an opaque document origin".into(),
+                    )),
+                });
+                return;
+            };
+            let cross_origin = source_origin != crate::net::Origin::of(&request.url);
+            if let Some(registry) = &self.cors_redirect_policy_registry {
+                registry.set(
+                    id,
+                    FetchCorsRedirectPolicy {
+                        mode: FetchRequestMode::Cors,
+                        source_url,
+                        credentials: FetchCredentialsMode::Omit,
+                        referrer: RedirectReferrerState::no_referrer(),
+                    },
+                );
+            } else if cross_origin {
+                self.reporting_completions.borrow_mut().push(FetchCompletion {
+                    id,
+                    result: Err(FetchError::Blocked(
+                        "cross-origin Reporting API delivery requires CORS redirect policy".into(),
+                    )),
+                });
+                return;
+            }
             if let Some(registry) = &self.cookie_policy_registry {
                 registry.set(
                     id,
@@ -143,14 +189,20 @@ impl NetworkBackend for ReportingAwareNetwork {
     }
 
     fn cancel(&self, id: crate::net::FetchId) {
+        self.reporting_completions
+            .borrow_mut()
+            .retain(|completion| completion.id != id);
         self.inner.cancel(id);
     }
 
     fn is_busy(&self) -> bool {
-        self.inner.is_busy()
+        self.inner.is_busy() || !self.reporting_completions.borrow().is_empty()
     }
 
     fn wait(&self, timeout: Duration) -> bool {
+        if !self.reporting_completions.borrow().is_empty() {
+            return true;
+        }
         self.inner.wait(timeout)
     }
 }
@@ -343,10 +395,12 @@ impl Browser {
             .clone();
 
         let cookie_policy_registry = policy_registry_for_jar(&cookie_jar);
+        let cors_redirect_policy_registry = cors_redirect_policy_registry_for_jar(&cookie_jar);
         let session_network: Rc<dyn NetworkBackend> = Rc::new(session_network);
         let reporting_network = Rc::new(ReportingAwareNetwork::new(
             session_network,
             cookie_policy_registry,
+            cors_redirect_policy_registry,
         ));
         let network: Rc<dyn NetworkBackend> = reporting_network.clone();
         let reporting_coordinator = Rc::new(RefCell::new(ReportingCoordinator::with_id_base(
