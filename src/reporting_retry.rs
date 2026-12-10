@@ -361,10 +361,7 @@ mod tests {
 
         let drained = queue.drain_ready_up_to(10, 1);
         assert_eq!(drained.len(), 1);
-        assert_eq!(
-            queue.queued_report_count(),
-            MAX_REPORTING_RETRY_REPORTS - 1
-        );
+        assert_eq!(queue.queued_report_count(), MAX_REPORTING_RETRY_REPORTS - 1);
     }
 
     #[test]
