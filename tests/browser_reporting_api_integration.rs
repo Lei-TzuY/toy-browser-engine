@@ -237,19 +237,23 @@ fn report_delivery_same_origin_redirect_preserves_credentials_omit() {
 
     let mut redirect =
         FetchResponse::synthetic(url(REPORT_ENDPOINT), 302, Some("text/plain"), Vec::new());
-    redirect
-        .headers
-        .insert_raw("location", REDIRECTED_ENDPOINT);
-    redirect
-        .headers
-        .insert_raw("set-cookie", "redirect-secret=1; Path=/; Secure; SameSite=None");
+    redirect.headers.insert_raw("location", REDIRECTED_ENDPOINT);
+    redirect.headers.insert_raw(
+        "set-cookie",
+        "redirect-secret=1; Path=/; Secure; SameSite=None",
+    );
     network.respond(REPORT_ENDPOINT, redirect);
 
-    let mut final_response =
-        FetchResponse::synthetic(url(REDIRECTED_ENDPOINT), 204, Some("text/plain"), Vec::new());
-    final_response
-        .headers
-        .insert_raw("set-cookie", "final-secret=1; Path=/; Secure; SameSite=None");
+    let mut final_response = FetchResponse::synthetic(
+        url(REDIRECTED_ENDPOINT),
+        204,
+        Some("text/plain"),
+        Vec::new(),
+    );
+    final_response.headers.insert_raw(
+        "set-cookie",
+        "final-secret=1; Path=/; Secure; SameSite=None",
+    );
     network.respond(REDIRECTED_ENDPOINT, final_response);
     network.set_auto_complete(true);
 
@@ -299,9 +303,7 @@ fn report_delivery_cross_origin_redirect_is_blocked() {
 
     let mut redirect =
         FetchResponse::synthetic(url(REPORT_ENDPOINT), 302, Some("text/plain"), Vec::new());
-    redirect
-        .headers
-        .insert_raw("location", ATTACKER_ENDPOINT);
+    redirect.headers.insert_raw("location", ATTACKER_ENDPOINT);
     network.respond(REPORT_ENDPOINT, redirect);
     network.respond_with(ATTACKER_ENDPOINT, 204, "text/plain", Vec::new());
     network.set_auto_complete(true);
