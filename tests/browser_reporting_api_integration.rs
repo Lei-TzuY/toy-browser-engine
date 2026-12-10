@@ -239,6 +239,7 @@ fn report_only_coep_and_integrity_violations_are_sent_without_blocking_or_creden
     );
 
     browser.pump_reporting();
+    drain_reporting(&mut browser);
     let requests = network.requests();
     assert_eq!(requests.len(), 2, "cross-origin report delivery needs preflight");
     let preflight = requests
@@ -427,7 +428,7 @@ fn enforced_coep_and_integrity_violations_still_block_and_report() {
             "blocked-destinations=(script), endpoints=(sri)",
         ),
     ]);
-    network.respond_with(REPORT_ENDPOINT, 204, "text/plain", Vec::new());
+    network.respond(REPORT_ENDPOINT, cors_report_response(REPORT_ENDPOINT, 204));
     network.set_auto_complete(true);
 
     let result = mediate_script(&browser, 2);
@@ -437,6 +438,7 @@ fn enforced_coep_and_integrity_violations_still_block_and_report() {
     );
 
     browser.pump_reporting();
+    drain_reporting(&mut browser);
     let body = report_body(&network);
     assert!(body.contains(r#""type":"coep""#));
     assert!(body.contains(r#""disposition":"enforce""#));
@@ -453,14 +455,14 @@ fn report_delivery_retries_after_backoff_and_completes_through_reporting_router(
     let (mut browser, network, clock) = browser_with_policies(&[
         (
             "Reporting-Endpoints",
-            r#"sri="https://reports.test/collect""#,
+            r#"sri="https://page.test/collect""#,
         ),
         (
             "Integrity-Policy-Report-Only",
             "blocked-destinations=(script), endpoints=(sri)",
         ),
     ]);
-    network.respond_with(REPORT_ENDPOINT, 503, "text/plain", Vec::new());
+    network.respond_with(SAME_ORIGIN_ENDPOINT, 503, "text/plain", Vec::new());
     network.set_auto_complete(true);
 
     assert!(matches!(
@@ -477,7 +479,7 @@ fn report_delivery_retries_after_backoff_and_completes_through_reporting_router(
         1
     );
 
-    network.respond_with(REPORT_ENDPOINT, 204, "text/plain", Vec::new());
+    network.respond_with(SAME_ORIGIN_ENDPOINT, 204, "text/plain", Vec::new());
     clock.advance_ms(1_000.0);
     browser.pump_reporting();
     assert_eq!(network.requests().len(), 2, "the due retry must dispatch");
@@ -492,14 +494,14 @@ fn settle_network_drains_reporting_delivery_without_page_fetches() {
     let (mut browser, network, _) = browser_with_policies(&[
         (
             "Reporting-Endpoints",
-            r#"sri="https://reports.test/collect""#,
+            r#"sri="https://page.test/collect""#,
         ),
         (
             "Integrity-Policy-Report-Only",
             "blocked-destinations=(script), endpoints=(sri)",
         ),
     ]);
-    network.respond_with(REPORT_ENDPOINT, 204, "text/plain", Vec::new());
+    network.respond_with(SAME_ORIGIN_ENDPOINT, 204, "text/plain", Vec::new());
     network.set_auto_complete(true);
 
     assert!(matches!(
@@ -520,14 +522,14 @@ fn endpoint_410_removes_group_and_prevents_future_delivery() {
     let (mut browser, network, _) = browser_with_policies(&[
         (
             "Reporting-Endpoints",
-            r#"sri="https://reports.test/collect""#,
+            r#"sri="https://page.test/collect""#,
         ),
         (
             "Integrity-Policy-Report-Only",
             "blocked-destinations=(script), endpoints=(sri)",
         ),
     ]);
-    network.respond_with(REPORT_ENDPOINT, 410, "text/plain", Vec::new());
+    network.respond_with(SAME_ORIGIN_ENDPOINT, 410, "text/plain", Vec::new());
     network.set_auto_complete(true);
 
     assert!(matches!(
@@ -543,7 +545,7 @@ fn endpoint_410_removes_group_and_prevents_future_delivery() {
         .reporting_coordinator_handle()
         .borrow()
         .endpoint_state()
-        .is_removed(&url(REPORT_ENDPOINT)));
+        .is_removed(&url(SAME_ORIGIN_ENDPOINT)));
 
     assert!(matches!(
         mediate_script(&browser, 5),
@@ -560,8 +562,8 @@ fn endpoint_410_removes_group_and_prevents_future_delivery() {
 #[test]
 fn previous_document_reports_survive_navigation_with_separate_endpoint_maps() {
     const NEXT_PAGE: &str = "https://page.test/next.html";
-    const OLD_ENDPOINT: &str = "https://reports.test/old";
-    const NEW_ENDPOINT: &str = "https://reports.test/new";
+    const OLD_ENDPOINT: &str = "https://page.test/old";
+    const NEW_ENDPOINT: &str = "https://page.test/new";
 
     let loader = PolicyLoader::default();
     loader.insert(response(
@@ -571,7 +573,7 @@ fn previous_document_reports_survive_navigation_with_separate_endpoint_maps() {
         &[
             (
                 "Reporting-Endpoints",
-                r#"sri-old="https://reports.test/old""#,
+                r#"sri-old="https://page.test/old""#,
             ),
             (
                 "Integrity-Policy-Report-Only",
@@ -586,7 +588,7 @@ fn previous_document_reports_survive_navigation_with_separate_endpoint_maps() {
         &[
             (
                 "Reporting-Endpoints",
-                r#"sri-new="https://reports.test/new""#,
+                r#"sri-new="https://page.test/new""#,
             ),
             (
                 "Integrity-Policy-Report-Only",
@@ -603,9 +605,13 @@ fn previous_document_reports_survive_navigation_with_separate_endpoint_maps() {
 
     let network = Rc::new(ManualNetwork::new());
     let clock = Rc::new(ManualClock::new());
-    let mut browser =
-        Browser::open_with_network(Box::new(loader), network.clone(), &url(PAGE), clock)
-            .expect("Browser commits the old document");
+    let mut browser = Browser::open_with_single_hop_network(
+        Box::new(loader),
+        network.clone(),
+        &url(PAGE),
+        clock,
+    )
+    .expect("Browser commits the old document");
 
     network.respond_with(OLD_ENDPOINT, 204, "text/plain", Vec::new());
     network.respond_with(NEW_ENDPOINT, 204, "text/plain", Vec::new());
@@ -653,7 +659,7 @@ fn retired_reporting_coordinators_are_bounded_and_cancel_old_in_flight_deliverie
             &[
                 (
                     "Reporting-Endpoints",
-                    r#"sri="https://reports.test/collect""#,
+                    r#"sri="https://page.test/collect""#,
                 ),
                 (
                     "Integrity-Policy-Report-Only",
@@ -671,7 +677,7 @@ fn retired_reporting_coordinators_are_bounded_and_cancel_old_in_flight_deliverie
 
     let network = Rc::new(ManualNetwork::new());
     let clock = Rc::new(ManualClock::new());
-    let mut browser = Browser::open_with_network(
+    let mut browser = Browser::open_with_single_hop_network(
         Box::new(loader),
         network.clone(),
         &url("https://page.test/0.html"),
