@@ -303,6 +303,16 @@ impl ReportingDeliveryRuntime {
         self.retries.remove_endpoint(endpoint_url)
     }
 
+    /// Cancel and discard all scheduler and retry work for a retired document.
+    /// Returns the number of report records no longer retained by this runtime.
+    pub fn discard_all(&mut self, network: &dyn NetworkBackend) -> usize {
+        let scheduled_reports = self.scheduler.discard_all(network);
+        let retry_reports = self.retries.queued_report_count();
+        self.retries = ReportingRetryQueue::new(self.retries.policy());
+        self.attempts.clear();
+        scheduled_reports.saturating_add(retry_reports)
+    }
+
     /// Queue a newly-created delivery batch as attempt 1.
     pub fn queue_initial(
         &mut self,
