@@ -191,6 +191,17 @@ fn cors_report_response(target: &str, status: u16) -> FetchResponse {
     response
 }
 
+fn drain_reporting(browser: &mut Browser) {
+    for _ in 0..8 {
+        browser.document_mut().deliver_network_completions();
+        browser.pump_reporting();
+        if browser.reporting_coordinator_handle().borrow().is_idle() {
+            return;
+        }
+    }
+    panic!("Reporting API delivery did not settle within the bounded test turns");
+}
+
 #[test]
 fn report_only_coep_and_integrity_violations_are_sent_without_blocking_or_credentials() {
     let (mut browser, network, _) = browser_with_policies(&[
@@ -275,12 +286,12 @@ fn report_only_coep_and_integrity_violations_are_sent_without_blocking_or_creden
 }
 
 #[test]
-fn report_delivery_same_origin_redirect_preserves_credentials_omit() {
-    const REDIRECTED_ENDPOINT: &str = "https://reports.test/collect-v2";
+fn report_delivery_redirect_is_rejected_and_credentials_remain_omitted() {
+    const REDIRECTED_ENDPOINT: &str = "https://page.test/collect-v2";
     let (mut browser, network, _) = browser_with_policies_single_hop(&[
         (
             "Reporting-Endpoints",
-            r#"sri="https://reports.test/collect""#,
+            r#"sri="https://page.test/collect""#,
         ),
         (
             "Integrity-Policy-Report-Only",
@@ -289,18 +300,18 @@ fn report_delivery_same_origin_redirect_preserves_credentials_omit() {
     ]);
     assert!(browser.cookie_jar().borrow_mut().store_set_cookie(
         "report-secret=1; Path=/; Secure; SameSite=None",
-        &url(REPORT_ENDPOINT),
+        &url(SAME_ORIGIN_ENDPOINT),
         0,
     ));
 
     let mut redirect =
-        FetchResponse::synthetic(url(REPORT_ENDPOINT), 302, Some("text/plain"), Vec::new());
+        FetchResponse::synthetic(url(SAME_ORIGIN_ENDPOINT), 302, Some("text/plain"), Vec::new());
     redirect.headers.insert_raw("location", REDIRECTED_ENDPOINT);
     redirect.headers.insert_raw(
         "set-cookie",
         "redirect-secret=1; Path=/; Secure; SameSite=None",
     );
-    network.respond(REPORT_ENDPOINT, redirect);
+    network.respond(SAME_ORIGIN_ENDPOINT, redirect);
 
     let mut final_response = FetchResponse::synthetic(
         url(REDIRECTED_ENDPOINT),
@@ -322,24 +333,19 @@ fn report_delivery_same_origin_redirect_preserves_credentials_omit() {
     browser.pump_reporting();
 
     assert_eq!(network.requests().len(), 1);
+    assert_eq!(network.requests()[0].url, url(SAME_ORIGIN_ENDPOINT));
     assert!(network.requests()[0].headers.get("cookie").is_none());
 
-    // The first poll consumes the 302 and starts the same-origin redirected
-    // request. The second poll consumes its 204 response.
-    assert_eq!(browser.document_mut().deliver_network_completions(), 0);
-    assert_eq!(network.requests().len(), 2);
-    assert!(network.requests()[1].headers.get("cookie").is_none());
-    assert!(network.requests()[1].headers.get("origin").is_none());
-    assert!(network.requests()[1].headers.get("referer").is_none());
-
+    // Reporting POSTs refuse redirects rather than forwarding report contents.
     assert_eq!(browser.document_mut().deliver_network_completions(), 0);
     browser.pump_reporting();
-    assert!(browser.reporting_coordinator_handle().borrow().is_idle());
+    assert_eq!(network.requests().len(), 1);
+    assert_eq!(browser.reporting_coordinator_handle().borrow().retry_len(), 1);
 
     let cookies = browser
         .cookie_jar()
         .borrow()
-        .get_document_cookie(&url(REPORT_ENDPOINT), 0);
+        .get_document_cookie(&url(SAME_ORIGIN_ENDPOINT), 0);
     assert!(cookies.contains("report-secret=1"));
     assert!(!cookies.contains("redirect-secret=1"));
     assert!(!cookies.contains("final-secret=1"));
@@ -358,28 +364,46 @@ fn report_delivery_cross_origin_redirect_is_blocked() {
             "blocked-destinations=(script), endpoints=(sri)",
         ),
     ]);
-
-    let mut redirect =
-        FetchResponse::synthetic(url(REPORT_ENDPOINT), 302, Some("text/plain"), Vec::new());
-    redirect.headers.insert_raw("location", ATTACKER_ENDPOINT);
-    network.respond(REPORT_ENDPOINT, redirect);
-    network.respond_with(ATTACKER_ENDPOINT, 204, "text/plain", Vec::new());
-    network.set_auto_complete(true);
+    network.set_auto_complete(false);
 
     assert!(matches!(
         mediate_script(&browser, 10),
         BrokerToRenderer::SubresourceResponse { .. }
     ));
     browser.pump_reporting();
-    assert_eq!(network.requests().len(), 1);
 
+    let (preflight_id, _) = network
+        .pending()
+        .first()
+        .cloned()
+        .expect("cross-origin CORS preflight starts");
+    assert!(network.complete_with(
+        preflight_id,
+        Ok(cors_report_response(REPORT_ENDPOINT, 204)),
+    ));
     assert_eq!(browser.document_mut().deliver_network_completions(), 0);
     browser.pump_reporting();
+
+    let (post_id, _) = network
+        .pending()
+        .first()
+        .cloned()
+        .expect("report POST follows successful preflight");
+    let mut redirect = cors_report_response(REPORT_ENDPOINT, 302);
+    redirect.headers.insert_raw("location", ATTACKER_ENDPOINT);
+    assert!(network.complete_with(post_id, Ok(redirect)));
+    assert_eq!(browser.document_mut().deliver_network_completions(), 0);
+    browser.pump_reporting();
+
     assert_eq!(
         network.requests().len(),
-        1,
-        "a Reporting API endpoint must not redirect its report to another origin"
+        2,
+        "the endpoint redirect must not dispatch a request to another origin"
     );
+    assert!(network
+        .requests()
+        .iter()
+        .all(|request| request.url != url(ATTACKER_ENDPOINT)));
     assert_eq!(
         browser.reporting_coordinator_handle().borrow().retry_len(),
         1,
