@@ -270,6 +270,23 @@ impl BrokerResourceMediator {
             mode.as_str(),
             "same-origin" | "cors-credentials" | "no-cors"
         );
+        let sri_dest = match destination.as_str() {
+            "script" => IntegrityPolicyDestination::Script,
+            "style" => IntegrityPolicyDestination::Style,
+            _ => IntegrityPolicyDestination::Other,
+        };
+        // Integrity-Policy is a request preflight. Its exception is based on
+        // the request's actual Fetch mode, not whether the eventual response URL
+        // happens to be same-origin after redirects.
+        let sri_mode = match mode.as_str() {
+            "cors" | "cors-credentials" => IntegrityPolicyRequestMode::Cors,
+            "same-origin" => IntegrityPolicyRequestMode::SameOrigin,
+            "no-cors" => IntegrityPolicyRequestMode::NoCors,
+            _ => IntegrityPolicyRequestMode::Other,
+        };
+        let integrity_metadata = integrity.as_deref().unwrap_or("");
+        let mut integrity_policy_evaluated = false;
+        let mut sri_is_local = false;
 
         let mut planner = RedirectPlanner::default();
         let mut hop_url = parsed_url;
@@ -317,6 +334,34 @@ impl BrokerResourceMediator {
                     request_id: *request_id,
                     reason: "same-origin subresource policy denied cross-origin target".into(),
                 };
+            }
+
+            if !integrity_policy_evaluated {
+                sri_is_local = matches!(effective_url.scheme(), "file" | "demo");
+                let integrity_decision = evaluate_subresource_integrity_policy(
+                    &ctx.integrity_policy,
+                    sri_dest,
+                    integrity_metadata,
+                    sri_mode,
+                    sri_is_local,
+                );
+                let integrity_reports = build_integrity_violation_reports(
+                    &ctx.committed_url,
+                    &effective_url,
+                    sri_dest,
+                    integrity_decision,
+                    &ctx.integrity_policy.enforced,
+                    &ctx.integrity_policy.report_only,
+                );
+                self.enqueue_reports(integrity_reports);
+                integrity_policy_evaluated = true;
+
+                if integrity_decision.blocked {
+                    return BrokerToRenderer::SubresourceDenied {
+                        request_id: *request_id,
+                        reason: "SRI/Integrity-Policy denied resource: PolicyBlocked".into(),
+                    };
+                }
             }
 
             let credentialless_no_cors = mode == "no-cors"
@@ -524,44 +569,13 @@ impl BrokerResourceMediator {
             coep_denied = !corp_res.allowed;
         }
 
-        // 6. Enforce Subresource Integrity + document Integrity-Policy.
-        let sri_dest = match destination.as_str() {
-            "script" => IntegrityPolicyDestination::Script,
-            "style" => IntegrityPolicyDestination::Style,
-            _ => IntegrityPolicyDestination::Other,
-        };
-        let sri_mode = if crossorigin_attr.is_some() {
-            IntegrityPolicyRequestMode::Cors
-        } else if ctx.committed_origin == target_origin {
-            IntegrityPolicyRequestMode::SameOrigin
-        } else {
-            IntegrityPolicyRequestMode::NoCors
-        };
-        let integrity_metadata = integrity.as_deref().unwrap_or("");
-        let is_local = response.url.scheme() == "file" || response.url.scheme() == "demo";
-        let integrity_decision = evaluate_subresource_integrity_policy(
-            &ctx.integrity_policy,
-            sri_dest,
-            integrity_metadata,
-            sri_mode,
-            is_local,
-        );
-        let integrity_reports = build_integrity_violation_reports(
-            &ctx.committed_url,
-            &response.url,
-            sri_dest,
-            integrity_decision,
-            &ctx.integrity_policy.enforced,
-            &ctx.integrity_policy.report_only,
-        );
-        self.enqueue_reports(integrity_reports);
-
+        // 6. Verify SRI bytes after the request-time Integrity-Policy gate.
         if let Err(err) = enforce_subresource_integrity(
             &ctx.integrity_policy,
             sri_dest,
             integrity_metadata,
             sri_mode,
-            is_local,
+            sri_is_local,
             &response.body,
         ) {
             return BrokerToRenderer::SubresourceDenied {
