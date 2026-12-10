@@ -103,6 +103,35 @@ fn browser_with_policies(
     (browser, network, clock)
 }
 
+fn browser_with_policies_single_hop(
+    headers: &[(&str, &str)],
+) -> (Browser, Rc<ManualNetwork>, Rc<ManualClock>) {
+    let loader = PolicyLoader::default();
+    loader.insert(response(
+        PAGE,
+        "text/html",
+        b"<html><head><title>Reporting test</title></head><body></body></html>",
+        headers,
+    ));
+    loader.insert(response(
+        CROSS_SITE_SCRIPT,
+        "application/javascript",
+        b"void 0;",
+        &[],
+    ));
+
+    let network = Rc::new(ManualNetwork::new());
+    let clock = Rc::new(ManualClock::new());
+    let browser = Browser::open_with_single_hop_network(
+        Box::new(loader),
+        network.clone(),
+        &url(PAGE),
+        clock.clone(),
+    )
+    .expect("Browser commits the top-level response");
+    (browser, network, clock)
+}
+
 fn mediate_script(browser: &Browser, request_id: u64) -> BrokerToRenderer {
     let tab_id = 41;
     let context = TabSecurityContext::from_document_url(
@@ -219,7 +248,7 @@ fn report_only_coep_and_integrity_violations_are_sent_without_blocking_or_creden
 #[test]
 fn report_delivery_same_origin_redirect_preserves_credentials_omit() {
     const REDIRECTED_ENDPOINT: &str = "https://reports.test/collect-v2";
-    let (mut browser, network, _) = browser_with_policies(&[
+    let (mut browser, network, _) = browser_with_policies_single_hop(&[
         (
             "Reporting-Endpoints",
             r#"sri="https://reports.test/collect""#,
@@ -290,7 +319,7 @@ fn report_delivery_same_origin_redirect_preserves_credentials_omit() {
 #[test]
 fn report_delivery_cross_origin_redirect_is_blocked() {
     const ATTACKER_ENDPOINT: &str = "https://attacker.test/collect";
-    let (mut browser, network, _) = browser_with_policies(&[
+    let (mut browser, network, _) = browser_with_policies_single_hop(&[
         (
             "Reporting-Endpoints",
             r#"sri="https://reports.test/collect""#,
