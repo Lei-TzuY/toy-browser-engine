@@ -141,6 +141,25 @@ impl ReportingDeliveryScheduler {
         count
     }
 
+    /// Cancel dispatched requests and discard all work owned by this scheduler.
+    ///
+    /// Requests still in the outbox have not reached the backend and therefore
+    /// need no cancellation. In-flight requests are cancelled by ID so their
+    /// completions cannot outlive a retired document coordinator.
+    /// Returns the number of report records discarded across pending batches.
+    pub fn discard_all(&mut self, network: &dyn NetworkBackend) -> usize {
+        let queued_ids: Vec<FetchId> = self.outbox.iter().map(|(id, _)| *id).collect();
+        let mut discarded_reports = 0usize;
+        for (id, batch) in self.pending.drain(..) {
+            discarded_reports = discarded_reports.saturating_add(batch.len());
+            if !queued_ids.contains(&id) {
+                network.cancel(id);
+            }
+        }
+        self.outbox.clear();
+        discarded_reports
+    }
+
     /// Route completions that the browser event loop has already polled.
     ///
     /// This intentionally does **not** call `NetworkBackend::poll()` itself.
