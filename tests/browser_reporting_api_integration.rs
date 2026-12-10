@@ -287,6 +287,42 @@ fn report_only_coep_and_integrity_violations_are_sent_without_blocking_or_creden
 }
 
 #[test]
+fn cross_origin_reporting_requires_cors_preflight_and_fails_closed_without_approval() {
+    let (mut browser, network, _) = browser_with_policies(&[
+        (
+            "Reporting-Endpoints",
+            r#"sri="https://reports.test/collect""#,
+        ),
+        (
+            "Integrity-Policy-Report-Only",
+            "blocked-destinations=(script), endpoints=(sri)",
+        ),
+    ]);
+    // A successful HTTP response without the required CORS grant must not
+    // authorize the report POST to the cross-origin endpoint.
+    network.respond_with(REPORT_ENDPOINT, 204, "text/plain", Vec::new());
+    network.set_auto_complete(true);
+
+    assert!(matches!(
+        mediate_script(&browser, 11),
+        BrokerToRenderer::SubresourceResponse { .. }
+    ));
+    browser.pump_reporting();
+    assert_eq!(browser.document_mut().deliver_network_completions(), 0);
+    browser.pump_reporting();
+
+    let requests = network.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method.as_str(), "OPTIONS");
+    assert!(requests[0].headers.get("access-control-request-method").is_some());
+    assert_eq!(
+        browser.reporting_coordinator_handle().borrow().retry_len(),
+        1,
+        "failed CORS preflight must be retained as a retryable delivery failure"
+    );
+}
+
+#[test]
 fn report_delivery_redirect_is_rejected_and_credentials_remain_omitted() {
     const REDIRECTED_ENDPOINT: &str = "https://page.test/collect-v2";
     let (mut browser, network, _) = browser_with_policies_single_hop(&[
