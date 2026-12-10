@@ -207,6 +207,14 @@ impl ReportingCoordinator {
         self.pending_reports.is_empty() && self.runtime.is_idle()
     }
 
+    /// Discard all pending, in-flight, and delayed-retry reports for a document
+    /// that is evicted by the Browser's session-wide retention limit.
+    pub fn discard_all(&mut self, network: &dyn NetworkBackend) -> usize {
+        let pending_reports = self.pending_reports.len();
+        self.pending_reports.clear();
+        pending_reports.saturating_add(self.runtime.discard_all(network))
+    }
+
     /// Route completions through the delivery runtime and immediately apply any
     /// terminal endpoint-removal dispositions before returning to the caller.
     ///
