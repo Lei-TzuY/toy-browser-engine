@@ -585,7 +585,6 @@ fn previous_document_reports_survive_navigation_with_separate_endpoint_maps() {
     assert!(browser.reporting_coordinator_handle().borrow().is_idle());
 }
 
-
 #[test]
 fn retired_reporting_coordinators_are_bounded_and_cancel_old_in_flight_deliveries() {
     const DOCUMENTS_WITH_REPORTS: usize = 8;
