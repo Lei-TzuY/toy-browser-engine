@@ -27,6 +27,9 @@ use crate::fetch_cors_redirect::{
     cors_redirect_policy_registry_for_jar, FetchCorsRedirectPolicy,
     FetchCorsRedirectPolicyRegistry, FetchCredentialsMode, FetchRequestMode,
 };
+use crate::fetch_redirect_policy::{
+    redirect_policy_registry_for_jar, FetchRedirectMode, FetchRedirectPolicyRegistry,
+};
 use crate::forms::{self, encode_form_entries, Submission, SubmissionMethod};
 use crate::input::{Key, KeyEvent};
 use crate::integrity_policy_headers::IntegrityPolicyContainer;
@@ -103,6 +106,7 @@ struct ReportingAwareNetwork {
     inner: Rc<dyn NetworkBackend>,
     cookie_policy_registry: Option<CookiePolicyRegistry>,
     cors_redirect_policy_registry: Option<FetchCorsRedirectPolicyRegistry>,
+    redirect_policy_registry: Option<FetchRedirectPolicyRegistry>,
     reporting_completions: RefCell<Vec<FetchCompletion>>,
 }
 
@@ -111,11 +115,13 @@ impl ReportingAwareNetwork {
         inner: Rc<dyn NetworkBackend>,
         cookie_policy_registry: Option<CookiePolicyRegistry>,
         cors_redirect_policy_registry: Option<FetchCorsRedirectPolicyRegistry>,
+        redirect_policy_registry: Option<FetchRedirectPolicyRegistry>,
     ) -> Self {
         Self {
             inner,
             cookie_policy_registry,
             cors_redirect_policy_registry,
+            redirect_policy_registry,
             reporting_completions: RefCell::new(Vec::new()),
         }
     }
@@ -146,26 +152,32 @@ impl NetworkBackend for ReportingAwareNetwork {
                 });
                 return;
             };
-            let cross_origin = source_origin != crate::net::Origin::of(&request.url);
-            if let Some(registry) = &self.cors_redirect_policy_registry {
-                registry.set(
-                    id,
-                    FetchCorsRedirectPolicy {
-                        mode: FetchRequestMode::Cors,
-                        source_url,
-                        credentials: FetchCredentialsMode::Omit,
-                        referrer: RedirectReferrerState::no_referrer(),
-                    },
-                );
-            } else if cross_origin {
+            let (Some(cors_registry), Some(redirect_registry)) = (
+                self.cors_redirect_policy_registry.as_ref(),
+                self.redirect_policy_registry.as_ref(),
+            ) else {
                 self.reporting_completions.borrow_mut().push(FetchCompletion {
                     id,
                     result: Err(FetchError::Blocked(
-                        "cross-origin Reporting API delivery requires CORS redirect policy".into(),
+                        "Reporting API delivery requires browser-owned CORS and redirect policy"
+                            .into(),
                     )),
                 });
                 return;
-            }
+            };
+            cors_registry.set(
+                id,
+                FetchCorsRedirectPolicy {
+                    mode: FetchRequestMode::Cors,
+                    source_url,
+                    credentials: FetchCredentialsMode::Omit,
+                    referrer: RedirectReferrerState::no_referrer(),
+                },
+            );
+            // Reports are sensitive browser-generated POSTs. Refuse redirects
+            // rather than allowing a configured endpoint to forward report
+            // contents to a second origin or rewrite the POST body.
+            redirect_registry.set(id, FetchRedirectMode::Error);
             if let Some(registry) = &self.cookie_policy_registry {
                 registry.set(
                     id,
@@ -396,11 +408,13 @@ impl Browser {
 
         let cookie_policy_registry = policy_registry_for_jar(&cookie_jar);
         let cors_redirect_policy_registry = cors_redirect_policy_registry_for_jar(&cookie_jar);
+        let redirect_policy_registry = redirect_policy_registry_for_jar(&cookie_jar);
         let session_network: Rc<dyn NetworkBackend> = Rc::new(session_network);
         let reporting_network = Rc::new(ReportingAwareNetwork::new(
             session_network,
             cookie_policy_registry,
             cors_redirect_policy_registry,
+            redirect_policy_registry,
         ));
         let network: Rc<dyn NetworkBackend> = reporting_network.clone();
         let reporting_coordinator = Rc::new(RefCell::new(ReportingCoordinator::with_id_base(
