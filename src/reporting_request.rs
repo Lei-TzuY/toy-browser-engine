@@ -4,7 +4,7 @@
 //! one serialized batch into the concrete HTTP request that can be handed to a
 //! transport without going through script Fetch request construction.
 
-use crate::net::{FetchRequest, HeaderMap, Method};
+use crate::net::{FetchRequest, HeaderMap, Method, Origin, Url};
 use crate::reporting_delivery::{ReportingDeliveryBatch, REPORTING_CONTENT_TYPE};
 
 /// Build one Reporting API delivery request.
@@ -22,12 +22,26 @@ pub fn build_reporting_delivery_request(
     let mut headers = HeaderMap::new();
     headers.insert_raw("content-type", REPORTING_CONTENT_TYPE);
 
-    FetchRequest::new(
+    let mut request = FetchRequest::new(
         batch.endpoint_url.clone(),
         Method::Post,
         headers,
         Some(batch.to_json(age_ms, user_agent).into_bytes()),
-    )
+    );
+    if let Some(source_url) = batch
+        .reports
+        .first()
+        .and_then(|resolved| Url::parse(&resolved.report.body.document_url).ok())
+    {
+        let source_origin = Origin::of(&source_url);
+        if source_origin != Origin::of(&batch.endpoint_url) {
+            request
+                .headers
+                .insert_raw("origin", &source_origin.header_value());
+        }
+        request.initiator = Some(source_origin);
+    }
+    request
 }
 
 /// Build requests for all delivery batches while preserving batch order.
