@@ -282,11 +282,17 @@ fn report_only_coep_and_integrity_violations_are_sent_without_blocking_or_creden
         Some("https://page.test")
     );
     assert_eq!(
-        preflight.headers.get("access-control-request-method").as_deref(),
+        preflight
+            .headers
+            .get("access-control-request-method")
+            .as_deref(),
         Some("POST")
     );
     assert_eq!(
-        preflight.headers.get("access-control-request-headers").as_deref(),
+        preflight
+            .headers
+            .get("access-control-request-headers")
+            .as_deref(),
         Some("content-type")
     );
     assert!(preflight.headers.get("cookie").is_none());
@@ -381,10 +387,7 @@ fn actual_cors_failure_invalidates_the_cached_reporting_preflight_grant() {
         .cloned()
         .expect("cross-origin report must begin with OPTIONS");
     assert_eq!(network.requests()[0].method.as_str(), "OPTIONS");
-    assert!(network.complete_with(
-        preflight_id,
-        Ok(cors_report_response(REPORT_ENDPOINT, 204)),
-    ));
+    assert!(network.complete_with(preflight_id, Ok(cors_report_response(REPORT_ENDPOINT, 204)),));
     assert_eq!(browser.document_mut().deliver_network_completions(), 0);
 
     let (post_id, _) = network
@@ -398,7 +401,10 @@ fn actual_cors_failure_invalidates_the_cached_reporting_preflight_grant() {
     assert!(network.complete_with(post_id, Ok(missing_cors_grant)));
     assert_eq!(browser.document_mut().deliver_network_completions(), 0);
     browser.pump_reporting();
-    assert_eq!(browser.reporting_coordinator_handle().borrow().retry_len(), 1);
+    assert_eq!(
+        browser.reporting_coordinator_handle().borrow().retry_len(),
+        1
+    );
 
     clock.advance_ms(1_000.0);
     browser.pump_reporting();
@@ -672,7 +678,10 @@ fn report_delivery_retries_after_backoff_and_completes_through_reporting_router(
 #[test]
 fn settle_network_drains_reporting_delivery_without_page_fetches() {
     let (mut browser, network, _) = browser_with_policies(&[
-        ("Reporting-Endpoints", r#"sri="https://reports.test/collect""#),
+        (
+            "Reporting-Endpoints",
+            r#"sri="https://reports.test/collect""#,
+        ),
         (
             "Integrity-Policy-Report-Only",
             "blocked-destinations=(script), endpoints=(sri)",
