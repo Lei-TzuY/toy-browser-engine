@@ -163,12 +163,12 @@ impl NetworkBackend for ReportingAwareNetwork {
                 self.reporting_completions
                     .borrow_mut()
                     .push(FetchCompletion {
-                        id,
-                        result: Err(FetchError::Blocked(
-                            "Reporting API delivery requires browser-owned CORS and redirect policy"
-                                .into(),
-                        )),
-                    });
+                    id,
+                    result: Err(FetchError::Blocked(
+                        "Reporting API delivery requires browser-owned CORS and redirect policy"
+                            .into(),
+                    )),
+                });
                 return;
             };
             cors_registry.set(
