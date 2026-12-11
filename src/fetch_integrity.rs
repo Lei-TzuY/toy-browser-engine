@@ -383,7 +383,10 @@ mod tests {
     fn strict_verifier_fails_closed_on_malformed_and_unsupported_metadata() {
         assert!(bytes_match_integrity_strict("", b"ok"));
         assert!(bytes_match_integrity_strict("   \t ", b"ok"));
-        assert!(!bytes_match_integrity_strict("md5-deadbeef sha999-anything", b"ok"));
+        assert!(!bytes_match_integrity_strict(
+            "md5-deadbeef sha999-anything",
+            b"ok"
+        ));
         assert!(!bytes_match_integrity_strict(
             "\nsha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             b"ok"
@@ -404,7 +407,8 @@ mod tests {
 
     #[test]
     fn url_safe_base64_and_mixed_alphabets_are_handled_consistently() {
-        let url_safe_384 = "sha384-xGY5-2SLy7sVzWpRRtIYtTmlK8feFq07VSi1ixAtRoi5HuFeR2Lz-5roxSCgi6m1";
+        let url_safe_384 =
+            "sha384-xGY5-2SLy7sVzWpRRtIYtTmlK8feFq07VSi1ixAtRoi5HuFeR2Lz-5roxSCgi6m1";
         assert!(bytes_match_integrity_strict(url_safe_384, b"ok"));
         assert!(!bytes_match_integrity_strict(url_safe_384, b"tampered"));
         let mixed = "sha384-xGY5+2SLy7sVzWpRRtIYtTmlK8feFq07VSi1ixAtRoi5HuFeR2Lz-5roxSCgi6m1";
