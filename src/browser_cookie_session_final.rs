@@ -38,10 +38,10 @@ use crate::net::{
     DefaultNetwork, FetchCompletion, FetchError, FetchRequest, FetchResponse, HeaderMap, LoadError,
     Method, NetworkBackend, ResourceLoader, Url,
 };
+use crate::referrer_policy::RedirectReferrerState;
 use crate::reporting_coordinator::ReportingCoordinator;
 use crate::reporting_endpoints::ReportingEndpoints;
 use crate::reporting_retry::ReportingRetryPolicy;
-use crate::referrer_policy::RedirectReferrerState;
 use crate::reporting_scheduler::{
     is_reporting_fetch_id, REPORTING_FETCH_ID_BASE, REPORTING_FETCH_ID_NAMESPACE_SIZE,
 };
@@ -135,34 +135,40 @@ impl NetworkBackend for ReportingAwareNetwork {
     fn start(&self, id: crate::net::FetchId, request: FetchRequest) {
         if is_reporting_fetch_id(id) {
             let Some(source_origin) = request.initiator.clone() else {
-                self.reporting_completions.borrow_mut().push(FetchCompletion {
-                    id,
-                    result: Err(FetchError::Blocked(
-                        "Reporting API request has no committed document origin".into(),
-                    )),
-                });
+                self.reporting_completions
+                    .borrow_mut()
+                    .push(FetchCompletion {
+                        id,
+                        result: Err(FetchError::Blocked(
+                            "Reporting API request has no committed document origin".into(),
+                        )),
+                    });
                 return;
             };
             let Ok(source_url) = Url::parse(&source_origin.header_value()) else {
-                self.reporting_completions.borrow_mut().push(FetchCompletion {
-                    id,
-                    result: Err(FetchError::Blocked(
-                        "Reporting API request has an opaque document origin".into(),
-                    )),
-                });
+                self.reporting_completions
+                    .borrow_mut()
+                    .push(FetchCompletion {
+                        id,
+                        result: Err(FetchError::Blocked(
+                            "Reporting API request has an opaque document origin".into(),
+                        )),
+                    });
                 return;
             };
             let (Some(cors_registry), Some(redirect_registry)) = (
                 self.cors_redirect_policy_registry.as_ref(),
                 self.redirect_policy_registry.as_ref(),
             ) else {
-                self.reporting_completions.borrow_mut().push(FetchCompletion {
-                    id,
-                    result: Err(FetchError::Blocked(
-                        "Reporting API delivery requires browser-owned CORS and redirect policy"
-                            .into(),
-                    )),
-                });
+                self.reporting_completions
+                    .borrow_mut()
+                    .push(FetchCompletion {
+                        id,
+                        result: Err(FetchError::Blocked(
+                            "Reporting API delivery requires browser-owned CORS and redirect policy"
+                                .into(),
+                        )),
+                    });
                 return;
             };
             cors_registry.set(
