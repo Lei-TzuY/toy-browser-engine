@@ -156,19 +156,24 @@ impl NetworkBackend for ReportingAwareNetwork {
                     });
                 return;
             };
-            let (Some(cors_registry), Some(redirect_registry)) = (
+            let (
+                Some(cookie_registry),
+                Some(cors_registry),
+                Some(redirect_registry),
+            ) = (
+                self.cookie_policy_registry.as_ref(),
                 self.cors_redirect_policy_registry.as_ref(),
                 self.redirect_policy_registry.as_ref(),
             ) else {
                 self.reporting_completions
                     .borrow_mut()
                     .push(FetchCompletion {
-                    id,
-                    result: Err(FetchError::Blocked(
-                        "Reporting API delivery requires browser-owned CORS and redirect policy"
-                            .into(),
-                    )),
-                });
+                        id,
+                        result: Err(FetchError::Blocked(
+                            "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy"
+                                .into(),
+                        )),
+                    });
                 return;
             };
             cors_registry.set(
@@ -184,12 +189,10 @@ impl NetworkBackend for ReportingAwareNetwork {
             // rather than allowing a configured endpoint to forward report
             // contents to a second origin or rewrite the POST body.
             redirect_registry.set(id, FetchRedirectMode::Error);
-            if let Some(registry) = &self.cookie_policy_registry {
-                registry.set(
-                    id,
-                    CookieRequestPolicy::omit(SameSiteRequestContext::same_site(request.method)),
-                );
-            }
+            cookie_registry.set(
+                id,
+                CookieRequestPolicy::omit(SameSiteRequestContext::same_site(request.method)),
+            );
         }
         self.inner.start(id, request);
     }
