@@ -281,6 +281,16 @@ fn report_only_coep_and_integrity_violations_are_sent_without_blocking_or_creden
         preflight.headers.get("origin").as_deref(),
         Some("https://page.test")
     );
+    assert_eq!(
+        preflight.headers.get("access-control-request-method").as_deref(),
+        Some("POST")
+    );
+    assert_eq!(
+        preflight.headers.get("access-control-request-headers").as_deref(),
+        Some("content-type")
+    );
+    assert!(preflight.headers.get("cookie").is_none());
+    assert!(preflight.headers.get("referer").is_none());
 
     let body = report_body(&network);
     assert!(body.contains(r#""type":"coep""#));
@@ -606,13 +616,13 @@ fn report_delivery_retries_after_backoff_and_completes_through_reporting_router(
 #[test]
 fn settle_network_drains_reporting_delivery_without_page_fetches() {
     let (mut browser, network, _) = browser_with_policies(&[
-        ("Reporting-Endpoints", r#"sri="https://page.test/collect""#),
+        ("Reporting-Endpoints", r#"sri="https://reports.test/collect""#),
         (
             "Integrity-Policy-Report-Only",
             "blocked-destinations=(script), endpoints=(sri)",
         ),
     ]);
-    network.respond_with(SAME_ORIGIN_ENDPOINT, 204, "text/plain", Vec::new());
+    network.respond(REPORT_ENDPOINT, cors_report_response(REPORT_ENDPOINT, 204));
     network.set_auto_complete(true);
 
     assert!(matches!(
@@ -620,10 +630,14 @@ fn settle_network_drains_reporting_delivery_without_page_fetches() {
         BrokerToRenderer::SubresourceResponse { .. }
     ));
 
-    // No page Fetch is pending here: the only outstanding network operation
-    // belongs to Reporting API and must still be drained by settle_network.
+    // No page Fetch is pending here: the only outstanding network operations
+    // are the Reporting API's OPTIONS preflight and POST, both drained by
+    // settle_network.
     browser.settle_network(8);
-    assert_eq!(network.requests().len(), 1);
+    let requests = network.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method.as_str(), "OPTIONS");
+    assert_eq!(requests[1].method.as_str(), "POST");
     assert!(browser.reporting_coordinator_handle().borrow().is_idle());
     assert_eq!(browser.document_mut().deliver_network_completions(), 0);
 }
