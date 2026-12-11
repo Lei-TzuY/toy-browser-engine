@@ -119,6 +119,24 @@ fn mediate_with_integrity(
     destination: &str,
     integrity: Option<&str>,
 ) -> BrokerToRenderer {
+    mediate_with_mode_and_integrity(
+        browser,
+        request_id,
+        target,
+        destination,
+        "no-cors",
+        integrity,
+    )
+}
+
+fn mediate_with_mode_and_integrity(
+    browser: &Browser,
+    request_id: u64,
+    target: &str,
+    destination: &str,
+    mode: &str,
+    integrity: Option<&str>,
+) -> BrokerToRenderer {
     let tab_id = 17;
     let context = TabSecurityContext::from_document_url(
         tab_id,
@@ -137,7 +155,7 @@ fn mediate_with_integrity(
         request_id,
         url: target.to_string(),
         destination: destination.to_string(),
-        mode: "no-cors".into(),
+        mode: mode.into(),
         integrity: integrity.map(str::to_string),
         extra_headers: Vec::new(),
     };
@@ -307,22 +325,11 @@ fn committed_integrity_policy_report_only_never_blocks_script() {
 }
 
 #[test]
-fn valid_element_sri_metadata_still_satisfies_enforced_integrity_policy() {
-    let loader = PolicyLoader::default();
-    loader.insert(response(
-        PAGE,
-        "text/html",
-        b"<html><body>policy</body></html>",
+fn no_cors_same_origin_sri_metadata_does_not_bypass_enforced_integrity_policy() {
+    let (browser, loader) = sandboxed_browser(
         &[("integrity-policy", "blocked-destinations=(script)")],
-    ));
-    loader.insert(response(
         SAME_ORIGIN_SCRIPT,
-        "application/javascript",
-        b"hello",
-        &[],
-    ));
-    let browser =
-        Browser::open_sandboxed(Box::new(loader), &url(PAGE)).expect("sandboxed document loads");
+    );
 
     let result = mediate_with_integrity(
         &browser,
@@ -332,9 +339,36 @@ fn valid_element_sri_metadata_still_satisfies_enforced_integrity_policy() {
         Some("sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="),
     );
     assert!(
-        matches!(result, BrokerToRenderer::SubresourceResponse { .. }),
-        "valid same-origin element SRI metadata must continue to satisfy Integrity-Policy: {result:?}"
+        matches!(result, BrokerToRenderer::SubresourceDenied { ref reason, .. }
+            if reason.contains("PolicyBlocked")),
+        "no-cors mode must remain blocked even with valid SRI metadata: {result:?}"
     );
+    assert!(
+        loader.requests().is_empty(),
+        "Integrity-Policy must block the request before the resource is fetched"
+    );
+}
+
+#[test]
+fn same_origin_mode_valid_sri_metadata_satisfies_enforced_integrity_policy() {
+    let (browser, loader) = sandboxed_browser(
+        &[("integrity-policy", "blocked-destinations=(script)")],
+        SAME_ORIGIN_SCRIPT,
+    );
+
+    let result = mediate_with_mode_and_integrity(
+        &browser,
+        12,
+        SAME_ORIGIN_SCRIPT,
+        "script",
+        "same-origin",
+        Some("sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="),
+    );
+    assert!(
+        matches!(result, BrokerToRenderer::SubresourceResponse { .. }),
+        "valid SRI metadata in same-origin mode must satisfy Integrity-Policy: {result:?}"
+    );
+    assert_eq!(loader.requests().len(), 1);
 }
 
 #[test]
