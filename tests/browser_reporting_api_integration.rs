@@ -356,14 +356,15 @@ fn cross_origin_reporting_requires_cors_preflight_and_fails_closed_without_appro
         .is_some());
     assert_eq!(
         browser.reporting_coordinator_handle().borrow().retry_len(),
-        1,
-        "failed CORS preflight must be retained as a retryable delivery failure"
+        0,
+        "failed CORS preflight is a permanent policy block and must not retry"
     );
+    assert!(browser.reporting_coordinator_handle().borrow().is_idle());
 }
 
 #[test]
 fn actual_cors_failure_invalidates_the_cached_reporting_preflight_grant() {
-    let (mut browser, network, clock) = browser_with_policies(&[
+    let (mut browser, network, _clock) = browser_with_policies(&[
         (
             "Reporting-Endpoints",
             r#"sri="https://reports.test/collect""#,
@@ -403,10 +404,15 @@ fn actual_cors_failure_invalidates_the_cached_reporting_preflight_grant() {
     browser.pump_reporting();
     assert_eq!(
         browser.reporting_coordinator_handle().borrow().retry_len(),
-        1
+        0,
+        "permanent CORS failure must not enter retry queue"
     );
+    assert!(browser.reporting_coordinator_handle().borrow().is_idle());
 
-    clock.advance_ms(1_000.0);
+    assert!(matches!(
+        mediate_script(&browser, 13),
+        BrokerToRenderer::SubresourceResponse { .. }
+    ));
     browser.pump_reporting();
     let requests = network.requests();
     assert_eq!(requests.len(), 3);
@@ -475,8 +481,10 @@ fn report_delivery_redirect_is_rejected_and_credentials_remain_omitted() {
     assert_eq!(network.requests().len(), 1);
     assert_eq!(
         browser.reporting_coordinator_handle().borrow().retry_len(),
-        1
+        0,
+        "a permanently rejected redirect must not enter retry queue"
     );
+    assert!(browser.reporting_coordinator_handle().borrow().is_idle());
 
     let cookies = browser
         .cookie_jar()
@@ -539,9 +547,10 @@ fn report_delivery_cross_origin_redirect_is_blocked() {
         .all(|request| request.url != url(ATTACKER_ENDPOINT)));
     assert_eq!(
         browser.reporting_coordinator_handle().borrow().retry_len(),
-        1,
-        "a rejected redirect is retained under the bounded retry policy"
+        0,
+        "a rejected redirect is a permanent policy failure and must not retry"
     );
+    assert!(browser.reporting_coordinator_handle().borrow().is_idle());
 }
 
 #[test]

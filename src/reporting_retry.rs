@@ -224,7 +224,8 @@ impl ReportingRetryQueue {
         age_ms: u64,
     ) -> Option<ReportingRetryDecision> {
         match outcome {
-            ReportingDeliveryOutcome::Delivered { .. } => None,
+            ReportingDeliveryOutcome::Delivered { .. }
+            | ReportingDeliveryOutcome::PermanentFailure { .. } => None,
             ReportingDeliveryOutcome::Retryable { batch, .. } => {
                 Some(self.schedule_failure_with_age(batch, attempt, now_ms, age_ms))
             }

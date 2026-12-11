@@ -401,14 +401,16 @@ impl ReportingDeliveryRuntime {
         for outcome in outcomes {
             let id = match &outcome {
                 ReportingDeliveryOutcome::Delivered { id, .. }
-                | ReportingDeliveryOutcome::Retryable { id, .. } => *id,
+                | ReportingDeliveryOutcome::Retryable { id, .. }
+                | ReportingDeliveryOutcome::PermanentFailure { id, .. } => *id,
             };
             let state = self.attempts.remove(&id).unwrap_or(ReportingAttemptState {
                 attempt: 1,
                 age_ms: 0,
             });
             let retry = match &outcome {
-                ReportingDeliveryOutcome::Delivered { .. } => None,
+                ReportingDeliveryOutcome::Delivered { .. }
+                | ReportingDeliveryOutcome::PermanentFailure { .. } => None,
                 ReportingDeliveryOutcome::Retryable { batch, .. } => {
                     Some(self.retries.schedule_failure_with_age_and_minimum_delay(
                         batch.clone(),

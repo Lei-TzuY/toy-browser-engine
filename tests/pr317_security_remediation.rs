@@ -996,3 +996,225 @@ fn p2_same_origin_and_cors_sri_verification_remain_preserved() {
         BrokerToRenderer::SubresourceResponse { ref body, .. } if body == b"ok"
     ));
 }
+
+// =========================================================================
+// P2: Permanent Policy Failures Must Not Retry
+// =========================================================================
+
+#[test]
+fn p2_permanent_mixed_content_block_does_not_retry_or_pin_retired_coordinator() {
+    let page_one = "https://page.test/one.html";
+    let page_two = "https://page.test/two.html";
+    let loader = TestLoader::default();
+    loader.insert(make_response(
+        page_one,
+        200,
+        "text/html",
+        b"<html></html>",
+        &[
+            (
+                "Reporting-Endpoints",
+                r#"local="http://127.0.0.1:8080/collect""#,
+            ),
+            (
+                "Integrity-Policy-Report-Only",
+                "blocked-destinations=(script), endpoints=(local)",
+            ),
+        ],
+    ));
+    loader.insert(make_response(
+        page_two,
+        200,
+        "text/html",
+        b"<html></html>",
+        &[],
+    ));
+
+    let (mut browser, network, _clock, _fetches) = open_browser(loader, page_one);
+    network.set_auto_complete(true);
+
+    let res = mediate(&browser, 40, CROSS_SITE_SCRIPT, "script", "no-cors", None);
+    assert!(matches!(res, BrokerToRenderer::SubresourceResponse { .. }));
+
+    browser.pump_reporting();
+    browser.pump_reporting();
+    assert!(
+        network.requests().is_empty(),
+        "mixed-content reporting endpoint must be blocked before wire dispatch"
+    );
+    assert_eq!(
+        browser.reporting_coordinator_handle().borrow().retry_len(),
+        0,
+        "permanent mixed-content FetchError::Blocked must not enter retry queue"
+    );
+    assert!(
+        browser.reporting_coordinator_handle().borrow().is_idle(),
+        "coordinator must become idle immediately after permanent policy failure"
+    );
+
+    browser
+        .navigate(&url(page_two))
+        .expect("navigation to page two succeeds");
+    assert_eq!(
+        browser.retired_reporting_coordinator_count(),
+        0,
+        "retired coordinator with permanent failure must not stay pinned"
+    );
+}
+
+#[test]
+fn p2_permanent_redirect_and_preflight_blocks_do_not_retry_while_transient_503_still_retries() {
+    let page = "https://page.test/index.html";
+    let same_origin_ep = "https://page.test/collect";
+    let cross_origin_ep = "https://reports.test/collect";
+    let transient_ep = "https://transient.test/collect";
+
+    // 1. Rejected reporting redirect (302) -> non-retryable.
+    {
+        let loader = TestLoader::default();
+        loader.insert(make_response(
+            page,
+            200,
+            "text/html",
+            b"<html></html>",
+            &[
+                ("Reporting-Endpoints", r#"sri="https://page.test/collect""#),
+                (
+                    "Integrity-Policy-Report-Only",
+                    "blocked-destinations=(script), endpoints=(sri)",
+                ),
+            ],
+        ));
+        let (mut browser, network, _clock, _fetches) = open_browser(loader, page);
+        let mut redir = make_response(same_origin_ep, 302, "text/plain", b"", &[]);
+        redir
+            .headers
+            .insert_raw("location", "https://evil.test/collect");
+        network.respond(same_origin_ep, redir);
+        network.set_auto_complete(true);
+
+        assert!(matches!(
+            mediate(&browser, 41, CROSS_SITE_SCRIPT, "script", "no-cors", None),
+            BrokerToRenderer::SubresourceResponse { .. }
+        ));
+        browser.pump_reporting();
+        browser.document_mut().deliver_network_completions();
+        browser.pump_reporting();
+
+        assert_eq!(
+            browser.reporting_coordinator_handle().borrow().retry_len(),
+            0
+        );
+        assert!(browser.reporting_coordinator_handle().borrow().is_idle());
+    }
+
+    // 2. Failed CORS preflight (no ACAO) -> non-retryable.
+    {
+        let loader = TestLoader::default();
+        loader.insert(make_response(
+            page,
+            200,
+            "text/html",
+            b"<html></html>",
+            &[
+                (
+                    "Reporting-Endpoints",
+                    r#"sri="https://reports.test/collect""#,
+                ),
+                (
+                    "Integrity-Policy-Report-Only",
+                    "blocked-destinations=(script), endpoints=(sri)",
+                ),
+            ],
+        ));
+        let (mut browser, network, _clock, _fetches) = open_browser(loader, page);
+        network.respond_with(cross_origin_ep, 204, "text/plain", Vec::new());
+        network.set_auto_complete(true);
+
+        assert!(matches!(
+            mediate(&browser, 42, CROSS_SITE_SCRIPT, "script", "no-cors", None),
+            BrokerToRenderer::SubresourceResponse { .. }
+        ));
+        browser.pump_reporting();
+        browser.document_mut().deliver_network_completions();
+        browser.pump_reporting();
+
+        assert_eq!(
+            browser.reporting_coordinator_handle().borrow().retry_len(),
+            0
+        );
+        assert!(browser.reporting_coordinator_handle().borrow().is_idle());
+    }
+
+    // 3. Transient HTTP 503 after valid preflight -> STILL retries according to policy!
+    {
+        let loader = TestLoader::default();
+        loader.insert(make_response(
+            page,
+            200,
+            "text/html",
+            b"<html></html>",
+            &[
+                (
+                    "Reporting-Endpoints",
+                    r#"sri="https://transient.test/collect""#,
+                ),
+                (
+                    "Integrity-Policy-Report-Only",
+                    "blocked-destinations=(script), endpoints=(sri)",
+                ),
+            ],
+        ));
+        let (mut browser, network, clock, _fetches) = open_browser(loader, page);
+        let mut preflight_ok = make_response(transient_ep, 204, "text/plain", b"", &[]);
+        preflight_ok
+            .headers
+            .insert_raw("access-control-allow-origin", "https://page.test");
+        preflight_ok
+            .headers
+            .insert_raw("access-control-allow-methods", "POST");
+        preflight_ok
+            .headers
+            .insert_raw("access-control-allow-headers", "content-type");
+        network.respond(transient_ep, preflight_ok);
+        network.set_auto_complete(false);
+
+        assert!(matches!(
+            mediate(&browser, 43, CROSS_SITE_SCRIPT, "script", "no-cors", None),
+            BrokerToRenderer::SubresourceResponse { .. }
+        ));
+        browser.pump_reporting();
+
+        let (preflight_id, _) = network.pending()[0].clone();
+        let mut preflight_resp = make_response(transient_ep, 204, "text/plain", b"", &[]);
+        preflight_resp
+            .headers
+            .insert_raw("access-control-allow-origin", "*");
+        preflight_resp
+            .headers
+            .insert_raw("access-control-allow-methods", "POST");
+        preflight_resp
+            .headers
+            .insert_raw("access-control-allow-headers", "content-type");
+        assert!(network.complete_with(preflight_id, Ok(preflight_resp)));
+        browser.document_mut().deliver_network_completions();
+
+        let (post_id, _) = network.pending()[0].clone();
+        let mut unavailable = make_response(transient_ep, 503, "text/plain", b"", &[]);
+        unavailable
+            .headers
+            .insert_raw("access-control-allow-origin", "*");
+        assert!(network.complete_with(post_id, Ok(unavailable)));
+        browser.document_mut().deliver_network_completions();
+        browser.pump_reporting();
+
+        assert_eq!(
+            browser.reporting_coordinator_handle().borrow().retry_len(),
+            1,
+            "transient 503 must still schedule retry"
+        );
+        clock.advance_ms(1_000.0);
+        browser.pump_reporting();
+        assert_eq!(network.requests().len(), 3);
+    }
+}

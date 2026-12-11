@@ -47,6 +47,24 @@ pub enum ReportingDeliveryOutcome {
         batch: ReportingDeliveryBatch,
         failure: ReportingDeliveryFailure,
     },
+    PermanentFailure {
+        id: FetchId,
+        batch: ReportingDeliveryBatch,
+        failure: ReportingDeliveryFailure,
+    },
+}
+
+fn is_terminal_fetch_error(error: &FetchError) -> bool {
+    matches!(
+        error,
+        FetchError::Blocked(_)
+            | FetchError::InvalidUrl(_)
+            | FetchError::UnsupportedScheme(_)
+            | FetchError::UnsupportedMethod(_)
+            | FetchError::BadRequest(_)
+            | FetchError::TooManyRedirects(_)
+            | FetchError::Aborted
+    )
 }
 
 /// Small transport scheduler dedicated to Reporting API traffic.
@@ -206,6 +224,13 @@ impl ReportingDeliveryScheduler {
                     batch,
                     failure: ReportingDeliveryFailure::HttpStatus(response.status),
                 },
+                Err(error) if is_terminal_fetch_error(&error) => {
+                    ReportingDeliveryOutcome::PermanentFailure {
+                        id: completion.id,
+                        batch,
+                        failure: ReportingDeliveryFailure::Network(error),
+                    }
+                }
                 Err(error) => ReportingDeliveryOutcome::Retryable {
                     id: completion.id,
                     batch,
@@ -379,6 +404,30 @@ mod tests {
             outcomes.as_slice(),
             [ReportingDeliveryOutcome::Retryable {
                 failure: ReportingDeliveryFailure::Network(FetchError::Timeout(_)),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn terminal_policy_block_produces_permanent_failure_outcome() {
+        let network = ManualNetwork::new();
+        network.fail(
+            "https://reports.test/collect",
+            FetchError::Blocked("mixed content".into()),
+        );
+        network.set_auto_complete(true);
+        let mut scheduler = ReportingDeliveryScheduler::new();
+        scheduler
+            .queue(batch("https://reports.test/collect"), 0, "ua")
+            .unwrap();
+        scheduler.dispatch(&network);
+        let (outcomes, unhandled) = scheduler.process_completions(network.poll());
+        assert!(unhandled.is_empty());
+        assert!(matches!(
+            outcomes.as_slice(),
+            [ReportingDeliveryOutcome::PermanentFailure {
+                failure: ReportingDeliveryFailure::Network(FetchError::Blocked(_)),
                 ..
             }]
         ));

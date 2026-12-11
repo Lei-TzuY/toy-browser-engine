@@ -270,7 +270,8 @@ impl ReportingCoordinator {
         for endpoint_url in completed.iter().filter_map(|completion| {
             let endpoint_url = match &completion.outcome {
                 ReportingDeliveryOutcome::Delivered { batch, .. }
-                | ReportingDeliveryOutcome::Retryable { batch, .. } => &batch.endpoint_url,
+                | ReportingDeliveryOutcome::Retryable { batch, .. }
+                | ReportingDeliveryOutcome::PermanentFailure { batch, .. } => &batch.endpoint_url,
             };
             self.endpoints
                 .is_removed(endpoint_url)
