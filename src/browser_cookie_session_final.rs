@@ -124,6 +124,7 @@ struct ReportingAwareNetwork {
     cors_redirect_policy_registry: Option<FetchCorsRedirectPolicyRegistry>,
     redirect_policy_registry: Option<FetchRedirectPolicyRegistry>,
     pending_preflights: RefCell<HashMap<FetchId, ReportingPreflight>>,
+    approved_preflights: RefCell<HashMap<FetchId, (String, Url)>>,
     reporting_completions: RefCell<Vec<FetchCompletion>>,
 }
 
@@ -144,6 +145,7 @@ impl ReportingAwareNetwork {
             cors_redirect_policy_registry,
             redirect_policy_registry,
             pending_preflights: RefCell::new(HashMap::new()),
+            approved_preflights: RefCell::new(HashMap::new()),
             reporting_completions: RefCell::new(Vec::new()),
         }
     }
@@ -217,6 +219,7 @@ impl NetworkBackend for ReportingAwareNetwork {
         let requested_headers = cors_unsafe_request_header_names(&request.headers);
         let needs_preflight = cross_origin
             && (!is_cors_safelisted_method(request.method) || !requested_headers.is_empty());
+        let mut preflight_cache_hit = false;
 
         if needs_preflight {
             let now_ms = self.clock.now_ms().max(0.0) as u64;
@@ -231,7 +234,9 @@ impl NetworkBackend for ReportingAwareNetwork {
                 request.method,
                 &requested_headers,
             );
-            if !cached {
+            if cached {
+                preflight_cache_hit = true;
+            } else {
                 if !self.configure_request_policy(id, &source_url, Method::Options, true) {
                     self.blocked_completion(
                         id,
@@ -263,11 +268,24 @@ impl NetworkBackend for ReportingAwareNetwork {
         }
 
         if !self.configure_request_policy(id, &source_url, request.method, false) {
+            if preflight_cache_hit {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &source_origin_value,
+                    &source_origin_value,
+                    &request.url,
+                );
+            }
             self.blocked_completion(
                 id,
                 "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy",
             );
             return;
+        }
+        if preflight_cache_hit {
+            self.approved_preflights
+                .borrow_mut()
+                .insert(id, (source_origin_value, request.url.clone()));
         }
         self.inner.start(id, request);
     }
@@ -282,6 +300,18 @@ impl NetworkBackend for ReportingAwareNetwork {
 
             let pending = self.pending_preflights.borrow_mut().remove(&completion.id);
             let Some(pending) = pending else {
+                if let Some((source_origin, target_url)) =
+                    self.approved_preflights.borrow_mut().remove(&completion.id)
+                {
+                    if completion.result.is_err() {
+                        clear_preflight_permissions(
+                            &self.cookie_jar,
+                            &source_origin,
+                            &source_origin,
+                            &target_url,
+                        );
+                    }
+                }
                 self.reporting_completions.borrow_mut().push(completion);
                 continue;
             };
@@ -335,6 +365,12 @@ impl NetworkBackend for ReportingAwareNetwork {
                 pending.actual_request.method,
                 false,
             ) {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.source_origin,
+                    &pending.source_origin,
+                    &pending.actual_request.url,
+                );
                 completion.result = Err(FetchError::Blocked(
                     "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy"
                         .into(),
@@ -342,6 +378,10 @@ impl NetworkBackend for ReportingAwareNetwork {
                 self.reporting_completions.borrow_mut().push(completion);
                 continue;
             }
+            self.approved_preflights.borrow_mut().insert(
+                completion.id,
+                (pending.source_origin, pending.actual_request.url.clone()),
+            );
             self.inner.start(completion.id, pending.actual_request);
         }
         page_completions
@@ -349,6 +389,7 @@ impl NetworkBackend for ReportingAwareNetwork {
 
     fn cancel(&self, id: FetchId) {
         self.pending_preflights.borrow_mut().remove(&id);
+        self.approved_preflights.borrow_mut().remove(&id);
         self.reporting_completions
             .borrow_mut()
             .retain(|completion| completion.id != id);
