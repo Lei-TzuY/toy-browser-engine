@@ -504,10 +504,7 @@ fn enforced_coep_and_integrity_violations_still_block_and_report() {
 #[test]
 fn report_delivery_retries_after_backoff_and_completes_through_reporting_router() {
     let (mut browser, network, clock) = browser_with_policies(&[
-        (
-            "Reporting-Endpoints",
-            r#"sri="https://page.test/collect""#,
-        ),
+        ("Reporting-Endpoints", r#"sri="https://page.test/collect""#),
         (
             "Integrity-Policy-Report-Only",
             "blocked-destinations=(script), endpoints=(sri)",
@@ -543,10 +540,7 @@ fn report_delivery_retries_after_backoff_and_completes_through_reporting_router(
 #[test]
 fn settle_network_drains_reporting_delivery_without_page_fetches() {
     let (mut browser, network, _) = browser_with_policies(&[
-        (
-            "Reporting-Endpoints",
-            r#"sri="https://page.test/collect""#,
-        ),
+        ("Reporting-Endpoints", r#"sri="https://page.test/collect""#),
         (
             "Integrity-Policy-Report-Only",
             "blocked-destinations=(script), endpoints=(sri)",
@@ -571,10 +565,7 @@ fn settle_network_drains_reporting_delivery_without_page_fetches() {
 #[test]
 fn endpoint_410_removes_group_and_prevents_future_delivery() {
     let (mut browser, network, _) = browser_with_policies(&[
-        (
-            "Reporting-Endpoints",
-            r#"sri="https://page.test/collect""#,
-        ),
+        ("Reporting-Endpoints", r#"sri="https://page.test/collect""#),
         (
             "Integrity-Policy-Report-Only",
             "blocked-destinations=(script), endpoints=(sri)",
