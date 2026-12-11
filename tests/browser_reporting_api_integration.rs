@@ -356,6 +356,62 @@ fn cross_origin_reporting_requires_cors_preflight_and_fails_closed_without_appro
 }
 
 #[test]
+fn actual_cors_failure_invalidates_the_cached_reporting_preflight_grant() {
+    let (mut browser, network, clock) = browser_with_policies(&[
+        (
+            "Reporting-Endpoints",
+            r#"sri="https://reports.test/collect""#,
+        ),
+        (
+            "Integrity-Policy-Report-Only",
+            "blocked-destinations=(script), endpoints=(sri)",
+        ),
+    ]);
+    network.set_auto_complete(false);
+
+    assert!(matches!(
+        mediate_script(&browser, 12),
+        BrokerToRenderer::SubresourceResponse { .. }
+    ));
+    browser.pump_reporting();
+
+    let (preflight_id, _) = network
+        .pending()
+        .first()
+        .cloned()
+        .expect("cross-origin report must begin with OPTIONS");
+    assert_eq!(network.requests()[0].method.as_str(), "OPTIONS");
+    assert!(network.complete_with(
+        preflight_id,
+        Ok(cors_report_response(REPORT_ENDPOINT, 204)),
+    ));
+    assert_eq!(browser.document_mut().deliver_network_completions(), 0);
+
+    let (post_id, _) = network
+        .pending()
+        .first()
+        .cloned()
+        .expect("successful preflight must dispatch POST");
+    assert_eq!(network.requests()[1].method.as_str(), "POST");
+    let missing_cors_grant =
+        FetchResponse::synthetic(url(REPORT_ENDPOINT), 204, Some("text/plain"), Vec::new());
+    assert!(network.complete_with(post_id, Ok(missing_cors_grant)));
+    assert_eq!(browser.document_mut().deliver_network_completions(), 0);
+    browser.pump_reporting();
+    assert_eq!(browser.reporting_coordinator_handle().borrow().retry_len(), 1);
+
+    clock.advance_ms(1_000.0);
+    browser.pump_reporting();
+    let requests = network.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[2].method.as_str(),
+        "OPTIONS",
+        "an actual-response CORS failure must clear the cached preflight grant"
+    );
+}
+
+#[test]
 fn report_delivery_redirect_is_rejected_and_credentials_remain_omitted() {
     const REDIRECTED_ENDPOINT: &str = "https://page.test/collect-v2";
     let (mut browser, network, _) = browser_with_policies_single_hop(&[
