@@ -534,13 +534,9 @@ fn enforced_integrity_policy_blocks_before_fetch_and_sends_violation_report() {
     let fetches = loader.fetches.clone();
     let network = Rc::new(ManualNetwork::new());
     let clock = Rc::new(ManualClock::new());
-    let mut browser = Browser::open_with_single_hop_network(
-        Box::new(loader),
-        network.clone(),
-        &url(PAGE),
-        clock,
-    )
-    .expect("Browser commits the enforced Integrity-Policy document");
+    let mut browser =
+        Browser::open_with_single_hop_network(Box::new(loader), network.clone(), &url(PAGE), clock)
+            .expect("Browser commits the enforced Integrity-Policy document");
     network.respond_with(SAME_ORIGIN_ENDPOINT, 204, "text/plain", Vec::new());
     network.set_auto_complete(true);
 
