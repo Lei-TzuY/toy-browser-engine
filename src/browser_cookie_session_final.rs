@@ -286,8 +286,8 @@ impl NetworkBackend for ReportingAwareNetwork {
                 continue;
             };
 
-            let response = match completion.result.as_ref() {
-                Ok(response) => response.clone(),
+            let response = match completion.result.clone() {
+                Ok(response) => response,
                 Err(error) => {
                     clear_preflight_permissions(
                         &self.cookie_jar,
@@ -295,7 +295,7 @@ impl NetworkBackend for ReportingAwareNetwork {
                         &pending.source_origin,
                         &pending.actual_request.url,
                     );
-                    completion.result = Err(error.clone());
+                    completion.result = Err(error);
                     self.reporting_completions.borrow_mut().push(completion);
                     continue;
                 }
