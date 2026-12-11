@@ -11,9 +11,8 @@ use crate::reporting_delivery::{ReportingDeliveryBatch, REPORTING_CONTENT_TYPE};
 ///
 /// The request is intentionally constructed from a fresh header list. Reporting
 /// delivery is browser-generated traffic, so authored page headers, cookies,
-/// Origin, and Referer state are not inherited here. A higher-level scheduler
-/// may add browser-owned transport policy, but must not merge script headers
-/// into this request.
+/// and Referer state are not inherited here. The Origin header is derived from
+/// the committed document URL in the report, not from renderer-controlled data.
 pub fn build_reporting_delivery_request(
     batch: &ReportingDeliveryBatch,
     age_ms: u64,
@@ -34,11 +33,9 @@ pub fn build_reporting_delivery_request(
         .and_then(|resolved| Url::parse(&resolved.report.body.document_url).ok())
     {
         let source_origin = Origin::of(&source_url);
-        if source_origin != Origin::of(&batch.endpoint_url) {
-            request
-                .headers
-                .insert_raw("origin", &source_origin.header_value());
-        }
+        request
+            .headers
+            .insert_raw("origin", &source_origin.header_value());
         request.initiator = Some(source_origin);
     }
     request
