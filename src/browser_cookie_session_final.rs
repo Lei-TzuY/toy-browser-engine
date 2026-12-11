@@ -156,11 +156,7 @@ impl NetworkBackend for ReportingAwareNetwork {
                     });
                 return;
             };
-            let (
-                Some(cookie_registry),
-                Some(cors_registry),
-                Some(redirect_registry),
-            ) = (
+            let (Some(cookie_registry), Some(cors_registry), Some(redirect_registry)) = (
                 self.cookie_policy_registry.as_ref(),
                 self.cors_redirect_policy_registry.as_ref(),
                 self.redirect_policy_registry.as_ref(),
