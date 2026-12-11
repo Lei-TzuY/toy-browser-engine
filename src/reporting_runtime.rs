@@ -344,7 +344,13 @@ impl ReportingDeliveryRuntime {
         let mut queued = Vec::with_capacity(ready.len());
 
         for entry in ready {
-            let retry_age_ms = age_ms.max(entry.minimum_age_ms);
+            // `minimum_age_ms` is the age at the scheduled retry deadline.
+            // Include any additional time the event loop spent asleep or busy
+            // after that deadline so a delayed retry never understates report age.
+            let deadline_overrun_ms = now_ms.saturating_sub(entry.ready_at_ms);
+            let retry_age_ms = age_ms.max(
+                entry.minimum_age_ms.saturating_add(deadline_overrun_ms),
+            );
             let id = self
                 .scheduler
                 .queue(entry.batch, retry_age_ms, user_agent)
@@ -490,6 +496,31 @@ mod tests {
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].1, 2);
         assert_eq!(runtime.retry_len(), 0);
+    }
+
+    #[test]
+    fn retry_age_includes_time_after_the_retry_deadline() {
+        let network = ManualNetwork::new();
+        let url = Url::parse("https://reports.test/collect").unwrap();
+        let response = FetchResponse::synthetic(url, 503, Some("text/plain"), Vec::new());
+        network.respond("https://reports.test/collect", response);
+        network.set_auto_complete(true);
+
+        let mut runtime = ReportingDeliveryRuntime::new(ReportingRetryPolicy::new(100, 1_000, 3));
+        runtime
+            .queue_initial(batch("https://reports.test/collect"), 250, "ua")
+            .unwrap();
+        runtime.dispatch(&network);
+        runtime.process_completions(network.poll(), 1_000);
+
+        // The retry was due at 1,100 ms with a minimum age of 350 ms.
+        // Dispatching 500 ms late must serialize an age of 850 ms.
+        let queued = runtime.queue_ready_retries(1_600, 0, "ua");
+        assert_eq!(queued.len(), 1);
+        runtime.dispatch(&network);
+        let requests = network.requests();
+        let retry_body = String::from_utf8(requests[1].body.clone().unwrap()).unwrap();
+        assert!(retry_body.contains("\\\"age\\\":850"), "{retry_body}");
     }
 
     #[test]
