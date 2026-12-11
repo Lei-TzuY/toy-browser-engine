@@ -41,8 +41,8 @@ use crate::input::{Key, KeyEvent};
 use crate::integrity_policy_headers::IntegrityPolicyContainer;
 use crate::navigation_network::NavigationNetwork;
 use crate::net::{
-    DefaultNetwork, FetchCompletion, FetchError, FetchId, FetchRequest, FetchResponse,
-    HeaderMap, LoadError, Method, NetworkBackend, ResourceLoader, Url,
+    DefaultNetwork, FetchCompletion, FetchError, FetchId, FetchRequest, FetchResponse, HeaderMap,
+    LoadError, Method, NetworkBackend, ResourceLoader, Url,
 };
 use crate::referrer_policy::RedirectReferrerState;
 use crate::reporting_coordinator::ReportingCoordinator;
