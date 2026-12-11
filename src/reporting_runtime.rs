@@ -520,7 +520,7 @@ mod tests {
         runtime.dispatch(&network);
         let requests = network.requests();
         let retry_body = String::from_utf8(requests[1].body.clone().unwrap()).unwrap();
-        assert!(retry_body.contains("\\\"age\\\":850"), "{retry_body}");
+        assert!(retry_body.contains("\"age\":850"), "{retry_body}");
     }
 
     #[test]
