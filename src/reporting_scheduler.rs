@@ -57,6 +57,7 @@ pub enum ReportingDeliveryOutcome {
 #[derive(Debug)]
 pub struct ReportingDeliveryScheduler {
     next_id: FetchId,
+    id_end_exclusive: FetchId,
     pending: Vec<(FetchId, ReportingDeliveryBatch)>,
     outbox: Vec<(FetchId, FetchRequest)>,
     limit: usize,
@@ -79,8 +80,10 @@ impl ReportingDeliveryScheduler {
     /// so deliveries from a previous page can finish without colliding with
     /// requests created by the replacement document.
     pub fn with_id_base(id_base: FetchId) -> Self {
+        let next_id = id_base | REPORTING_FETCH_ID_BASE;
         Self {
-            next_id: id_base | REPORTING_FETCH_ID_BASE,
+            next_id,
+            id_end_exclusive: next_id.saturating_add(REPORTING_FETCH_ID_NAMESPACE_SIZE),
             pending: Vec::new(),
             outbox: Vec::new(),
             limit: MAX_IN_FLIGHT_REPORTING_DELIVERIES,
@@ -115,15 +118,12 @@ impl ReportingDeliveryScheduler {
         age_ms: u64,
         user_agent: &str,
     ) -> Result<FetchId, FetchError> {
-        if self.pending.len() >= self.limit {
+        if self.pending.len() >= self.limit || self.next_id >= self.id_end_exclusive {
             return Err(FetchError::TooManyRequests);
         }
 
         let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        if self.next_id < REPORTING_FETCH_ID_BASE {
-            self.next_id = REPORTING_FETCH_ID_BASE;
-        }
+        self.next_id = self.next_id.saturating_add(1);
 
         let request = build_reporting_delivery_request(&batch, age_ms, user_agent);
         self.pending.push((id, batch));
@@ -261,6 +261,22 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method.as_str(), "POST");
         assert_eq!(requests[0].url.to_string(), "https://reports.test/collect");
+    }
+
+    #[test]
+    fn id_allocation_fails_closed_at_the_reserved_namespace_boundary() {
+        let mut scheduler = ReportingDeliveryScheduler::new();
+        let last_id = scheduler.id_end_exclusive - 1;
+        scheduler.next_id = last_id;
+
+        let id = scheduler
+            .queue(batch("https://reports.test/collect"), 0, "ua")
+            .unwrap();
+        assert_eq!(id, last_id);
+        assert!(matches!(
+            scheduler.queue(batch("https://reports.test/collect"), 0, "ua"),
+            Err(FetchError::TooManyRequests)
+        ));
     }
 
     #[test]
