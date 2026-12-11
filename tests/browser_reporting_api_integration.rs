@@ -173,6 +173,10 @@ fn mediate_script(browser: &Browser, request_id: u64) -> BrokerToRenderer {
 }
 
 fn report_body(network: &ManualNetwork) -> String {
+    report_body_for(network, REPORT_ENDPOINT)
+}
+
+fn report_body_for(network: &ManualNetwork, endpoint: &str) -> String {
     let requests = network.requests();
     let posts: Vec<_> = requests
         .iter()
@@ -183,7 +187,7 @@ fn report_body(network: &ManualNetwork) -> String {
         1,
         "one endpoint should receive one coalesced POST"
     );
-    assert_eq!(posts[0].url, url(REPORT_ENDPOINT));
+    assert_eq!(posts[0].url, url(endpoint));
     String::from_utf8(posts[0].body.clone().expect("report POST has a body"))
         .expect("report body is UTF-8")
 }
@@ -554,10 +558,14 @@ fn enforced_integrity_policy_blocks_before_fetch_and_sends_violation_report() {
     browser.pump_reporting();
     drain_reporting(&mut browser);
     let requests = network.requests();
-    assert_eq!(requests.len(), 1, "the violation report uses its same-origin endpoint");
+    assert_eq!(
+        requests.len(),
+        1,
+        "the violation report uses its same-origin endpoint"
+    );
     assert_eq!(requests[0].method.as_str(), "POST");
     assert_eq!(requests[0].url, url(SAME_ORIGIN_ENDPOINT));
-    let body = report_body(&network);
+    let body = report_body_for(&network, SAME_ORIGIN_ENDPOINT);
     assert!(body.contains(r#""type":"integrity-violation""#));
     assert!(body.contains(r#""reportOnly":false"#));
     assert!(browser.reporting_coordinator_handle().borrow().is_idle());
