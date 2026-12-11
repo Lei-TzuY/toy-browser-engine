@@ -363,7 +363,7 @@ fn same_origin_mode_valid_sri_metadata_satisfies_enforced_integrity_policy() {
         SAME_ORIGIN_SCRIPT,
         "script",
         "same-origin",
-        Some("sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="),
+        Some("sha256-T1YEXClWF9CUhD2vRqC2ZkctVhPSMrn+MCIkJI7U02I="),
     );
     assert!(
         matches!(result, BrokerToRenderer::SubresourceResponse { .. }),
