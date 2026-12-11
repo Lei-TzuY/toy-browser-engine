@@ -14,6 +14,11 @@ use crate::net::{FetchCompletion, FetchId, FetchRequest, NetworkBackend};
 /// Shared HSTS state for one browser session/profile.
 pub type HstsCacheRef = Rc<RefCell<HstsCache>>;
 
+/// Whether `host` is any IPv4 literal spelling recognized by WHATWG URL parsing.
+pub(crate) fn is_whatwg_ipv4_address(host: &str) -> bool {
+    whatwg_ipv4_address(host).is_some()
+}
+
 /// Parse the legacy IPv4 textual forms accepted by the WHATWG URL host parser.
 ///
 /// The engine's shared URL parser intentionally preserves RFC-3986 host

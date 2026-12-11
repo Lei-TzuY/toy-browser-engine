@@ -37,6 +37,7 @@ use crate::fetch_redirect_policy::{
     redirect_policy_registry_for_jar, FetchRedirectMode, FetchRedirectPolicyRegistry,
 };
 use crate::forms::{self, encode_form_entries, Submission, SubmissionMethod};
+use crate::hsts_network::{is_whatwg_ipv4_address, HstsCacheRef};
 use crate::input::{Key, KeyEvent};
 use crate::integrity_policy_headers::IntegrityPolicyContainer;
 use crate::navigation_network::NavigationNetwork;
@@ -119,6 +120,7 @@ struct ReportingPreflight {
 struct ReportingAwareNetwork {
     inner: Rc<dyn NetworkBackend>,
     cookie_jar: CookieJarRef,
+    hsts_cache: HstsCacheRef,
     clock: Rc<dyn Clock>,
     cookie_policy_registry: Option<CookiePolicyRegistry>,
     cors_redirect_policy_registry: Option<FetchCorsRedirectPolicyRegistry>,
@@ -132,6 +134,7 @@ impl ReportingAwareNetwork {
     fn new(
         inner: Rc<dyn NetworkBackend>,
         cookie_jar: CookieJarRef,
+        hsts_cache: HstsCacheRef,
         clock: Rc<dyn Clock>,
         cookie_policy_registry: Option<CookiePolicyRegistry>,
         cors_redirect_policy_registry: Option<FetchCorsRedirectPolicyRegistry>,
@@ -140,6 +143,7 @@ impl ReportingAwareNetwork {
         Self {
             inner,
             cookie_jar,
+            hsts_cache,
             clock,
             cookie_policy_registry,
             cors_redirect_policy_registry,
@@ -147,6 +151,16 @@ impl ReportingAwareNetwork {
             pending_preflights: RefCell::new(HashMap::new()),
             approved_preflights: RefCell::new(HashMap::new()),
             reporting_completions: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn effective_reporting_url(&self, url: &Url, now_ms: u64) -> Url {
+        let mut cache = self.hsts_cache.borrow_mut();
+        cache.purge_expired(now_ms);
+        if is_whatwg_ipv4_address(url.host()) {
+            url.clone()
+        } else {
+            cache.upgrade_url(url, now_ms)
         }
     }
 
@@ -199,7 +213,7 @@ impl ReportingAwareNetwork {
 }
 
 impl NetworkBackend for ReportingAwareNetwork {
-    fn start(&self, id: FetchId, request: FetchRequest) {
+    fn start(&self, id: FetchId, mut request: FetchRequest) {
         if !is_reporting_fetch_id(id) {
             self.inner.start(id, request);
             return;
@@ -215,6 +229,20 @@ impl NetworkBackend for ReportingAwareNetwork {
             return;
         };
 
+        let now_ms = self.clock.now_ms().max(0.0) as u64;
+        // Apply HSTS before evaluating cross-origin / preflight requirements so
+        // an http://localhost endpoint upgraded to https://localhost cannot
+        // bypass CORS preflight across the scheme boundary.
+        let effective_url = self.effective_reporting_url(&request.url, now_ms);
+        if crate::net::scope::is_mixed_content(&source_url, &effective_url) {
+            self.blocked_completion(
+                id,
+                &format!("mixed content: HTTPS document cannot fetch insecure {effective_url}"),
+            );
+            return;
+        }
+        request.url = effective_url;
+
         let cross_origin = !source_origin.can_fetch(&request.url);
         let requested_headers = cors_unsafe_request_header_names(&request.headers);
         let needs_preflight = cross_origin
@@ -222,7 +250,6 @@ impl NetworkBackend for ReportingAwareNetwork {
         let mut preflight_cache_hit = false;
 
         if needs_preflight {
-            let now_ms = self.clock.now_ms().max(0.0) as u64;
             let partition_key = source_origin_value.clone();
             let cached = preflight_cache_allows(
                 &self.cookie_jar,
@@ -583,7 +610,7 @@ impl Browser {
         let navigation = NavigationNetwork::new(
             loader.clone(),
             cookie_jar.clone(),
-            hsts_cache,
+            hsts_cache.clone(),
             clock.clone(),
         );
         let initial = navigation.load_initial(url)?;
@@ -604,6 +631,7 @@ impl Browser {
         let reporting_network = Rc::new(ReportingAwareNetwork::new(
             session_network,
             cookie_jar.clone(),
+            hsts_cache,
             clock.clone(),
             cookie_policy_registry,
             cors_redirect_policy_registry,

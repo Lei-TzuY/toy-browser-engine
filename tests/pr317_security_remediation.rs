@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use browser_engine::broker::{BrokerResourceMediator, TabSecurityContext};
-use browser_engine::eventloop::ManualClock;
+use browser_engine::eventloop::{Clock, ManualClock};
 use browser_engine::ipc::{BrokerToRenderer, RendererToBroker};
 use browser_engine::net::{
     FetchError, FetchRequest, FetchResponse, LoadError, ManualNetwork, Resource, ResourceLoader,
@@ -628,4 +628,178 @@ fn p1_coep_report_only_same_origin_to_cross_origin_redirect_uses_initial_request
         !body.contains("victim.test") && !body.contains("topsecret"),
         "COEP-Report-Only leaked cross-origin redirect target: {body}"
     );
+}
+
+// =========================================================================
+// P1: HSTS Upgrade and CORS Preflight Bypass
+// =========================================================================
+
+#[test]
+fn p1_http_localhost_hsts_upgrade_requires_cors_preflight_and_blocks_post_when_preflight_fails() {
+    let page = "http://localhost:8080/index.html";
+    let https_collect = "https://localhost:8080/collect";
+    let loader = TestLoader::default();
+    loader.insert(make_response(
+        page,
+        200,
+        "text/html",
+        b"<html></html>",
+        &[
+            ("Reporting-Endpoints", r#"sri="/collect""#),
+            (
+                "Integrity-Policy-Report-Only",
+                "blocked-destinations=(script), endpoints=(sri)",
+            ),
+        ],
+    ));
+    let (mut browser, network, _clock, _fetches) = open_browser(loader, page);
+    assert!(browser.hsts_cache().borrow_mut().observe_response(
+        &url("https://localhost:8080/"),
+        "max-age=3600",
+        0
+    ));
+    // Return 204 without Access-Control-Allow-Origin -> preflight fails.
+    network.respond_with(https_collect, 204, "text/plain", Vec::new());
+    network.set_auto_complete(true);
+
+    let res = mediate(
+        &browser,
+        20,
+        "http://cdn.test/app.js",
+        "script",
+        "no-cors",
+        None,
+    );
+    assert!(matches!(res, BrokerToRenderer::SubresourceResponse { .. }));
+
+    browser.pump_reporting();
+    browser.document_mut().deliver_network_completions();
+    browser.pump_reporting();
+
+    let requests = network.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "failed preflight must never dispatch POST; got requests: {requests:?}"
+    );
+    assert_eq!(requests[0].method.as_str(), "OPTIONS");
+    assert_eq!(requests[0].url, url(https_collect));
+    assert_eq!(
+        requests[0].headers.get("origin").as_deref(),
+        Some("http://localhost:8080")
+    );
+    assert!(requests.iter().all(|r| r.method.as_str() != "POST"));
+}
+
+#[test]
+fn p1_http_localhost_hsts_upgrade_allows_post_only_after_valid_preflight() {
+    let page = "http://localhost:8080/index.html";
+    let https_collect = "https://localhost:8080/collect";
+    let loader = TestLoader::default();
+    loader.insert(make_response(
+        page,
+        200,
+        "text/html",
+        b"<html></html>",
+        &[
+            ("Reporting-Endpoints", r#"sri="/collect""#),
+            (
+                "Integrity-Policy-Report-Only",
+                "blocked-destinations=(script), endpoints=(sri)",
+            ),
+        ],
+    ));
+    let (mut browser, network, _clock, _fetches) = open_browser(loader, page);
+    assert!(browser.hsts_cache().borrow_mut().observe_response(
+        &url("https://localhost:8080/"),
+        "max-age=3600",
+        0
+    ));
+
+    let mut cors_ok = make_response(https_collect, 204, "text/plain", b"", &[]);
+    cors_ok
+        .headers
+        .insert_raw("access-control-allow-origin", "http://localhost:8080");
+    cors_ok
+        .headers
+        .insert_raw("access-control-allow-methods", "POST");
+    cors_ok
+        .headers
+        .insert_raw("access-control-allow-headers", "content-type");
+    network.respond(https_collect, cors_ok);
+    network.set_auto_complete(true);
+
+    let res = mediate(
+        &browser,
+        21,
+        "http://cdn.test/app.js",
+        "script",
+        "no-cors",
+        None,
+    );
+    assert!(matches!(res, BrokerToRenderer::SubresourceResponse { .. }));
+
+    drain_reporting(&mut browser);
+    let requests = network.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "must send OPTIONS then POST: {requests:?}"
+    );
+    assert_eq!(requests[0].method.as_str(), "OPTIONS");
+    assert_eq!(requests[0].url, url(https_collect));
+    assert_eq!(requests[1].method.as_str(), "POST");
+    assert_eq!(requests[1].url, url(https_collect));
+    assert_eq!(
+        requests[1].headers.get("origin").as_deref(),
+        Some("http://localhost:8080")
+    );
+    assert!(requests[1].headers.get("cookie").is_none());
+    assert!(requests[1].headers.get("authorization").is_none());
+    assert!(requests[1].headers.get("referer").is_none());
+}
+
+#[test]
+fn p1_expired_localhost_hsts_does_not_falsely_upgrade_same_origin_reporting() {
+    let page = "http://localhost:8080/index.html";
+    let http_collect = "http://localhost:8080/collect";
+    let loader = TestLoader::default();
+    loader.insert(make_response(
+        page,
+        200,
+        "text/html",
+        b"<html></html>",
+        &[
+            ("Reporting-Endpoints", r#"sri="/collect""#),
+            (
+                "Integrity-Policy-Report-Only",
+                "blocked-destinations=(script), endpoints=(sri)",
+            ),
+        ],
+    ));
+    let (mut browser, network, clock, _fetches) = open_browser(loader, page);
+    assert!(browser.hsts_cache().borrow_mut().observe_response(
+        &url("https://localhost:8080/"),
+        "max-age=1",
+        0
+    ));
+    clock.advance_ms(2_000.0);
+    network.respond_with(http_collect, 204, "text/plain", Vec::new());
+    network.set_auto_complete(true);
+
+    let res = mediate(
+        &browser,
+        22,
+        "http://cdn.test/app.js",
+        "script",
+        "no-cors",
+        None,
+    );
+    assert!(matches!(res, BrokerToRenderer::SubresourceResponse { .. }));
+
+    drain_reporting(&mut browser);
+    let requests = network.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method.as_str(), "POST");
+    assert_eq!(requests[0].url, url(http_collect));
 }
