@@ -290,6 +290,7 @@ impl BrokerResourceMediator {
 
         let mut planner = RedirectPlanner::default();
         let mut hop_url = parsed_url;
+        let mut initial_effective_url: Option<Url> = None;
         let mut tainted_origin = false;
         let mut chain_same_site = true;
         // Updated for each redirect hop; COEP credentialless changes the
@@ -320,6 +321,9 @@ impl BrokerResourceMediator {
             } else {
                 hop_url
             };
+            if initial_effective_url.is_none() {
+                initial_effective_url = Some(effective_url.clone());
+            }
 
             if let Err(err) = requester.authorize(&effective_url) {
                 return BrokerToRenderer::SubresourceDenied {
@@ -553,9 +557,10 @@ impl BrokerResourceMediator {
                 final_request_includes_credentials,
                 false,
             );
+            let blocked_url = initial_effective_url.as_ref().unwrap_or(&response.url);
             let coep_reports = build_coep_violation_reports(
                 &ctx.committed_url,
-                &response.url,
+                blocked_url,
                 dest.as_str(),
                 corp_res.enforced_violation,
                 corp_res.report_only_violation,

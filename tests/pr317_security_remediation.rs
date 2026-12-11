@@ -11,8 +11,9 @@ use browser_engine::net::{
 };
 use browser_engine::{
     enforce_subresource_integrity, evaluate_subresource_integrity_policy,
-    integrity_metadata_has_supported_expression, Browser, IntegrityPolicy, IntegrityPolicyContainer,
-    IntegrityPolicyDestination, IntegrityPolicyRequestMode, SubresourceIntegrityError,
+    integrity_metadata_has_supported_expression, Browser, IntegrityPolicy,
+    IntegrityPolicyContainer, IntegrityPolicyDestination, IntegrityPolicyRequestMode,
+    SubresourceIntegrityError,
 };
 
 const PAGE: &str = "https://page.test/index.html";
@@ -103,7 +104,12 @@ fn make_response(
 fn open_browser(
     loader: TestLoader,
     page_url: &str,
-) -> (Browser, Rc<ManualNetwork>, Rc<ManualClock>, Arc<Mutex<Vec<FetchRequest>>>) {
+) -> (
+    Browser,
+    Rc<ManualNetwork>,
+    Rc<ManualClock>,
+    Arc<Mutex<Vec<FetchRequest>>>,
+) {
     let fetches = loader.fetches.clone();
     let network = Rc::new(ManualNetwork::new());
     let clock = Rc::new(ManualClock::new());
@@ -170,7 +176,8 @@ fn drain_reporting(browser: &mut Browser) {
 // =========================================================================
 
 #[test]
-fn p0_leading_newline_cr_ff_integrity_must_fail_closed_before_dispatch_and_never_deliver_tampered_bytes() {
+fn p0_leading_newline_cr_ff_integrity_must_fail_closed_before_dispatch_and_never_deliver_tampered_bytes(
+) {
     let bogus = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     for prefix in ["\n", "\r", "\x0c"] {
         let metadata = format!("{prefix}sha256-{bogus}");
@@ -227,7 +234,11 @@ fn p0_leading_newline_cr_ff_integrity_must_fail_closed_before_dispatch_and_never
             .into_iter()
             .filter(|r| r.method.as_str() == "POST")
             .collect();
-        assert_eq!(posts.len(), 1, "must emit integrity-violation report for {metadata:?}");
+        assert_eq!(
+            posts.len(),
+            1,
+            "must emit integrity-violation report for {metadata:?}"
+        );
         let body = String::from_utf8(posts[0].body.clone().unwrap()).unwrap();
         assert!(body.contains(r#""type":"integrity-violation""#));
         assert!(body.contains(r#""reportOnly":false"#));
@@ -288,7 +299,11 @@ fn p0_report_only_leading_whitespace_malformed_or_unsupported_never_delivers_tam
             .into_iter()
             .filter(|r| r.method.as_str() == "POST")
             .collect();
-        assert_eq!(posts.len(), 1, "report-only must emit report for {metadata:?}");
+        assert_eq!(
+            posts.len(),
+            1,
+            "report-only must emit report for {metadata:?}"
+        );
         let body = String::from_utf8(posts[0].body.clone().unwrap()).unwrap();
         assert!(body.contains(r#""reportOnly":true"#));
     }
@@ -302,7 +317,9 @@ fn p0_url_safe_base64_and_hyphen_differential_is_consistent_and_verifies_real_di
         enforced: IntegrityPolicy::parse("blocked-destinations=(script), endpoints=(sri)"),
         report_only: IntegrityPolicy::default(),
     };
-    assert!(integrity_metadata_has_supported_expression(SHA384_OK_URLSAFE));
+    assert!(integrity_metadata_has_supported_expression(
+        SHA384_OK_URLSAFE
+    ));
     assert!(enforce_subresource_integrity(
         &policy,
         IntegrityPolicyDestination::Script,
@@ -413,7 +430,10 @@ fn p0_valid_sha256_384_512_succeed_on_genuine_bytes_and_reject_tampered_bytes() 
             "valid metadata {valid} must allow genuine bytes: {res:?}"
         );
         browser.pump_reporting();
-        assert!(network.requests().is_empty(), "valid SRI must emit 0 reports");
+        assert!(
+            network.requests().is_empty(),
+            "valid SRI must emit 0 reports"
+        );
     }
 
     // Tampered bytes must be rejected for all three SHA-2 strengths.
@@ -490,4 +510,122 @@ fn p0_empty_and_whitespace_only_metadata_are_blocked_before_dispatch_under_enfor
         drain_reporting(&mut browser);
         assert_eq!(network.requests().len(), 1);
     }
+}
+
+// =========================================================================
+// P1: Cross-Origin Redirect Information Leakage (COEP blockedURL)
+// =========================================================================
+
+#[test]
+fn p1_coep_report_does_not_leak_cross_origin_redirect_path_or_query_in_blocked_url() {
+    let attacker_page = "https://attacker.test/index.html";
+    let attacker_collect = "https://attacker.test/collect";
+    let victim_start = "https://victim.test/me";
+    let victim_secret = "https://victim.test/users/alice-secret?code=oauth123#frag";
+
+    let loader = TestLoader::default();
+    loader.insert(make_response(
+        attacker_page,
+        200,
+        "text/html",
+        b"<html></html>",
+        &[
+            (
+                "Reporting-Endpoints",
+                r#"coep="https://attacker.test/collect""#,
+            ),
+            (
+                "Cross-Origin-Embedder-Policy",
+                r#"require-corp; report-to="coep""#,
+            ),
+        ],
+    ));
+    let mut redir = make_response(victim_start, 302, "text/plain", b"", &[]);
+    redir.headers.insert_raw("location", victim_secret);
+    loader.insert(redir);
+    loader.insert(make_response(victim_secret, 200, "image/png", b"PNG", &[]));
+
+    let (mut browser, network, _clock, _fetches) = open_browser(loader, attacker_page);
+    network.respond_with(attacker_collect, 204, "text/plain", Vec::new());
+    network.set_auto_complete(true);
+
+    let res = mediate(&browser, 10, victim_start, "image", "no-cors", None);
+    assert!(matches!(res, BrokerToRenderer::SubresourceDenied { .. }));
+
+    drain_reporting(&mut browser);
+    let posts: Vec<_> = network
+        .requests()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .collect();
+    assert_eq!(posts.len(), 1);
+    let body = String::from_utf8(posts[0].body.clone().unwrap()).unwrap();
+    assert!(
+        body.contains(r#""blockedURL":"https://victim.test/me""#),
+        "COEP blockedURL must use initial request URL, got: {body}"
+    );
+    assert!(
+        !body.contains("alice-secret") && !body.contains("oauth123") && !body.contains("frag"),
+        "COEP report leaked secret redirect target: {body}"
+    );
+}
+
+#[test]
+fn p1_coep_report_only_same_origin_to_cross_origin_redirect_uses_initial_request_url() {
+    let attacker_page = "https://attacker.test/index.html";
+    let attacker_redir = "https://attacker.test/redir";
+    let attacker_collect = "https://attacker.test/collect";
+    let victim_secret = "https://victim.test/private/path?token=topsecret";
+
+    let loader = TestLoader::default();
+    loader.insert(make_response(
+        attacker_page,
+        200,
+        "text/html",
+        b"<html></html>",
+        &[
+            (
+                "Reporting-Endpoints",
+                r#"coep="https://attacker.test/collect""#,
+            ),
+            (
+                "Cross-Origin-Embedder-Policy-Report-Only",
+                r#"require-corp; report-to="coep""#,
+            ),
+        ],
+    ));
+    let mut redir = make_response(attacker_redir, 302, "text/plain", b"", &[]);
+    redir.headers.insert_raw("location", victim_secret);
+    loader.insert(redir);
+    loader.insert(make_response(
+        victim_secret,
+        200,
+        "application/javascript",
+        b"void 0;",
+        &[],
+    ));
+
+    let (mut browser, network, _clock, _fetches) = open_browser(loader, attacker_page);
+    network.respond_with(attacker_collect, 204, "text/plain", Vec::new());
+    network.set_auto_complete(true);
+
+    let res = mediate(&browser, 11, attacker_redir, "script", "no-cors", None);
+    assert!(matches!(res, BrokerToRenderer::SubresourceResponse { .. }));
+
+    drain_reporting(&mut browser);
+    let posts: Vec<_> = network
+        .requests()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .collect();
+    assert_eq!(posts.len(), 1);
+    let body = String::from_utf8(posts[0].body.clone().unwrap()).unwrap();
+    assert!(
+        body.contains(r#""blockedURL":"https://attacker.test/redir""#),
+        "COEP-Report-Only blockedURL must use initial request URL, got: {body}"
+    );
+    assert!(
+        !body.contains("victim.test") && !body.contains("topsecret"),
+        "COEP-Report-Only leaked cross-origin redirect target: {body}"
+    );
 }

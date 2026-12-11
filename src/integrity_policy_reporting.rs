@@ -30,6 +30,11 @@ pub struct IntegrityViolationReport {
 
 /// Build Reporting-API work items for one COEP response-policy decision.
 ///
+/// Per the Fetch/HTML COEP reporting specification, `blocked_url` must be the
+/// request's initial URL (never the post-redirect response URL) so cross-origin
+/// redirect targets, paths, and query parameters cannot leak to the embedder's
+/// reporting endpoint.
+///
 /// The shared queue record keeps the common envelope fields. For reports whose
 /// type is `coep`, `body.report_only` encodes the COEP disposition:
 /// `false` serializes as `enforce`, and `true` as `reporting`. The delivery
