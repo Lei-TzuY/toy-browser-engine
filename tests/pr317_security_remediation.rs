@@ -803,3 +803,196 @@ fn p1_expired_localhost_hsts_does_not_falsely_upgrade_same_origin_reporting() {
     assert_eq!(requests[0].method.as_str(), "POST");
     assert_eq!(requests[0].url, url(http_collect));
 }
+
+// =========================================================================
+// P2: Opaque no-CORS SRI Hashing Oracle
+// =========================================================================
+
+#[test]
+fn p2_no_cors_cross_origin_sri_cannot_oracle_authenticated_opaque_response() {
+    let attacker_page = "https://attacker.test/index.html";
+    let victim_secret = "https://victim.test/secret.js";
+    let secret_body = b"secret-token=12345;";
+    let matching_digest = SHA256_OK; // intentional mismatch vs real; let's compute real below
+    let _ = matching_digest;
+    // SHA-256("ok") vs SHA-256("wrong") - set victim body to b"ok" so SHA256_OK matches!
+    let victim_body = b"ok";
+    let wrong_digest = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    let setup = || {
+        let loader = TestLoader::default();
+        loader.insert(make_response(
+            attacker_page,
+            200,
+            "text/html",
+            b"<html></html>",
+            &[],
+        ));
+        loader.insert(make_response(
+            victim_secret,
+            200,
+            "application/javascript",
+            victim_body,
+            &[],
+        ));
+        let (browser, _network, _clock, fetches) = open_browser(loader, attacker_page);
+        assert!(browser.cookie_jar().borrow_mut().store_set_cookie(
+            "session=topsecret; Path=/; Secure; SameSite=None",
+            &url(victim_secret),
+            0,
+        ));
+        (browser, fetches)
+    };
+
+    let (browser_match, fetches_match) = setup();
+    let res_match = mediate(
+        &browser_match,
+        30,
+        victim_secret,
+        "script",
+        "no-cors",
+        Some(SHA256_OK),
+    );
+
+    let (browser_wrong, fetches_wrong) = setup();
+    let res_wrong = mediate(
+        &browser_wrong,
+        30,
+        victim_secret,
+        "script",
+        "no-cors",
+        Some(wrong_digest),
+    );
+
+    assert!(
+        matches!(res_match, BrokerToRenderer::SubresourceDenied { .. }),
+        "cross-origin no-cors with matching integrity must be denied before fetch: {res_match:?}"
+    );
+    assert_eq!(
+        res_match, res_wrong,
+        "matching and mismatching digests must be indistinguishable on opaque cross-origin no-cors"
+    );
+    assert!(
+        fetches_match.lock().unwrap().is_empty(),
+        "must not dispatch authenticated request to victim.test: {:?}",
+        *fetches_match.lock().unwrap()
+    );
+    assert!(fetches_wrong.lock().unwrap().is_empty());
+    let _ = secret_body;
+}
+
+#[test]
+fn p2_no_cors_same_origin_redirect_to_cross_origin_cannot_oracle_opaque_response() {
+    let attacker_page = "https://attacker.test/index.html";
+    let attacker_redir = "https://attacker.test/redir";
+    let victim_secret = "https://victim.test/secret.js";
+    let wrong_digest = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    let setup = || {
+        let loader = TestLoader::default();
+        loader.insert(make_response(
+            attacker_page,
+            200,
+            "text/html",
+            b"<html></html>",
+            &[],
+        ));
+        let mut redir = make_response(attacker_redir, 302, "text/plain", b"", &[]);
+        redir.headers.insert_raw("location", victim_secret);
+        loader.insert(redir);
+        loader.insert(make_response(
+            victim_secret,
+            200,
+            "application/javascript",
+            b"ok",
+            &[],
+        ));
+        let (browser, _network, _clock, fetches) = open_browser(loader, attacker_page);
+        assert!(browser.cookie_jar().borrow_mut().store_set_cookie(
+            "session=topsecret; Path=/; Secure; SameSite=None",
+            &url(victim_secret),
+            0,
+        ));
+        (browser, fetches)
+    };
+
+    let (browser_match, fetches_match) = setup();
+    let res_match = mediate(
+        &browser_match,
+        31,
+        attacker_redir,
+        "script",
+        "no-cors",
+        Some(SHA256_OK),
+    );
+
+    let (browser_wrong, fetches_wrong) = setup();
+    let res_wrong = mediate(
+        &browser_wrong,
+        31,
+        attacker_redir,
+        "script",
+        "no-cors",
+        Some(wrong_digest),
+    );
+
+    assert!(matches!(
+        res_match,
+        BrokerToRenderer::SubresourceDenied { .. }
+    ));
+    assert_eq!(res_match, res_wrong);
+    assert!(
+        fetches_match
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|req| req.url != url(victim_secret)),
+        "redirect hop to cross-origin victim must be denied before fetching victim"
+    );
+    assert!(fetches_wrong
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|req| req.url != url(victim_secret)));
+}
+
+#[test]
+fn p2_same_origin_and_cors_sri_verification_remain_preserved() {
+    let loader = TestLoader::default();
+    loader.insert(make_response(PAGE, 200, "text/html", b"<html></html>", &[]));
+    loader.insert(make_response(
+        SAME_ORIGIN_SCRIPT,
+        200,
+        "application/javascript",
+        b"ok",
+        &[],
+    ));
+    loader.insert(make_response(
+        CROSS_SITE_SCRIPT,
+        200,
+        "application/javascript",
+        b"ok",
+        &[("access-control-allow-origin", "https://page.test")],
+    ));
+    let (browser, _network, _clock, _fetches) = open_browser(loader, PAGE);
+
+    assert!(matches!(
+        mediate(&browser, 32, SAME_ORIGIN_SCRIPT, "script", "no-cors", Some(SHA256_OK)),
+        BrokerToRenderer::SubresourceResponse { ref body, .. } if body == b"ok"
+    ));
+    assert!(matches!(
+        mediate(
+            &browser,
+            33,
+            SAME_ORIGIN_SCRIPT,
+            "script",
+            "no-cors",
+            Some("sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+        ),
+        BrokerToRenderer::SubresourceDenied { ref reason, .. } if reason.contains("IntegrityMismatch")
+    ));
+    assert!(matches!(
+        mediate(&browser, 34, CROSS_SITE_SCRIPT, "script", "cors", Some(SHA256_OK)),
+        BrokerToRenderer::SubresourceResponse { ref body, .. } if body == b"ok"
+    ));
+}

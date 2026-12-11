@@ -285,6 +285,7 @@ impl BrokerResourceMediator {
             _ => IntegrityPolicyRequestMode::Other,
         };
         let integrity_metadata = integrity.as_deref().unwrap_or("");
+        let parsed_integrity = crate::fetch_integrity::parse_integrity_metadata(integrity_metadata);
         let mut integrity_policy_evaluated = false;
         let mut sri_is_local = false;
 
@@ -366,6 +367,22 @@ impl BrokerResourceMediator {
                         reason: "SRI/Integrity-Policy denied resource: PolicyBlocked".into(),
                     };
                 }
+            }
+
+            // Reject cross-origin no-CORS requests carrying integrity metadata
+            // before network dispatch (and on every redirect hop) so callers
+            // cannot use SRI as an authenticated opaque-response hash oracle.
+            if !parsed_integrity.is_absent
+                && crossorigin_attr.is_none()
+                && (tainted_origin || target_origin != ctx.committed_origin)
+                && !matches!(effective_url.scheme(), "file" | "demo")
+            {
+                return BrokerToRenderer::SubresourceDenied {
+                    request_id: *request_id,
+                    reason:
+                        "cross-origin no-cors subresource with integrity metadata requires CORS"
+                            .into(),
+                };
             }
 
             let credentialless_no_cors = mode == "no-cors"
@@ -575,6 +592,18 @@ impl BrokerResourceMediator {
         }
 
         // 6. Verify SRI bytes after the request-time Integrity-Policy gate.
+        // Defense-in-depth: never hash an opaque cross-origin no-CORS response.
+        if !parsed_integrity.is_absent
+            && crossorigin_attr.is_none()
+            && (tainted_origin || target_origin != ctx.committed_origin)
+            && !sri_is_local
+        {
+            return BrokerToRenderer::SubresourceDenied {
+                request_id: *request_id,
+                reason: "cross-origin no-cors subresource with integrity metadata requires CORS"
+                    .into(),
+            };
+        }
         if let Err(err) = enforce_subresource_integrity(
             &ctx.integrity_policy,
             sri_dest,

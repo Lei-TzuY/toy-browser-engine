@@ -13,8 +13,7 @@ use crate::integrity_report_queue::IntegrityReportQueue;
 use crate::navigation_network::NavigationNetwork;
 use crate::net::{FetchRequest, FetchResponse, Method, Origin, Url};
 use crate::subresource_integrity_policy::{
-    enforce_subresource_integrity, evaluate_subresource_integrity_policy,
-    integrity_metadata_has_supported_expression, SubresourceIntegrityError,
+    enforce_subresource_integrity, evaluate_subresource_integrity_policy, SubresourceIntegrityError,
 };
 
 /// Successful HTML subresource fetch metadata.
@@ -76,9 +75,9 @@ pub fn fetch_html_subresource_with_integrity(
     integrity_metadata: &str,
 ) -> Result<HtmlSubresourceIntegrityResult, HtmlSubresourceIntegrityError> {
     let effective_target = navigation.effective_url(url);
-    let same_origin = referrer.source().is_some_and(|source| {
-        Origin::of(source) == Origin::of(&effective_target)
-    });
+    let same_origin = referrer
+        .source()
+        .is_some_and(|source| Origin::of(source) == Origin::of(&effective_target));
     let mode = if same_origin {
         IntegrityPolicyRequestMode::SameOrigin
     } else if crossorigin.is_some() {
@@ -104,7 +103,7 @@ pub fn fetch_html_subresource_with_integrity(
     // fetching an opaque response and hashing bytes that script could not read.
     if !same_origin
         && mode == IntegrityPolicyRequestMode::NoCors
-        && integrity_metadata_has_supported_expression(integrity_metadata)
+        && !crate::fetch_integrity::parse_integrity_metadata(integrity_metadata).is_absent
     {
         return Err(HtmlSubresourceIntegrityError::CorsRequired);
     }
@@ -170,9 +169,9 @@ pub fn fetch_html_subresource_with_integrity_reporting(
     integrity_metadata: &str,
 ) -> Result<HtmlSubresourceIntegrityResult, HtmlSubresourceIntegrityError> {
     let effective_target = navigation.effective_url(url);
-    let same_origin = referrer.source().is_some_and(|source| {
-        Origin::of(source) == Origin::of(&effective_target)
-    });
+    let same_origin = referrer
+        .source()
+        .is_some_and(|source| Origin::of(source) == Origin::of(&effective_target));
     let mode = if same_origin {
         IntegrityPolicyRequestMode::SameOrigin
     } else if crossorigin.is_some() {
