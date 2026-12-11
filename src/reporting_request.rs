@@ -64,7 +64,9 @@ pub fn reporting_delivery_succeeded(status: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::integrity_policy_reporting::{IntegrityViolationReport, IntegrityViolationReportBody};
+    use crate::integrity_policy_reporting::{
+        IntegrityViolationReport, IntegrityViolationReportBody,
+    };
     use crate::net::Url;
     use crate::reporting_endpoints::ResolvedIntegrityViolationReport;
 
@@ -102,9 +104,12 @@ mod tests {
             request.headers.get("content-type").as_deref(),
             Some(REPORTING_CONTENT_TYPE)
         );
-        assert_eq!(request.headers.len(), 1);
+        assert_eq!(request.headers.len(), 2);
         assert!(!request.headers.has("cookie"));
-        assert!(!request.headers.has("origin"));
+        assert_eq!(
+            request.headers.get("origin").as_deref(),
+            Some("https://example.test")
+        );
         assert!(!request.headers.has("referer"));
 
         let body = String::from_utf8(request.body.unwrap()).unwrap();
