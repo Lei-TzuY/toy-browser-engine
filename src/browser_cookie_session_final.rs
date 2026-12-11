@@ -128,6 +128,7 @@ struct ReportingAwareNetwork {
     pending_preflights: RefCell<HashMap<FetchId, ReportingPreflight>>,
     approved_preflights: RefCell<HashMap<FetchId, (String, Url)>>,
     reporting_completions: RefCell<Vec<FetchCompletion>>,
+    page_completions: RefCell<Vec<FetchCompletion>>,
 }
 
 impl ReportingAwareNetwork {
@@ -151,6 +152,7 @@ impl ReportingAwareNetwork {
             pending_preflights: RefCell::new(HashMap::new()),
             approved_preflights: RefCell::new(HashMap::new()),
             reporting_completions: RefCell::new(Vec::new()),
+            page_completions: RefCell::new(Vec::new()),
         }
     }
 
@@ -209,6 +211,105 @@ impl ReportingAwareNetwork {
 
     fn take_reporting_completions(&self) -> Vec<FetchCompletion> {
         std::mem::take(&mut *self.reporting_completions.borrow_mut())
+    }
+
+    fn push_page_completion(&self, completion: FetchCompletion) {
+        self.page_completions.borrow_mut().push(completion);
+    }
+
+    fn poll_inner(&self) {
+        for mut completion in self.inner.poll() {
+            if !is_reporting_fetch_id(completion.id) {
+                self.page_completions.borrow_mut().push(completion);
+                continue;
+            }
+
+            let pending = self.pending_preflights.borrow_mut().remove(&completion.id);
+            let Some(pending) = pending else {
+                if let Some((source_origin, target_url)) =
+                    self.approved_preflights.borrow_mut().remove(&completion.id)
+                {
+                    if completion.result.is_err() {
+                        clear_preflight_permissions(
+                            &self.cookie_jar,
+                            &source_origin,
+                            &source_origin,
+                            &target_url,
+                        );
+                    }
+                }
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            };
+
+            let response = match completion.result.clone() {
+                Ok(response) => response,
+                Err(error) => {
+                    clear_preflight_permissions(
+                        &self.cookie_jar,
+                        &pending.source_origin,
+                        &pending.source_origin,
+                        &pending.actual_request.url,
+                    );
+                    completion.result = Err(error);
+                    self.reporting_completions.borrow_mut().push(completion);
+                    continue;
+                }
+            };
+
+            if let Err(error) = validate_preflight_response(
+                &pending.source_origin,
+                false,
+                pending.requested_method,
+                &pending.requested_headers,
+                &response,
+            ) {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.source_origin,
+                    &pending.source_origin,
+                    &pending.actual_request.url,
+                );
+                completion.result = Err(error);
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            }
+
+            store_preflight_permissions(
+                &self.cookie_jar,
+                &pending.source_origin,
+                self.clock.now_ms().max(0.0) as u64,
+                &pending.source_origin,
+                &pending.actual_request.url,
+                false,
+                &response,
+            );
+
+            if !self.configure_request_policy(
+                completion.id,
+                &pending.source_url,
+                pending.actual_request.method,
+                false,
+            ) {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.source_origin,
+                    &pending.source_origin,
+                    &pending.actual_request.url,
+                );
+                completion.result = Err(FetchError::Blocked(
+                    "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy"
+                        .into(),
+                ));
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            }
+            self.approved_preflights.borrow_mut().insert(
+                completion.id,
+                (pending.source_origin, pending.actual_request.url.clone()),
+            );
+            self.inner.start(completion.id, pending.actual_request);
+        }
     }
 }
 
@@ -318,106 +419,17 @@ impl NetworkBackend for ReportingAwareNetwork {
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
-        let mut page_completions = Vec::new();
-        for mut completion in self.inner.poll() {
-            if !is_reporting_fetch_id(completion.id) {
-                page_completions.push(completion);
-                continue;
-            }
-
-            let pending = self.pending_preflights.borrow_mut().remove(&completion.id);
-            let Some(pending) = pending else {
-                if let Some((source_origin, target_url)) =
-                    self.approved_preflights.borrow_mut().remove(&completion.id)
-                {
-                    if completion.result.is_err() {
-                        clear_preflight_permissions(
-                            &self.cookie_jar,
-                            &source_origin,
-                            &source_origin,
-                            &target_url,
-                        );
-                    }
-                }
-                self.reporting_completions.borrow_mut().push(completion);
-                continue;
-            };
-
-            let response = match completion.result.clone() {
-                Ok(response) => response,
-                Err(error) => {
-                    clear_preflight_permissions(
-                        &self.cookie_jar,
-                        &pending.source_origin,
-                        &pending.source_origin,
-                        &pending.actual_request.url,
-                    );
-                    completion.result = Err(error);
-                    self.reporting_completions.borrow_mut().push(completion);
-                    continue;
-                }
-            };
-
-            if let Err(error) = validate_preflight_response(
-                &pending.source_origin,
-                false,
-                pending.requested_method,
-                &pending.requested_headers,
-                &response,
-            ) {
-                clear_preflight_permissions(
-                    &self.cookie_jar,
-                    &pending.source_origin,
-                    &pending.source_origin,
-                    &pending.actual_request.url,
-                );
-                completion.result = Err(error);
-                self.reporting_completions.borrow_mut().push(completion);
-                continue;
-            }
-
-            store_preflight_permissions(
-                &self.cookie_jar,
-                &pending.source_origin,
-                self.clock.now_ms().max(0.0) as u64,
-                &pending.source_origin,
-                &pending.actual_request.url,
-                false,
-                &response,
-            );
-
-            if !self.configure_request_policy(
-                completion.id,
-                &pending.source_url,
-                pending.actual_request.method,
-                false,
-            ) {
-                clear_preflight_permissions(
-                    &self.cookie_jar,
-                    &pending.source_origin,
-                    &pending.source_origin,
-                    &pending.actual_request.url,
-                );
-                completion.result = Err(FetchError::Blocked(
-                    "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy"
-                        .into(),
-                ));
-                self.reporting_completions.borrow_mut().push(completion);
-                continue;
-            }
-            self.approved_preflights.borrow_mut().insert(
-                completion.id,
-                (pending.source_origin, pending.actual_request.url.clone()),
-            );
-            self.inner.start(completion.id, pending.actual_request);
-        }
-        page_completions
+        self.poll_inner();
+        std::mem::take(&mut *self.page_completions.borrow_mut())
     }
 
     fn cancel(&self, id: FetchId) {
         self.pending_preflights.borrow_mut().remove(&id);
         self.approved_preflights.borrow_mut().remove(&id);
         self.reporting_completions
+            .borrow_mut()
+            .retain(|completion| completion.id != id);
+        self.page_completions
             .borrow_mut()
             .retain(|completion| completion.id != id);
         self.inner.cancel(id);
@@ -427,10 +439,13 @@ impl NetworkBackend for ReportingAwareNetwork {
         self.inner.is_busy()
             || !self.pending_preflights.borrow().is_empty()
             || !self.reporting_completions.borrow().is_empty()
+            || !self.page_completions.borrow().is_empty()
     }
 
     fn wait(&self, timeout: Duration) -> bool {
-        if !self.reporting_completions.borrow().is_empty() {
+        if !self.reporting_completions.borrow().is_empty()
+            || !self.page_completions.borrow().is_empty()
+        {
             return true;
         }
         self.inner.wait(timeout)
@@ -792,6 +807,11 @@ impl Browser {
                 .process_completions(unhandled, now_ms);
             unhandled = remaining;
         }
+        for completion in unhandled {
+            if !is_reporting_fetch_id(completion.id) {
+                self.reporting_network.push_page_completion(completion);
+            }
+        }
 
         for coordinator in self
             .retired_reporting_coordinators
@@ -812,8 +832,10 @@ impl Browser {
 
     /// Renderer-only tabs do not run the shadow Document event loop, so they
     /// explicitly poll the shared backend before driving Reporting API work.
+    /// Page Fetch completions arriving during that poll remain buffered for the
+    /// next page `poll()` / `tick()` rather than being discarded.
     pub fn pump_reporting_with_poll(&mut self) {
-        let _ = self.network.poll();
+        self.reporting_network.poll_inner();
         self.pump_reporting();
     }
 

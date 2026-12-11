@@ -1218,3 +1218,147 @@ fn p2_permanent_redirect_and_preflight_blocks_do_not_retry_while_transient_503_s
         assert_eq!(network.requests().len(), 3);
     }
 }
+
+// =========================================================================
+// P3: Page Fetch Completion Loss
+// =========================================================================
+
+#[test]
+fn p3_pump_reporting_with_poll_preserves_interleaved_page_fetch_completions() {
+    let page = "https://page.test/index.html";
+    let data_url = "https://page.test/data";
+    let collect_url = "https://page.test/collect";
+
+    let loader = TestLoader::default();
+    loader.insert(make_response(
+        page,
+        200,
+        "text/html",
+        br#"<script>
+            fetch('/data')
+              .then(function (r) { return r.text(); })
+              .then(function (t) { console.log('fetched:' + t); });
+        </script>"#,
+        &[
+            ("Reporting-Endpoints", r#"sri="https://page.test/collect""#),
+            (
+                "Integrity-Policy-Report-Only",
+                "blocked-destinations=(script), endpoints=(sri)",
+            ),
+        ],
+    ));
+    let (mut browser, network, _clock, _fetches) = open_browser(loader, page);
+    network.set_auto_complete(false);
+
+    // First tick dispatches the page fetch('/data') outbox to ManualNetwork.
+    browser.tick();
+
+    // Queue reporting violation alongside the already-in-flight page fetch('/data').
+    assert!(matches!(
+        mediate(&browser, 50, CROSS_SITE_SCRIPT, "script", "no-cors", None),
+        BrokerToRenderer::SubresourceResponse { .. }
+    ));
+    browser.pump_reporting();
+
+    // Both page fetch and reporting POST are now pending in ManualNetwork.
+    let pending = network.pending();
+    assert_eq!(
+        pending.len(),
+        2,
+        "expected 1 page fetch and 1 reporting POST"
+    );
+    for (id, req_url) in pending {
+        if req_url == data_url {
+            assert!(network.complete_with(
+                id,
+                Ok(make_response(data_url, 200, "text/plain", b"ok", &[])),
+            ));
+        } else {
+            assert_eq!(req_url, collect_url);
+            assert!(network.complete_with(
+                id,
+                Ok(make_response(collect_url, 204, "text/plain", b"", &[])),
+            ));
+        }
+    }
+
+    // Call pump_reporting_with_poll() BEFORE tick().
+    browser.pump_reporting_with_poll();
+    assert!(
+        browser.reporting_coordinator_handle().borrow().is_idle(),
+        "reporting completion must be routed to reporting runtime"
+    );
+
+    // Subsequent tick() must still deliver the page fetch completion exactly once.
+    let report = browser.tick();
+    assert_eq!(
+        report.network_completions, 1,
+        "page fetch completion must not be dropped by pump_reporting_with_poll()"
+    );
+    assert_eq!(browser.document().runtime.console, vec!["fetched:ok"]);
+    assert!(!browser.document().has_pending_network());
+
+    // No duplicate delivery on another tick.
+    let second = browser.tick();
+    assert_eq!(second.network_completions, 0);
+    assert_eq!(browser.document().runtime.console, vec!["fetched:ok"]);
+}
+
+#[test]
+fn p3_pump_reporting_with_poll_respects_page_fetch_cancel_before_tick() {
+    let page = "https://page.test/index.html";
+    let data_url = "https://page.test/data";
+    let collect_url = "https://page.test/collect";
+
+    let loader = TestLoader::default();
+    loader.insert(make_response(
+        page,
+        200,
+        "text/html",
+        br#"<script>
+            fetch('/data')
+              .then(function () { console.log('unexpected'); });
+        </script>"#,
+        &[
+            ("Reporting-Endpoints", r#"sri="https://page.test/collect""#),
+            (
+                "Integrity-Policy-Report-Only",
+                "blocked-destinations=(script), endpoints=(sri)",
+            ),
+        ],
+    ));
+    let (mut browser, network, _clock, _fetches) = open_browser(loader, page);
+    network.set_auto_complete(false);
+
+    browser.tick();
+
+    assert!(matches!(
+        mediate(&browser, 51, CROSS_SITE_SCRIPT, "script", "no-cors", None),
+        BrokerToRenderer::SubresourceResponse { .. }
+    ));
+    browser.pump_reporting();
+
+    let mut page_fetch_id = None;
+    for (id, req_url) in network.pending() {
+        if req_url == data_url {
+            page_fetch_id = Some(id);
+            assert!(network.complete_with(
+                id,
+                Ok(make_response(data_url, 200, "text/plain", b"ok", &[])),
+            ));
+        } else {
+            assert!(network.complete_with(
+                id,
+                Ok(make_response(collect_url, 204, "text/plain", b"", &[])),
+            ));
+        }
+    }
+    let page_fetch_id = page_fetch_id.expect("page fetch pending");
+
+    browser.pump_reporting_with_poll();
+    assert!(browser.reporting_coordinator_handle().borrow().is_idle());
+    browser.network().cancel(page_fetch_id);
+    let report = browser.tick();
+    assert_eq!(report.network_completions, 0);
+    assert!(browser.document().runtime.console.is_empty());
+}
