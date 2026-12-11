@@ -348,9 +348,7 @@ impl ReportingDeliveryRuntime {
             // Include any additional time the event loop spent asleep or busy
             // after that deadline so a delayed retry never understates report age.
             let deadline_overrun_ms = now_ms.saturating_sub(entry.ready_at_ms);
-            let retry_age_ms = age_ms.max(
-                entry.minimum_age_ms.saturating_add(deadline_overrun_ms),
-            );
+            let retry_age_ms = age_ms.max(entry.minimum_age_ms.saturating_add(deadline_overrun_ms));
             let id = self
                 .scheduler
                 .queue(entry.batch, retry_age_ms, user_agent)
