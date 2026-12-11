@@ -56,6 +56,39 @@ impl DocumentPolicyContainer {
         request_includes_credentials: bool,
         for_navigation: bool,
     ) -> NoCorsResponsePolicyResult {
+        let report_only_credentials = if !for_navigation
+            && self.embedder_policy_report_only.policy
+                == crate::cross_origin_resource_policy::CrossOriginEmbedderPolicy::Credentialless
+            && self.embedder_policy.policy
+                != crate::cross_origin_resource_policy::CrossOriginEmbedderPolicy::Credentialless
+        {
+            false
+        } else {
+            request_includes_credentials
+        };
+        self.check_no_cors_response_with_report_only_credentials(
+            response_headers,
+            relation,
+            initiator_is_https,
+            response_is_https,
+            request_includes_credentials,
+            report_only_credentials,
+            for_navigation,
+        )
+    }
+
+    /// Apply the document's COEP state using distinct credential flags for the
+    /// enforced check and counterfactual report-only check.
+    pub fn check_no_cors_response_with_report_only_credentials(
+        &self,
+        response_headers: &HeaderMap,
+        relation: CorpOriginRelation,
+        initiator_is_https: bool,
+        response_is_https: bool,
+        request_includes_credentials: bool,
+        report_only_request_includes_credentials: bool,
+        for_navigation: bool,
+    ) -> NoCorsResponsePolicyResult {
         let allowed = response_allows_cross_origin_resource_with_embedder_policy(
             response_headers,
             self.embedder_policy.policy,
@@ -71,7 +104,7 @@ impl DocumentPolicyContainer {
             relation,
             initiator_is_https,
             response_is_https,
-            request_includes_credentials,
+            report_only_request_includes_credentials,
             for_navigation,
         );
         let corp_only_allowed = response_allows_cross_origin_resource_with_embedder_policy(

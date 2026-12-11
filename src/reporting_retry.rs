@@ -8,6 +8,7 @@
 
 use crate::net::Url;
 use crate::reporting_delivery::ReportingDeliveryBatch;
+use crate::reporting_endpoints::canonicalize_reporting_url;
 use crate::reporting_scheduler::ReportingDeliveryOutcome;
 
 /// One second before the first retry.
@@ -136,9 +137,10 @@ impl ReportingRetryQueue {
     /// delivery attempt that observed it. Any older failures for the same URL
     /// must therefore be discarded before they become eligible again.
     pub fn remove_endpoint(&mut self, endpoint_url: &Url) -> usize {
+        let canonical = canonicalize_reporting_url(endpoint_url);
         let before = self.entries.len();
         self.entries
-            .retain(|entry| &entry.batch.endpoint_url != endpoint_url);
+            .retain(|entry| canonicalize_reporting_url(&entry.batch.endpoint_url) != canonical);
         before - self.entries.len()
     }
 

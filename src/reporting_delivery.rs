@@ -7,7 +7,7 @@
 //! POST body.
 
 use crate::net::Url;
-use crate::reporting_endpoints::ResolvedIntegrityViolationReport;
+use crate::reporting_endpoints::{canonicalize_reporting_url, ResolvedIntegrityViolationReport};
 
 pub const REPORTING_CONTENT_TYPE: &str = "application/reports+json";
 
@@ -91,14 +91,15 @@ pub fn batch_resolved_integrity_reports(
     let mut batches: Vec<ReportingDeliveryBatch> = Vec::new();
 
     for report in reports {
+        let canonical_url = canonicalize_reporting_url(&report.endpoint_url);
         if let Some(batch) = batches
             .iter_mut()
-            .find(|batch| batch.endpoint_url == report.endpoint_url)
+            .find(|batch| batch.endpoint_url == canonical_url)
         {
             batch.reports.push(report.clone());
         } else {
             batches.push(ReportingDeliveryBatch {
-                endpoint_url: report.endpoint_url.clone(),
+                endpoint_url: canonical_url,
                 reports: vec![report.clone()],
             });
         }

@@ -653,11 +653,14 @@ impl Browser {
             redirect_policy_registry,
         ));
         let network: Rc<dyn NetworkBackend> = reporting_network.clone();
-        let reporting_coordinator = Rc::new(RefCell::new(ReportingCoordinator::with_id_base(
-            committed_policies.reporting_endpoints.clone(),
-            ReportingRetryPolicy::default(),
-            REPORTING_FETCH_ID_BASE,
-        )));
+        let reporting_coordinator = Rc::new(RefCell::new(
+            ReportingCoordinator::with_id_base(
+                committed_policies.reporting_endpoints.clone(),
+                ReportingRetryPolicy::default(),
+                REPORTING_FETCH_ID_BASE,
+            )
+            .with_clock(clock.clone()),
+        ));
         let renderer_source_html =
             renderer_only.then(|| String::from_utf8_lossy(&initial.body).into_owned());
         let mut document = if renderer_only {
@@ -764,11 +767,10 @@ impl Browser {
         self.next_reporting_namespace = self.next_reporting_namespace.saturating_add(1);
         let id_base =
             REPORTING_FETCH_ID_BASE | namespace.saturating_mul(REPORTING_FETCH_ID_NAMESPACE_SIZE);
-        Rc::new(RefCell::new(ReportingCoordinator::with_id_base(
-            endpoints,
-            ReportingRetryPolicy::default(),
-            id_base,
-        )))
+        Rc::new(RefCell::new(
+            ReportingCoordinator::with_id_base(endpoints, ReportingRetryPolicy::default(), id_base)
+                .with_clock(self.clock.clone()),
+        ))
     }
 
     fn rotate_reporting_coordinator(&mut self, endpoints: ReportingEndpoints) {
@@ -819,7 +821,7 @@ impl Browser {
             .chain(std::iter::once(&self.reporting_coordinator))
         {
             let mut coordinator = coordinator.borrow_mut();
-            coordinator.flush_pending_reports(0, REPORTING_USER_AGENT);
+            coordinator.flush_pending_reports_at(now_ms, REPORTING_USER_AGENT);
             coordinator.queue_ready_retries(now_ms, 0, REPORTING_USER_AGENT);
             coordinator.dispatch(self.network.as_ref());
         }

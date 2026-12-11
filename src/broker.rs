@@ -297,6 +297,7 @@ impl BrokerResourceMediator {
         // Updated for each redirect hop; COEP credentialless changes the
         // credentials mode only for cross-origin no-CORS requests.
         let mut final_request_includes_credentials;
+        let mut final_report_only_request_includes_credentials;
 
         let response: FetchResponse = loop {
             if planner.followed() == 0 {
@@ -389,8 +390,14 @@ impl BrokerResourceMediator {
                 && target_origin != ctx.committed_origin
                 && ctx.policy_container.embedder_policy.policy
                     == CrossOriginEmbedderPolicy::Credentialless;
+            let report_only_credentialless_no_cors = mode == "no-cors"
+                && target_origin != ctx.committed_origin
+                && ctx.policy_container.embedder_policy_report_only.policy
+                    == CrossOriginEmbedderPolicy::Credentialless;
             let hop_includes_credentials = include_creds && !credentialless_no_cors;
             final_request_includes_credentials = hop_includes_credentials;
+            final_report_only_request_includes_credentials =
+                hop_includes_credentials && !report_only_credentialless_no_cors;
 
             if effective_url.scheme() == "file" {
                 let Some(root) = ctx.local_root.as_ref() else {
@@ -566,14 +573,17 @@ impl BrokerResourceMediator {
         let resp_https = response.url.scheme() == "https";
         let mut coep_denied = false;
         if crossorigin_attr.is_none() {
-            let corp_res = ctx.policy_container.check_no_cors_response(
-                &response.headers,
-                relation,
-                init_https,
-                resp_https,
-                final_request_includes_credentials,
-                false,
-            );
+            let corp_res = ctx
+                .policy_container
+                .check_no_cors_response_with_report_only_credentials(
+                    &response.headers,
+                    relation,
+                    init_https,
+                    resp_https,
+                    final_request_includes_credentials,
+                    final_report_only_request_includes_credentials,
+                    false,
+                );
             let blocked_url = initial_effective_url.as_ref().unwrap_or(&response.url);
             let coep_reports = build_coep_violation_reports(
                 &ctx.committed_url,

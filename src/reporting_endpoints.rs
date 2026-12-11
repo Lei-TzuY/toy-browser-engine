@@ -91,7 +91,7 @@ impl ReportingEndpoints {
                 return Self::default();
             };
             let resolved = resolve_uri_reference(&url_text, base_url);
-            let Some(mut url) = resolved else {
+            let Some(url) = resolved else {
                 // The dictionary itself was valid, but this member was not a
                 // usable URI-reference. Reporting ignores that member only.
                 continue;
@@ -103,7 +103,7 @@ impl ReportingEndpoints {
             if !is_potentially_trustworthy(&url) {
                 continue;
             }
-            url.set_fragment(None);
+            let url = canonicalize_reporting_url(&url);
             endpoints.push(ReportingEndpoint {
                 name: name.to_string(),
                 url,
@@ -162,12 +162,41 @@ pub fn resolve_integrity_violation_reports(
         .collect()
 }
 
+pub(crate) fn canonicalize_reporting_url(url: &Url) -> Url {
+    let mut canonical = url.clone();
+    canonical.set_fragment(None);
+    if (canonical.scheme() == "https" && canonical.port() == Some(443))
+        || (canonical.scheme() == "http" && canonical.port() == Some(80))
+    {
+        canonical.set_port(None);
+    }
+    canonical
+}
+
 fn resolve_uri_reference(reference: &str, base_url: Option<&Url>) -> Option<Url> {
-    match Url::parse(reference) {
+    if reference.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let resolved = match Url::parse(reference) {
         Ok(url) => Some(url),
         Err(_) if has_scheme_prefix(reference) => None,
         Err(_) => base_url?.join(reference).ok(),
+    }?;
+    if resolved.host().bytes().any(|b| {
+        b <= 0x20
+            || b == 0x7f
+            || matches!(
+                b,
+                b'#' | b'/' | b'<' | b'>' | b'?' | b'@' | b'\\' | b'^' | b'|'
+            )
+    }) || resolved
+        .request_target()
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return None;
     }
+    Some(resolved)
 }
 
 fn has_scheme_prefix(reference: &str) -> bool {

@@ -105,33 +105,45 @@ pub fn build_integrity_violation_reports(
     let mut reports = Vec::new();
 
     if decision.enforced_violation {
-        reports.extend(enforced.endpoints.iter().cloned().map(|endpoint| {
-            IntegrityViolationReport {
-                report_type: INTEGRITY_VIOLATION_REPORT_TYPE,
-                endpoint,
-                body: IntegrityViolationReportBody {
-                    document_url: document_url.clone(),
-                    blocked_url: blocked_url.clone(),
-                    destination: destination.clone(),
-                    report_only: false,
-                },
-            }
-        }));
+        let mut seen = std::collections::HashSet::new();
+        reports.extend(
+            enforced
+                .endpoints
+                .iter()
+                .filter(|endpoint| seen.insert((*endpoint).as_str()))
+                .cloned()
+                .map(|endpoint| IntegrityViolationReport {
+                    report_type: INTEGRITY_VIOLATION_REPORT_TYPE,
+                    endpoint,
+                    body: IntegrityViolationReportBody {
+                        document_url: document_url.clone(),
+                        blocked_url: blocked_url.clone(),
+                        destination: destination.clone(),
+                        report_only: false,
+                    },
+                }),
+        );
     }
 
     if decision.report_only_violation {
-        reports.extend(report_only.endpoints.iter().cloned().map(|endpoint| {
-            IntegrityViolationReport {
-                report_type: INTEGRITY_VIOLATION_REPORT_TYPE,
-                endpoint,
-                body: IntegrityViolationReportBody {
-                    document_url: document_url.clone(),
-                    blocked_url: blocked_url.clone(),
-                    destination: destination.clone(),
-                    report_only: true,
-                },
-            }
-        }));
+        let mut seen = std::collections::HashSet::new();
+        reports.extend(
+            report_only
+                .endpoints
+                .iter()
+                .filter(|endpoint| seen.insert((*endpoint).as_str()))
+                .cloned()
+                .map(|endpoint| IntegrityViolationReport {
+                    report_type: INTEGRITY_VIOLATION_REPORT_TYPE,
+                    endpoint,
+                    body: IntegrityViolationReportBody {
+                        document_url: document_url.clone(),
+                        blocked_url: blocked_url.clone(),
+                        destination: destination.clone(),
+                        report_only: true,
+                    },
+                }),
+        );
     }
 
     reports

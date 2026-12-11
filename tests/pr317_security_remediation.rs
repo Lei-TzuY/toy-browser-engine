@@ -1362,3 +1362,255 @@ fn p3_pump_reporting_with_poll_respects_page_fetch_cancel_before_tick() {
     assert_eq!(report.network_completions, 0);
     assert!(browser.document().runtime.console.is_empty());
 }
+
+// =========================================================================
+// P3: Remaining Reporting Correctness (5 Sub-Items)
+// =========================================================================
+
+#[test]
+fn p3_reporting_coep_report_only_credentialless_does_not_misattribute_credentials() {
+    let page = "https://page.test/index.html";
+    let collect = "https://page.test/collect";
+    let loader = TestLoader::default();
+    loader.insert(make_response(
+        page,
+        200,
+        "text/html",
+        b"<html></html>",
+        &[
+            ("Reporting-Endpoints", r#"coep="https://page.test/collect""#),
+            (
+                "Cross-Origin-Embedder-Policy-Report-Only",
+                r#"credentialless; report-to="coep""#,
+            ),
+        ],
+    ));
+    loader.insert(make_response(
+        CROSS_SITE_SCRIPT,
+        200,
+        "application/javascript",
+        b"void 0;",
+        &[],
+    ));
+    let (mut browser, network, _clock, fetches) = open_browser(loader, page);
+    assert!(browser.cookie_jar().borrow_mut().store_set_cookie(
+        "session=abc; Path=/; Secure; SameSite=None",
+        &url(CROSS_SITE_SCRIPT),
+        0,
+    ));
+    network.respond_with(collect, 204, "text/plain", Vec::new());
+    network.set_auto_complete(true);
+
+    let res = mediate(&browser, 60, CROSS_SITE_SCRIPT, "script", "no-cors", None);
+    assert!(matches!(res, BrokerToRenderer::SubresourceResponse { .. }));
+
+    // Enforced COEP is unsafe-none, so wire request still carried cookies,
+    // while counterfactual COEP-Report-Only: credentialless must NOT generate
+    // a false-positive report because under credentialless it would omit creds.
+    let wire_reqs = fetches.lock().unwrap();
+    assert_eq!(wire_reqs.len(), 1);
+    assert_eq!(
+        wire_reqs[0].headers.get("cookie").as_deref(),
+        Some("session=abc")
+    );
+
+    drain_reporting(&mut browser);
+    assert!(
+        network.requests().is_empty(),
+        "COEP-Report-Only: credentialless must not emit false-positive report: {:?}",
+        network.requests()
+    );
+}
+
+#[test]
+fn p3_reporting_endpoints_rejects_raw_spaces_and_accepts_percent_encoded() {
+    let base = url("https://example.test/app/page.html");
+    let endpoints = browser_engine::ReportingEndpoints::parse_with_base(
+        r#"space_path="https://reports.test/a b", space_query="https://reports.test/collect?q=1 2", space_host="https://rep orts.test/collect", rel_space="/a b", encoded="https://reports.test/a%20b", ok="/collect""#,
+        &base,
+    );
+
+    assert!(endpoints.get("space_path").is_none());
+    assert!(endpoints.get("space_query").is_none());
+    assert!(endpoints.get("space_host").is_none());
+    assert!(endpoints.get("rel_space").is_none());
+    assert_eq!(
+        endpoints.get("encoded").unwrap().to_string(),
+        "https://reports.test/a%20b"
+    );
+    assert_eq!(
+        endpoints.get("ok").unwrap().to_string(),
+        "https://example.test/collect"
+    );
+}
+
+#[test]
+fn p3_reporting_explicit_443_and_implicit_https_port_are_equivalent_for_batching_and_410() {
+    let page = "https://page.test/index.html";
+    let loader = TestLoader::default();
+    loader.insert(make_response(
+        page,
+        200,
+        "text/html",
+        b"<html></html>",
+        &[
+            (
+                "Reporting-Endpoints",
+                r#"ep443="https://page.test:443/collect", ep_implicit="https://page.test/collect", ep8443="https://page.test:8443/collect""#,
+            ),
+            (
+                "Integrity-Policy-Report-Only",
+                "blocked-destinations=(script), endpoints=(ep443 ep_implicit)",
+            ),
+        ],
+    ));
+    let (mut browser, network, _clock, _fetches) = open_browser(loader, page);
+    // Return 410 Gone on the first delivery.
+    network.respond_with("https://page.test/collect", 410, "text/plain", Vec::new());
+    network.set_auto_complete(true);
+
+    assert!(matches!(
+        mediate(&browser, 61, CROSS_SITE_SCRIPT, "script", "no-cors", None),
+        BrokerToRenderer::SubresourceResponse { .. }
+    ));
+    drain_reporting(&mut browser);
+
+    // ep443 and ep_implicit must coalesce into 1 batch and 1 POST!
+    let posts: Vec<_> = network
+        .requests()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .collect();
+    assert_eq!(
+        posts.len(),
+        1,
+        ":443 and implicit HTTPS port must coalesce into 1 POST: {posts:?}"
+    );
+    assert!(
+        browser
+            .reporting_coordinator_handle()
+            .borrow()
+            .endpoint_state()
+            .is_removed(&url("https://page.test:443/collect")),
+        "410 on implicit port must suppress :443 alias"
+    );
+    assert!(
+        browser
+            .reporting_coordinator_handle()
+            .borrow()
+            .endpoint_state()
+            .is_removed(&url("https://page.test/collect")),
+        "410 must suppress implicit port"
+    );
+    assert!(
+        !browser
+            .reporting_coordinator_handle()
+            .borrow()
+            .endpoint_state()
+            .is_removed(&url("https://page.test:8443/collect")),
+        "non-default :8443 must remain distinct"
+    );
+}
+
+#[test]
+fn p3_reporting_duplicate_endpoints_in_integrity_policy_are_deduplicated() {
+    let page = "https://page.test/index.html";
+    let collect = "https://page.test/collect";
+    let loader = TestLoader::default();
+    loader.insert(make_response(
+        page,
+        200,
+        "text/html",
+        b"<html></html>",
+        &[
+            ("Reporting-Endpoints", r#"sri="https://page.test/collect""#),
+            (
+                "Integrity-Policy",
+                "blocked-destinations=(script), endpoints=(sri sri sri)",
+            ),
+            (
+                "Integrity-Policy-Report-Only",
+                "blocked-destinations=(script), endpoints=(sri sri)",
+            ),
+        ],
+    ));
+    let (mut browser, network, _clock, _fetches) = open_browser(loader, page);
+    network.respond_with(collect, 204, "text/plain", Vec::new());
+    network.set_auto_complete(true);
+
+    assert!(matches!(
+        mediate(&browser, 62, CROSS_SITE_SCRIPT, "script", "no-cors", None),
+        BrokerToRenderer::SubresourceDenied { .. }
+    ));
+    drain_reporting(&mut browser);
+
+    let posts: Vec<_> = network
+        .requests()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .collect();
+    assert_eq!(posts.len(), 1);
+    let body = String::from_utf8(posts[0].body.clone().unwrap()).unwrap();
+    // Should contain exactly 1 enforced report and 1 report-only report (2 total), not 5!
+    assert_eq!(
+        body.matches(r#""type":"integrity-violation""#).count(),
+        2,
+        "duplicate endpoints in Integrity-Policy must be deduplicated, got: {body}"
+    );
+    assert_eq!(body.matches(r#""reportOnly":false"#).count(), 1);
+    assert_eq!(body.matches(r#""reportOnly":true"#).count(), 1);
+}
+
+#[test]
+fn p3_reporting_initial_report_age_ms_tracks_enqueue_to_dispatch_elapsed_time() {
+    let page = "https://page.test/index.html";
+    let collect = "https://page.test/collect";
+    let loader = TestLoader::default();
+    loader.insert(make_response(
+        page,
+        200,
+        "text/html",
+        b"<html></html>",
+        &[
+            ("Reporting-Endpoints", r#"sri="https://page.test/collect""#),
+            (
+                "Integrity-Policy-Report-Only",
+                "blocked-destinations=(script), endpoints=(sri)",
+            ),
+        ],
+    ));
+    let (mut browser, network, clock, _fetches) = open_browser(loader, page);
+    network.respond_with(collect, 503, "text/plain", Vec::new());
+    network.set_auto_complete(true);
+
+    // Enqueue at t = 1_000 ms, then advance 375 ms before pumping reporting.
+    clock.advance_ms(1_000.0);
+    assert!(matches!(
+        mediate(&browser, 63, CROSS_SITE_SCRIPT, "script", "no-cors", None),
+        BrokerToRenderer::SubresourceResponse { .. }
+    ));
+    clock.advance_ms(375.0);
+    browser.pump_reporting();
+
+    let requests = network.requests();
+    assert_eq!(requests.len(), 1);
+    let initial_body = String::from_utf8(requests[0].body.clone().unwrap()).unwrap();
+    assert!(
+        initial_body.contains(r#""age":375"#),
+        "initial report age must reflect 375 ms elapsed since enqueue, got: {initial_body}"
+    );
+
+    // Process 503 at t = 1_375 ms -> scheduled at 2_375 ms with min_age = 1_375 ms.
+    // Advance 1_200 ms (200 ms overrun) to t = 2_575 ms -> retry age must be 1_575 ms.
+    browser.pump_reporting_with_poll();
+    clock.advance_ms(1_200.0);
+    browser.pump_reporting();
+
+    let requests = network.requests();
+    assert_eq!(requests.len(), 2);
+    let retry_body = String::from_utf8(requests[1].body.clone().unwrap()).unwrap();
+    assert!(
+        retry_body.contains(r#""age":1575"#),
+        "retry age must include initial 375 ms + 1000 ms backoff + 200 ms overrun, got: {retry_body}"
+    );
+}
