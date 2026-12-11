@@ -184,10 +184,17 @@ fn report_body(network: &ManualNetwork) -> String {
 }
 
 fn cors_report_response(target: &str, status: u16) -> FetchResponse {
-    let mut response = FetchResponse::synthetic(url(target), status, Some("text/plain"), Vec::new());
-    response.headers.insert_raw("access-control-allow-origin", "*");
-    response.headers.insert_raw("access-control-allow-methods", "POST");
-    response.headers.insert_raw("access-control-allow-headers", "content-type");
+    let mut response =
+        FetchResponse::synthetic(url(target), status, Some("text/plain"), Vec::new());
+    response
+        .headers
+        .insert_raw("access-control-allow-origin", "*");
+    response
+        .headers
+        .insert_raw("access-control-allow-methods", "POST");
+    response
+        .headers
+        .insert_raw("access-control-allow-headers", "content-type");
     response
 }
 
@@ -241,7 +248,11 @@ fn report_only_coep_and_integrity_violations_are_sent_without_blocking_or_creden
     browser.pump_reporting();
     drain_reporting(&mut browser);
     let requests = network.requests();
-    assert_eq!(requests.len(), 2, "cross-origin report delivery needs preflight");
+    assert_eq!(
+        requests.len(),
+        2,
+        "cross-origin report delivery needs preflight"
+    );
     let preflight = requests
         .iter()
         .find(|request| request.method.as_str() == "OPTIONS")
@@ -314,7 +325,10 @@ fn cross_origin_reporting_requires_cors_preflight_and_fails_closed_without_appro
     let requests = network.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].method.as_str(), "OPTIONS");
-    assert!(requests[0].headers.get("access-control-request-method").is_some());
+    assert!(requests[0]
+        .headers
+        .get("access-control-request-method")
+        .is_some());
     assert_eq!(
         browser.reporting_coordinator_handle().borrow().retry_len(),
         1,
@@ -326,10 +340,7 @@ fn cross_origin_reporting_requires_cors_preflight_and_fails_closed_without_appro
 fn report_delivery_redirect_is_rejected_and_credentials_remain_omitted() {
     const REDIRECTED_ENDPOINT: &str = "https://page.test/collect-v2";
     let (mut browser, network, _) = browser_with_policies_single_hop(&[
-        (
-            "Reporting-Endpoints",
-            r#"sri="https://page.test/collect""#,
-        ),
+        ("Reporting-Endpoints", r#"sri="https://page.test/collect""#),
         (
             "Integrity-Policy-Report-Only",
             "blocked-destinations=(script), endpoints=(sri)",
@@ -341,8 +352,12 @@ fn report_delivery_redirect_is_rejected_and_credentials_remain_omitted() {
         0,
     ));
 
-    let mut redirect =
-        FetchResponse::synthetic(url(SAME_ORIGIN_ENDPOINT), 302, Some("text/plain"), Vec::new());
+    let mut redirect = FetchResponse::synthetic(
+        url(SAME_ORIGIN_ENDPOINT),
+        302,
+        Some("text/plain"),
+        Vec::new(),
+    );
     redirect.headers.insert_raw("location", REDIRECTED_ENDPOINT);
     redirect.headers.insert_raw(
         "set-cookie",
@@ -377,7 +392,10 @@ fn report_delivery_redirect_is_rejected_and_credentials_remain_omitted() {
     assert_eq!(browser.document_mut().deliver_network_completions(), 0);
     browser.pump_reporting();
     assert_eq!(network.requests().len(), 1);
-    assert_eq!(browser.reporting_coordinator_handle().borrow().retry_len(), 1);
+    assert_eq!(
+        browser.reporting_coordinator_handle().borrow().retry_len(),
+        1
+    );
 
     let cookies = browser
         .cookie_jar()
@@ -414,10 +432,7 @@ fn report_delivery_cross_origin_redirect_is_blocked() {
         .first()
         .cloned()
         .expect("cross-origin CORS preflight starts");
-    assert!(network.complete_with(
-        preflight_id,
-        Ok(cors_report_response(REPORT_ENDPOINT, 204)),
-    ));
+    assert!(network.complete_with(preflight_id, Ok(cors_report_response(REPORT_ENDPOINT, 204)),));
     assert_eq!(browser.document_mut().deliver_network_completions(), 0);
     browser.pump_reporting();
 
@@ -607,10 +622,7 @@ fn previous_document_reports_survive_navigation_with_separate_endpoint_maps() {
         "text/html",
         b"<html><body>old document</body></html>",
         &[
-            (
-                "Reporting-Endpoints",
-                r#"sri-old="https://page.test/old""#,
-            ),
+            ("Reporting-Endpoints", r#"sri-old="https://page.test/old""#),
             (
                 "Integrity-Policy-Report-Only",
                 "blocked-destinations=(script), endpoints=(sri-old)",
@@ -622,10 +634,7 @@ fn previous_document_reports_survive_navigation_with_separate_endpoint_maps() {
         "text/html",
         b"<html><body>new document</body></html>",
         &[
-            (
-                "Reporting-Endpoints",
-                r#"sri-new="https://page.test/new""#,
-            ),
+            ("Reporting-Endpoints", r#"sri-new="https://page.test/new""#),
             (
                 "Integrity-Policy-Report-Only",
                 "blocked-destinations=(script), endpoints=(sri-new)",
@@ -641,13 +650,9 @@ fn previous_document_reports_survive_navigation_with_separate_endpoint_maps() {
 
     let network = Rc::new(ManualNetwork::new());
     let clock = Rc::new(ManualClock::new());
-    let mut browser = Browser::open_with_single_hop_network(
-        Box::new(loader),
-        network.clone(),
-        &url(PAGE),
-        clock,
-    )
-    .expect("Browser commits the old document");
+    let mut browser =
+        Browser::open_with_single_hop_network(Box::new(loader), network.clone(), &url(PAGE), clock)
+            .expect("Browser commits the old document");
 
     network.respond_with(OLD_ENDPOINT, 204, "text/plain", Vec::new());
     network.respond_with(NEW_ENDPOINT, 204, "text/plain", Vec::new());
@@ -693,10 +698,7 @@ fn retired_reporting_coordinators_are_bounded_and_cancel_old_in_flight_deliverie
             "text/html",
             b"<html><body>reporting retention test</body></html>",
             &[
-                (
-                    "Reporting-Endpoints",
-                    r#"sri="https://page.test/collect""#,
-                ),
+                ("Reporting-Endpoints", r#"sri="https://page.test/collect""#),
                 (
                     "Integrity-Policy-Report-Only",
                     "blocked-destinations=(script), endpoints=(sri)",
