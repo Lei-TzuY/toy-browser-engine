@@ -23,6 +23,7 @@ fn url(value: &str) -> Url {
 #[derive(Clone, Default)]
 struct PolicyLoader {
     responses: Arc<Mutex<HashMap<String, FetchResponse>>>,
+    fetches: Arc<Mutex<Vec<FetchRequest>>>,
 }
 
 impl PolicyLoader {
@@ -60,6 +61,10 @@ impl ResourceLoader for PolicyLoader {
     }
 
     fn fetch_once(&self, request: &FetchRequest) -> Result<FetchResponse, FetchError> {
+        self.fetches
+            .lock()
+            .expect("request log lock")
+            .push(request.clone());
         Ok(self.response(&request.url).unwrap_or_else(|| {
             FetchResponse::synthetic(
                 request.url.clone(),
@@ -464,7 +469,7 @@ fn report_delivery_cross_origin_redirect_is_blocked() {
 }
 
 #[test]
-fn enforced_coep_and_integrity_violations_still_block_and_report() {
+fn enforced_coep_and_report_only_integrity_violations_still_block_and_report() {
     let (mut browser, network, _) = browser_with_policies(&[
         (
             "Reporting-Endpoints",
@@ -475,7 +480,7 @@ fn enforced_coep_and_integrity_violations_still_block_and_report() {
             r#"require-corp; report-to="coep""#,
         ),
         (
-            "Integrity-Policy",
+            "Integrity-Policy-Report-Only",
             "blocked-destinations=(script), endpoints=(sri)",
         ),
     ]);
@@ -494,10 +499,67 @@ fn enforced_coep_and_integrity_violations_still_block_and_report() {
     assert!(body.contains(r#""type":"coep""#));
     assert!(body.contains(r#""disposition":"enforce""#));
     assert!(body.contains(r#""type":"integrity-violation""#));
-    assert!(body.contains(r#""reportOnly":false"#));
+    assert!(body.contains(r#""reportOnly":true"#));
 
     assert_eq!(browser.document_mut().deliver_network_completions(), 0);
     browser.pump_reporting();
+    assert!(browser.reporting_coordinator_handle().borrow().is_idle());
+}
+
+#[test]
+fn enforced_integrity_policy_blocks_before_fetch_and_sends_violation_report() {
+    let loader = PolicyLoader::default();
+    loader.insert(response(
+        PAGE,
+        "text/html",
+        b"<html><body>Integrity preflight</body></html>",
+        &[
+            ("Reporting-Endpoints", r#"sri="https://page.test/collect""#),
+            (
+                "Integrity-Policy",
+                "blocked-destinations=(script), endpoints=(sri)",
+            ),
+        ],
+    ));
+    loader.insert(response(
+        CROSS_SITE_SCRIPT,
+        "application/javascript",
+        b"void 0;",
+        &[],
+    ));
+    let fetches = loader.fetches.clone();
+    let network = Rc::new(ManualNetwork::new());
+    let clock = Rc::new(ManualClock::new());
+    let mut browser = Browser::open_with_single_hop_network(
+        Box::new(loader),
+        network.clone(),
+        &url(PAGE),
+        clock,
+    )
+    .expect("Browser commits the enforced Integrity-Policy document");
+    network.respond_with(SAME_ORIGIN_ENDPOINT, 204, "text/plain", Vec::new());
+    network.set_auto_complete(true);
+
+    let result = mediate_script(&browser, 12);
+    assert!(
+        matches!(result, BrokerToRenderer::SubresourceDenied { ref reason, .. }
+            if reason.contains("PolicyBlocked")),
+        "enforced Integrity-Policy must deny a no-cors script before fetch: {result:?}"
+    );
+    assert!(
+        fetches.lock().expect("request log lock").is_empty(),
+        "the blocked subresource must never reach ResourceLoader::fetch_once"
+    );
+
+    browser.pump_reporting();
+    drain_reporting(&mut browser);
+    let requests = network.requests();
+    assert_eq!(requests.len(), 1, "the violation report uses its same-origin endpoint");
+    assert_eq!(requests[0].method.as_str(), "POST");
+    assert_eq!(requests[0].url, url(SAME_ORIGIN_ENDPOINT));
+    let body = report_body(&network);
+    assert!(body.contains(r#""type":"integrity-violation""#));
+    assert!(body.contains(r#""reportOnly":false"#));
     assert!(browser.reporting_coordinator_handle().borrow().is_idle());
 }
 
