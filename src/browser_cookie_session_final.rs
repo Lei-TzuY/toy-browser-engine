@@ -562,6 +562,8 @@ impl Browser {
         let session_network: Rc<dyn NetworkBackend> = Rc::new(session_network);
         let reporting_network = Rc::new(ReportingAwareNetwork::new(
             session_network,
+            cookie_jar.clone(),
+            clock.clone(),
             cookie_policy_registry,
             cors_redirect_policy_registry,
             redirect_policy_registry,
