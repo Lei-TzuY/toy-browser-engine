@@ -23,6 +23,12 @@ use crate::document::{
 use crate::document_policy_container::DocumentPolicyContainer;
 use crate::document_referrer::DocumentReferrerContext;
 use crate::eventloop::{Clock, RealClock};
+use crate::fetch_cors::{cors_unsafe_request_header_names, is_cors_safelisted_method};
+use crate::fetch_cors_preflight::{
+    build_preflight_request, cache_allows as preflight_cache_allows,
+    clear_permissions as clear_preflight_permissions, preflight_cookie_policy,
+    store_permissions as store_preflight_permissions, validate_preflight_response,
+};
 use crate::fetch_cors_redirect::{
     cors_redirect_policy_registry_for_jar, FetchCorsRedirectPolicy,
     FetchCorsRedirectPolicyRegistry, FetchCredentialsMode, FetchRequestMode,
@@ -35,8 +41,8 @@ use crate::input::{Key, KeyEvent};
 use crate::integrity_policy_headers::IntegrityPolicyContainer;
 use crate::navigation_network::NavigationNetwork;
 use crate::net::{
-    DefaultNetwork, FetchCompletion, FetchError, FetchRequest, FetchResponse, HeaderMap, LoadError,
-    Method, NetworkBackend, ResourceLoader, Url,
+    DefaultNetwork, FetchCompletion, FetchError, FetchId, FetchRequest, FetchResponse,
+    HeaderMap, LoadError, Method, NetworkBackend, ResourceLoader, Url,
 };
 use crate::referrer_policy::RedirectReferrerState;
 use crate::reporting_coordinator::ReportingCoordinator;
@@ -99,31 +105,90 @@ impl CommittedDocumentPolicies {
     }
 }
 
+/// A CORS preflight that must complete before a browser-owned report POST.
+struct ReportingPreflight {
+    actual_request: FetchRequest,
+    source_url: Url,
+    source_origin: String,
+    requested_method: Method,
+    requested_headers: Vec<String>,
+}
+
 /// Routes browser-owned Reporting API completions away from the page Fetch
-/// registry. Document::deliver_network_completions deliberately discards
-/// unknown ids, so report ids must be captured before they reach that boundary.
+/// registry, and performs the CORS preflight for direct browser-owned POSTs.
 struct ReportingAwareNetwork {
     inner: Rc<dyn NetworkBackend>,
+    cookie_jar: CookieJarRef,
+    clock: Rc<dyn Clock>,
     cookie_policy_registry: Option<CookiePolicyRegistry>,
     cors_redirect_policy_registry: Option<FetchCorsRedirectPolicyRegistry>,
     redirect_policy_registry: Option<FetchRedirectPolicyRegistry>,
+    pending_preflights: RefCell<HashMap<FetchId, ReportingPreflight>>,
     reporting_completions: RefCell<Vec<FetchCompletion>>,
 }
 
 impl ReportingAwareNetwork {
     fn new(
         inner: Rc<dyn NetworkBackend>,
+        cookie_jar: CookieJarRef,
+        clock: Rc<dyn Clock>,
         cookie_policy_registry: Option<CookiePolicyRegistry>,
         cors_redirect_policy_registry: Option<FetchCorsRedirectPolicyRegistry>,
         redirect_policy_registry: Option<FetchRedirectPolicyRegistry>,
     ) -> Self {
         Self {
             inner,
+            cookie_jar,
+            clock,
             cookie_policy_registry,
             cors_redirect_policy_registry,
             redirect_policy_registry,
+            pending_preflights: RefCell::new(HashMap::new()),
             reporting_completions: RefCell::new(Vec::new()),
         }
+    }
+
+    fn configure_request_policy(
+        &self,
+        id: FetchId,
+        source_url: &Url,
+        method: Method,
+        preflight: bool,
+    ) -> bool {
+        let (Some(cookie_registry), Some(cors_registry), Some(redirect_registry)) = (
+            self.cookie_policy_registry.as_ref(),
+            self.cors_redirect_policy_registry.as_ref(),
+            self.redirect_policy_registry.as_ref(),
+        ) else {
+            return false;
+        };
+
+        cors_registry.set(
+            id,
+            FetchCorsRedirectPolicy {
+                mode: FetchRequestMode::Cors,
+                source_url: source_url.clone(),
+                credentials: FetchCredentialsMode::Omit,
+                referrer: RedirectReferrerState::no_referrer(),
+            },
+        );
+        redirect_registry.set(id, FetchRedirectMode::Error);
+        let cookie_policy = if preflight {
+            preflight_cookie_policy()
+        } else {
+            CookieRequestPolicy::omit(SameSiteRequestContext::same_site(method))
+        };
+        cookie_registry.set(id, cookie_policy);
+        true
+    }
+
+    fn blocked_completion(&self, id: FetchId, message: &str) {
+        self.reporting_completions
+            .borrow_mut()
+            .push(FetchCompletion {
+                id,
+                result: Err(FetchError::Blocked(message.to_string())),
+            });
     }
 
     fn take_reporting_completions(&self) -> Vec<FetchCompletion> {
@@ -132,80 +197,158 @@ impl ReportingAwareNetwork {
 }
 
 impl NetworkBackend for ReportingAwareNetwork {
-    fn start(&self, id: crate::net::FetchId, request: FetchRequest) {
-        if is_reporting_fetch_id(id) {
-            let Some(source_origin) = request.initiator.clone() else {
-                self.reporting_completions
-                    .borrow_mut()
-                    .push(FetchCompletion {
-                        id,
-                        result: Err(FetchError::Blocked(
-                            "Reporting API request has no committed document origin".into(),
-                        )),
-                    });
-                return;
-            };
-            let Ok(source_url) = Url::parse(&source_origin.header_value()) else {
-                self.reporting_completions
-                    .borrow_mut()
-                    .push(FetchCompletion {
-                        id,
-                        result: Err(FetchError::Blocked(
-                            "Reporting API request has an opaque document origin".into(),
-                        )),
-                    });
-                return;
-            };
-            let (Some(cookie_registry), Some(cors_registry), Some(redirect_registry)) = (
-                self.cookie_policy_registry.as_ref(),
-                self.cors_redirect_policy_registry.as_ref(),
-                self.redirect_policy_registry.as_ref(),
-            ) else {
-                self.reporting_completions
-                    .borrow_mut()
-                    .push(FetchCompletion {
-                        id,
-                        result: Err(FetchError::Blocked(
-                            "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy"
-                                .into(),
-                        )),
-                    });
-                return;
-            };
-            cors_registry.set(
-                id,
-                FetchCorsRedirectPolicy {
-                    mode: FetchRequestMode::Cors,
-                    source_url,
-                    credentials: FetchCredentialsMode::Omit,
-                    referrer: RedirectReferrerState::no_referrer(),
-                },
+    fn start(&self, id: FetchId, request: FetchRequest) {
+        if !is_reporting_fetch_id(id) {
+            self.inner.start(id, request);
+            return;
+        }
+
+        let Some(source_origin) = request.initiator.clone() else {
+            self.blocked_completion(id, "Reporting API request has no committed document origin");
+            return;
+        };
+        let source_origin_value = source_origin.header_value();
+        let Ok(source_url) = Url::parse(&source_origin_value) else {
+            self.blocked_completion(id, "Reporting API request has an opaque document origin");
+            return;
+        };
+
+        let cross_origin = !source_origin.can_fetch(&request.url);
+        let requested_headers = cors_unsafe_request_header_names(&request.headers);
+        let needs_preflight = cross_origin
+            && (!is_cors_safelisted_method(request.method) || !requested_headers.is_empty());
+
+        if needs_preflight {
+            let now_ms = self.clock.now_ms().max(0.0) as u64;
+            let partition_key = source_origin_value.clone();
+            let cached = preflight_cache_allows(
+                &self.cookie_jar,
+                &partition_key,
+                now_ms,
+                &source_origin_value,
+                &request.url,
+                false,
+                request.method,
+                &requested_headers,
             );
-            // Reports are sensitive browser-generated POSTs. Refuse redirects
-            // rather than allowing a configured endpoint to forward report
-            // contents to a second origin or rewrite the POST body.
-            redirect_registry.set(id, FetchRedirectMode::Error);
-            cookie_registry.set(
+            if !cached {
+                if !self.configure_request_policy(id, &source_url, Method::Options, true) {
+                    self.blocked_completion(
+                        id,
+                        "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy",
+                    );
+                    return;
+                }
+                let requested_method = request.method;
+                let mut preflight_request = build_preflight_request(
+                    request.url.clone(),
+                    &source_origin_value,
+                    requested_method,
+                    &requested_headers,
+                );
+                preflight_request.initiator = Some(source_origin);
+                self.pending_preflights.borrow_mut().insert(
+                    id,
+                    ReportingPreflight {
+                        actual_request: request,
+                        source_url,
+                        source_origin: source_origin_value,
+                        requested_method,
+                        requested_headers,
+                    },
+                );
+                self.inner.start(id, preflight_request);
+                return;
+            }
+        }
+
+        if !self.configure_request_policy(id, &source_url, request.method, false) {
+            self.blocked_completion(
                 id,
-                CookieRequestPolicy::omit(SameSiteRequestContext::same_site(request.method)),
+                "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy",
             );
+            return;
         }
         self.inner.start(id, request);
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
         let mut page_completions = Vec::new();
-        for completion in self.inner.poll() {
-            if is_reporting_fetch_id(completion.id) {
-                self.reporting_completions.borrow_mut().push(completion);
-            } else {
+        for mut completion in self.inner.poll() {
+            if !is_reporting_fetch_id(completion.id) {
                 page_completions.push(completion);
+                continue;
             }
+
+            let pending = self.pending_preflights.borrow_mut().remove(&completion.id);
+            let Some(pending) = pending else {
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            };
+
+            let response = match completion.result.as_ref() {
+                Ok(response) => response.clone(),
+                Err(error) => {
+                    clear_preflight_permissions(
+                        &self.cookie_jar,
+                        &pending.source_origin,
+                        &pending.source_origin,
+                        &pending.actual_request.url,
+                    );
+                    completion.result = Err(error.clone());
+                    self.reporting_completions.borrow_mut().push(completion);
+                    continue;
+                }
+            };
+
+            if let Err(error) = validate_preflight_response(
+                &pending.source_origin,
+                false,
+                pending.requested_method,
+                &pending.requested_headers,
+                &response,
+            ) {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.source_origin,
+                    &pending.source_origin,
+                    &pending.actual_request.url,
+                );
+                completion.result = Err(error);
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            }
+
+            store_preflight_permissions(
+                &self.cookie_jar,
+                &pending.source_origin,
+                self.clock.now_ms().max(0.0) as u64,
+                &pending.source_origin,
+                &pending.actual_request.url,
+                false,
+                &response,
+            );
+
+            if !self.configure_request_policy(
+                completion.id,
+                &pending.source_url,
+                pending.actual_request.method,
+                false,
+            ) {
+                completion.result = Err(FetchError::Blocked(
+                    "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy"
+                        .into(),
+                ));
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            }
+            self.inner.start(completion.id, pending.actual_request);
         }
         page_completions
     }
 
-    fn cancel(&self, id: crate::net::FetchId) {
+    fn cancel(&self, id: FetchId) {
+        self.pending_preflights.borrow_mut().remove(&id);
         self.reporting_completions
             .borrow_mut()
             .retain(|completion| completion.id != id);
@@ -213,7 +356,9 @@ impl NetworkBackend for ReportingAwareNetwork {
     }
 
     fn is_busy(&self) -> bool {
-        self.inner.is_busy() || !self.reporting_completions.borrow().is_empty()
+        self.inner.is_busy()
+            || !self.pending_preflights.borrow().is_empty()
+            || !self.reporting_completions.borrow().is_empty()
     }
 
     fn wait(&self, timeout: Duration) -> bool {
