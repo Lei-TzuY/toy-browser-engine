@@ -5,6 +5,7 @@
 //! prevents element loaders from accidentally enforcing only half of the SRI
 //! contract.
 
+use crate::fetch_integrity::{parse_integrity_metadata, IntegrityMatch};
 use crate::integrity_policy::{
     IntegrityPolicyDecision, IntegrityPolicyDestination, IntegrityPolicyRequestMode,
 };
@@ -46,91 +47,32 @@ pub fn enforce_subresource_integrity(
     is_local: bool,
     response_body: &[u8],
 ) -> Result<SubresourceIntegrityResult, SubresourceIntegrityError> {
-    let has_supported_metadata = integrity_metadata_has_supported_expression(integrity_metadata);
-    let decision = container.evaluate(
-        destination,
-        has_supported_metadata,
-        mode,
-        is_local,
-    );
+    let parsed = parse_integrity_metadata(integrity_metadata);
+    let has_supported_metadata = parsed.has_supported_expression();
+    let decision = container.evaluate(destination, has_supported_metadata, mode, is_local);
 
     if decision.blocked {
         return Err(SubresourceIntegrityError::PolicyBlocked);
     }
 
-    if has_supported_metadata
-        && !crate::fetch_integrity::bytes_match_integrity(integrity_metadata, response_body)
-    {
-        return Err(SubresourceIntegrityError::IntegrityMismatch);
+    match parsed.verify_bytes(response_body) {
+        IntegrityMatch::Absent | IntegrityMatch::Matched => Ok(SubresourceIntegrityResult {
+            report_only_violation: decision.report_only_violation,
+        }),
+        IntegrityMatch::Mismatch | IntegrityMatch::Malformed | IntegrityMatch::UnsupportedOnly => {
+            Err(SubresourceIntegrityError::IntegrityMismatch)
+        }
     }
-
-    Ok(SubresourceIntegrityResult {
-        report_only_violation: decision.report_only_violation,
-    })
 }
 
 /// Return whether metadata contains at least one syntactically valid integrity
 /// expression using an algorithm implemented by this engine.
 ///
-/// Integrity-Policy's `inline` source is satisfied by actual integrity metadata,
-/// not merely by an algorithm-looking prefix. In particular, strings such as
-/// `sha256-deadbeef` must not turn a request-time policy violation into a
-/// post-response hash mismatch and thereby cause a request that should have
-/// been blocked before dispatch.
-///
-/// We accept both the normal and URL-safe Base64 alphabets and both padded and
-/// unpadded encodings. The decoded size must equal the digest size mandated by
-/// the selected SHA-2 algorithm.
+/// Delegates directly to the canonical tokenizer and parser in
+/// [`crate::fetch_integrity`] so request-time `Integrity-Policy` gating and
+/// response-time SRI verification share identical parsing semantics.
 pub fn integrity_metadata_has_supported_expression(metadata: &str) -> bool {
-    metadata.split_ascii_whitespace().any(|item| {
-        let expression = item.split('?').next().unwrap_or(item);
-        let Some((algorithm, digest)) = expression.split_once('-') else {
-            return false;
-        };
-        let Some(expected_len) = supported_digest_length_bytes(algorithm) else {
-            return false;
-        };
-        base64_value_matches_digest_length(digest, expected_len)
-    })
-}
-
-fn supported_digest_length_bytes(algorithm: &str) -> Option<usize> {
-    if algorithm.eq_ignore_ascii_case("sha256") {
-        Some(32)
-    } else if algorithm.eq_ignore_ascii_case("sha384") {
-        Some(48)
-    } else if algorithm.eq_ignore_ascii_case("sha512") {
-        Some(64)
-    } else {
-        None
-    }
-}
-
-fn base64_value_matches_digest_length(value: &str, expected_len: usize) -> bool {
-    if value.is_empty() {
-        return false;
-    }
-
-    let unpadded_len = value.trim_end_matches('=').len();
-    let padding = value.len().saturating_sub(unpadded_len);
-    if padding > 2 || value[..unpadded_len].contains('=') {
-        return false;
-    }
-    if padding > 0 && value.len() % 4 != 0 {
-        return false;
-    }
-    if unpadded_len % 4 == 1 {
-        return false;
-    }
-    if !value[..unpadded_len].bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'-' | b'_')
-    }) {
-        return false;
-    }
-
-    // Each Base64 character contributes six payload bits. Integer division is
-    // exactly the decoded byte length for legal unpadded lengths (mod 4 != 1).
-    unpadded_len.saturating_mul(6) / 8 == expected_len
+    parse_integrity_metadata(metadata).has_supported_expression()
 }
 
 /// Expose the policy-only decision for loaders that need to reject before they
@@ -166,8 +108,12 @@ mod tests {
     #[test]
     fn supported_metadata_detection_requires_valid_digest_shape() {
         assert!(!integrity_metadata_has_supported_expression(""));
-        assert!(!integrity_metadata_has_supported_expression("sha999-deadbeef"));
-        assert!(!integrity_metadata_has_supported_expression("sha256-deadbeef"));
+        assert!(!integrity_metadata_has_supported_expression(
+            "sha999-deadbeef"
+        ));
+        assert!(!integrity_metadata_has_supported_expression(
+            "sha256-deadbeef"
+        ));
         assert!(!integrity_metadata_has_supported_expression("sha256-%%%%"));
         assert!(!integrity_metadata_has_supported_expression(
             "sha256-Jok2eyBcFs4y7UIAlCuLix4mLfxw2byfvHfElpmk8d8=="
@@ -185,14 +131,16 @@ mod tests {
 
     #[test]
     fn url_safe_unpadded_digest_shape_is_accepted() {
-        assert!(base64_value_matches_digest_length(
+        assert!(crate::fetch_integrity::decode_sri_base64_digest(
             "Jok2eyBcFs4y7UIAlCuLix4mLfxw2byfvHfElpmk8d8",
             32
-        ));
-        assert!(base64_value_matches_digest_length(
+        )
+        .is_some());
+        assert!(crate::fetch_integrity::decode_sri_base64_digest(
             "___________________________________________",
             32
-        ));
+        )
+        .is_some());
     }
 
     #[test]

@@ -1,0 +1,493 @@
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use browser_engine::broker::{BrokerResourceMediator, TabSecurityContext};
+use browser_engine::eventloop::ManualClock;
+use browser_engine::ipc::{BrokerToRenderer, RendererToBroker};
+use browser_engine::net::{
+    FetchError, FetchRequest, FetchResponse, LoadError, ManualNetwork, Resource, ResourceLoader,
+    Url,
+};
+use browser_engine::{
+    enforce_subresource_integrity, evaluate_subresource_integrity_policy,
+    integrity_metadata_has_supported_expression, Browser, IntegrityPolicy, IntegrityPolicyContainer,
+    IntegrityPolicyDestination, IntegrityPolicyRequestMode, SubresourceIntegrityError,
+};
+
+const PAGE: &str = "https://page.test/index.html";
+const CROSS_SITE_SCRIPT: &str = "https://cdn.test/app.js";
+const SAME_ORIGIN_SCRIPT: &str = "https://page.test/app.js";
+const SAME_ORIGIN_ENDPOINT: &str = "https://page.test/collect";
+
+const SHA256_OK: &str = "sha256-Jok2eyBcFs4y7UIAlCuLix4mLfxw2byfvHfElpmk8d8=";
+const SHA384_OK: &str = "sha384-xGY5+2SLy7sVzWpRRtIYtTmlK8feFq07VSi1ixAtRoi5HuFeR2Lz+5roxSCgi6m1";
+const SHA384_OK_URLSAFE: &str =
+    "sha384-xGY5-2SLy7sVzWpRRtIYtTmlK8feFq07VSi1ixAtRoi5HuFeR2Lz-5roxSCgi6m1";
+const SHA512_OK: &str = "sha512-n7u7Wg8yn5eC4jVvpB2Jz5s2lDJ8GpNNavKp3y1/k2zoNxf7UTGWpM5VSEcXCM1xNMKumbPDV7yrsur8e5t1cA==";
+
+fn url(value: &str) -> Url {
+    Url::parse(value).expect("valid URL")
+}
+
+#[derive(Clone, Default)]
+struct TestLoader {
+    responses: Arc<Mutex<HashMap<String, FetchResponse>>>,
+    fetches: Arc<Mutex<Vec<FetchRequest>>>,
+}
+
+impl TestLoader {
+    fn insert(&self, response: FetchResponse) {
+        self.responses
+            .lock()
+            .expect("response map lock")
+            .insert(response.url.to_string(), response);
+    }
+
+    fn response(&self, target: &Url) -> Option<FetchResponse> {
+        self.responses
+            .lock()
+            .expect("response map lock")
+            .get(&target.to_string())
+            .cloned()
+    }
+}
+
+impl ResourceLoader for TestLoader {
+    fn load(&self, target: &Url) -> Result<Resource, LoadError> {
+        let response = self
+            .response(target)
+            .ok_or_else(|| LoadError::NotFound(target.to_string()))?;
+        Ok(Resource::new(
+            response.url,
+            Some("text/html".into()),
+            response.body,
+        ))
+    }
+
+    fn load_response(&self, target: &Url) -> Result<FetchResponse, LoadError> {
+        self.response(target)
+            .ok_or_else(|| LoadError::NotFound(target.to_string()))
+    }
+
+    fn fetch_once(&self, request: &FetchRequest) -> Result<FetchResponse, FetchError> {
+        self.fetches
+            .lock()
+            .expect("request log lock")
+            .push(request.clone());
+        Ok(self.response(&request.url).unwrap_or_else(|| {
+            FetchResponse::synthetic(
+                request.url.clone(),
+                200,
+                Some("application/javascript"),
+                b"void 0;".to_vec(),
+            )
+        }))
+    }
+}
+
+fn make_response(
+    target: &str,
+    status: u16,
+    mime: &str,
+    body: &[u8],
+    headers: &[(&str, &str)],
+) -> FetchResponse {
+    let mut response = FetchResponse::synthetic(url(target), status, Some(mime), body.to_vec());
+    for (name, value) in headers {
+        response.headers.append_raw(name, value);
+    }
+    response
+}
+
+fn open_browser(
+    loader: TestLoader,
+    page_url: &str,
+) -> (Browser, Rc<ManualNetwork>, Rc<ManualClock>, Arc<Mutex<Vec<FetchRequest>>>) {
+    let fetches = loader.fetches.clone();
+    let network = Rc::new(ManualNetwork::new());
+    let clock = Rc::new(ManualClock::new());
+    let browser = Browser::open_with_single_hop_network(
+        Box::new(loader),
+        network.clone(),
+        &url(page_url),
+        clock.clone(),
+    )
+    .expect("Browser commits document");
+    (browser, network, clock, fetches)
+}
+
+fn mediate(
+    browser: &Browser,
+    request_id: u64,
+    target_url: &str,
+    destination: &str,
+    mode: &str,
+    integrity: Option<&str>,
+) -> BrokerToRenderer {
+    let tab_id = 1;
+    let context = TabSecurityContext::from_document_url(
+        tab_id,
+        browser.url().clone(),
+        Some(browser.site()),
+        browser.cookie_jar(),
+        browser.hsts_cache(),
+    )
+    .with_committed_policies(
+        browser.document_policy_container(),
+        browser.integrity_policy_container(),
+    );
+    let mediator = BrokerResourceMediator::new(browser.loader_arc())
+        .with_reporting(browser.reporting_coordinator_handle());
+    mediator.handle_subresource_request(
+        tab_id,
+        &context,
+        &RendererToBroker::RequestSubresource {
+            tab_id,
+            request_id,
+            url: target_url.to_string(),
+            destination: destination.to_string(),
+            mode: mode.to_string(),
+            integrity: integrity.map(str::to_string),
+            extra_headers: Vec::new(),
+        },
+    )
+}
+
+fn drain_reporting(browser: &mut Browser) {
+    for _ in 0..8 {
+        browser.document_mut().deliver_network_completions();
+        browser.pump_reporting();
+        if browser.reporting_coordinator_handle().borrow().is_idle() {
+            return;
+        }
+    }
+    panic!("Reporting API delivery did not settle within bounded turns");
+}
+
+// =========================================================================
+// P0: Integrity Parser Differential
+// =========================================================================
+
+#[test]
+fn p0_leading_newline_cr_ff_integrity_must_fail_closed_before_dispatch_and_never_deliver_tampered_bytes() {
+    let bogus = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    for prefix in ["\n", "\r", "\x0c"] {
+        let metadata = format!("{prefix}sha256-{bogus}");
+        assert!(
+            !integrity_metadata_has_supported_expression(&metadata),
+            "non-WSP prefix {prefix:?} must not count as supported integrity metadata"
+        );
+
+        let loader = TestLoader::default();
+        loader.insert(make_response(
+            PAGE,
+            200,
+            "text/html",
+            b"<html></html>",
+            &[
+                ("Reporting-Endpoints", r#"sri="https://page.test/collect""#),
+                (
+                    "Integrity-Policy",
+                    "blocked-destinations=(script), endpoints=(sri)",
+                ),
+            ],
+        ));
+        loader.insert(make_response(
+            CROSS_SITE_SCRIPT,
+            200,
+            "application/javascript",
+            b"alert('tampered')",
+            &[("access-control-allow-origin", "*")],
+        ));
+        let (mut browser, network, _clock, fetches) = open_browser(loader, PAGE);
+        network.respond_with(SAME_ORIGIN_ENDPOINT, 204, "text/plain", Vec::new());
+        network.set_auto_complete(true);
+
+        let res = mediate(
+            &browser,
+            1,
+            CROSS_SITE_SCRIPT,
+            "script",
+            "cors",
+            Some(&metadata),
+        );
+        assert!(
+            matches!(res, BrokerToRenderer::SubresourceDenied { ref reason, .. } if reason.contains("PolicyBlocked")),
+            "enforced Integrity-Policy must block {metadata:?} before dispatch: {res:?}"
+        );
+        assert!(
+            fetches.lock().unwrap().is_empty(),
+            "enforced Integrity-Policy must block {metadata:?} before fetch_once"
+        );
+
+        drain_reporting(&mut browser);
+        let posts: Vec<_> = network
+            .requests()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .collect();
+        assert_eq!(posts.len(), 1, "must emit integrity-violation report for {metadata:?}");
+        let body = String::from_utf8(posts[0].body.clone().unwrap()).unwrap();
+        assert!(body.contains(r#""type":"integrity-violation""#));
+        assert!(body.contains(r#""reportOnly":false"#));
+    }
+}
+
+#[test]
+fn p0_report_only_leading_whitespace_malformed_or_unsupported_never_delivers_tampered_bytes() {
+    for metadata in [
+        "\nsha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "\rsha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "\x0csha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "sha256-deadbeef",
+        "not-a-valid-hash",
+        "sha999-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    ] {
+        let loader = TestLoader::default();
+        loader.insert(make_response(
+            PAGE,
+            200,
+            "text/html",
+            b"<html></html>",
+            &[
+                ("Reporting-Endpoints", r#"sri="https://page.test/collect""#),
+                (
+                    "Integrity-Policy-Report-Only",
+                    "blocked-destinations=(script), endpoints=(sri)",
+                ),
+            ],
+        ));
+        loader.insert(make_response(
+            SAME_ORIGIN_SCRIPT,
+            200,
+            "application/javascript",
+            b"alert('tampered')",
+            &[],
+        ));
+        let (mut browser, network, _clock, _fetches) = open_browser(loader, PAGE);
+        network.respond_with(SAME_ORIGIN_ENDPOINT, 204, "text/plain", Vec::new());
+        network.set_auto_complete(true);
+
+        let res = mediate(
+            &browser,
+            2,
+            SAME_ORIGIN_SCRIPT,
+            "script",
+            "same-origin",
+            Some(metadata),
+        );
+        assert!(
+            matches!(res, BrokerToRenderer::SubresourceDenied { ref reason, .. } if reason.contains("IntegrityMismatch")),
+            "report-only malformed/unsupported metadata {metadata:?} must still deny tampered bytes: {res:?}"
+        );
+
+        drain_reporting(&mut browser);
+        let posts: Vec<_> = network
+            .requests()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .collect();
+        assert_eq!(posts.len(), 1, "report-only must emit report for {metadata:?}");
+        let body = String::from_utf8(posts[0].body.clone().unwrap()).unwrap();
+        assert!(body.contains(r#""reportOnly":true"#));
+    }
+}
+
+#[test]
+fn p0_url_safe_base64_and_hyphen_differential_is_consistent_and_verifies_real_digests() {
+    // 1. Valid URL-safe SHA-384 containing '-' must pass policy AND verify genuine bytes,
+    //    while rejecting tampered bytes.
+    let policy = IntegrityPolicyContainer {
+        enforced: IntegrityPolicy::parse("blocked-destinations=(script), endpoints=(sri)"),
+        report_only: IntegrityPolicy::default(),
+    };
+    assert!(integrity_metadata_has_supported_expression(SHA384_OK_URLSAFE));
+    assert!(enforce_subresource_integrity(
+        &policy,
+        IntegrityPolicyDestination::Script,
+        SHA384_OK_URLSAFE,
+        IntegrityPolicyRequestMode::Cors,
+        false,
+        b"ok",
+    )
+    .is_ok());
+    assert_eq!(
+        enforce_subresource_integrity(
+            &policy,
+            IntegrityPolicyDestination::Script,
+            SHA384_OK_URLSAFE,
+            IntegrityPolicyRequestMode::Cors,
+            false,
+            b"tampered",
+        ),
+        Err(SubresourceIntegrityError::IntegrityMismatch)
+    );
+
+    // 2. Bogus URL-safe digest containing '-' with exact SHA-256 decoded length:
+    //    policy and parser must agree, and tampered bytes must fail with IntegrityMismatch.
+    let bogus_urlsafe = "sha256-AAAA-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    assert!(integrity_metadata_has_supported_expression(bogus_urlsafe));
+    assert_eq!(
+        enforce_subresource_integrity(
+            &policy,
+            IntegrityPolicyDestination::Script,
+            bogus_urlsafe,
+            IntegrityPolicyRequestMode::Cors,
+            false,
+            b"tampered",
+        ),
+        Err(SubresourceIntegrityError::IntegrityMismatch)
+    );
+
+    // 3. Mixed standard + URL-safe alphabets or invalid length with '-' must NOT pass
+    //    Integrity-Policy request gate (PolicyBlocked before fetch_once).
+    for invalid in [
+        "sha256-AA+A-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "sha256-AAAA-AAAA",
+    ] {
+        assert!(
+            !integrity_metadata_has_supported_expression(invalid),
+            "invalid {invalid} must not satisfy Integrity-Policy"
+        );
+        let decision = evaluate_subresource_integrity_policy(
+            &policy,
+            IntegrityPolicyDestination::Script,
+            invalid,
+            IntegrityPolicyRequestMode::Cors,
+            false,
+        );
+        assert!(decision.blocked);
+        assert!(decision.enforced_violation);
+        assert_eq!(
+            enforce_subresource_integrity(
+                &policy,
+                IntegrityPolicyDestination::Script,
+                invalid,
+                IntegrityPolicyRequestMode::Cors,
+                false,
+                b"tampered",
+            ),
+            Err(SubresourceIntegrityError::PolicyBlocked)
+        );
+    }
+}
+
+#[test]
+fn p0_valid_sha256_384_512_succeed_on_genuine_bytes_and_reject_tampered_bytes() {
+    for valid in [SHA256_OK, SHA384_OK, SHA512_OK] {
+        let loader = TestLoader::default();
+        loader.insert(make_response(
+            PAGE,
+            200,
+            "text/html",
+            b"<html></html>",
+            &[
+                ("Reporting-Endpoints", r#"sri="https://page.test/collect""#),
+                (
+                    "Integrity-Policy",
+                    "blocked-destinations=(script), endpoints=(sri)",
+                ),
+            ],
+        ));
+        loader.insert(make_response(
+            CROSS_SITE_SCRIPT,
+            200,
+            "application/javascript",
+            b"ok",
+            &[("access-control-allow-origin", "*")],
+        ));
+        let (mut browser, network, _clock, _fetches) = open_browser(loader, PAGE);
+        network.set_auto_complete(true);
+
+        let res = mediate(
+            &browser,
+            3,
+            CROSS_SITE_SCRIPT,
+            "script",
+            "cors",
+            Some(valid),
+        );
+        assert!(
+            matches!(res, BrokerToRenderer::SubresourceResponse { ref body, .. } if body == b"ok"),
+            "valid metadata {valid} must allow genuine bytes: {res:?}"
+        );
+        browser.pump_reporting();
+        assert!(network.requests().is_empty(), "valid SRI must emit 0 reports");
+    }
+
+    // Tampered bytes must be rejected for all three SHA-2 strengths.
+    for valid in [SHA256_OK, SHA384_OK, SHA512_OK] {
+        let loader = TestLoader::default();
+        loader.insert(make_response(
+            PAGE,
+            200,
+            "text/html",
+            b"<html></html>",
+            &[(
+                "Integrity-Policy",
+                "blocked-destinations=(script), endpoints=(sri)",
+            )],
+        ));
+        loader.insert(make_response(
+            CROSS_SITE_SCRIPT,
+            200,
+            "application/javascript",
+            b"tampered",
+            &[("access-control-allow-origin", "*")],
+        ));
+        let (browser, _network, _clock, _fetches) = open_browser(loader, PAGE);
+        let res = mediate(
+            &browser,
+            4,
+            CROSS_SITE_SCRIPT,
+            "script",
+            "cors",
+            Some(valid),
+        );
+        assert!(
+            matches!(res, BrokerToRenderer::SubresourceDenied { ref reason, .. } if reason.contains("IntegrityMismatch")),
+            "tampered bytes must be denied for {valid}: {res:?}"
+        );
+    }
+}
+
+#[test]
+fn p0_empty_and_whitespace_only_metadata_are_blocked_before_dispatch_under_enforced_policy() {
+    for empty in ["", "   \t  "] {
+        let loader = TestLoader::default();
+        loader.insert(make_response(
+            PAGE,
+            200,
+            "text/html",
+            b"<html></html>",
+            &[
+                ("Reporting-Endpoints", r#"sri="https://page.test/collect""#),
+                (
+                    "Integrity-Policy",
+                    "blocked-destinations=(script), endpoints=(sri)",
+                ),
+            ],
+        ));
+        let fetches = loader.fetches.clone();
+        let (mut browser, network, _clock, _) = open_browser(loader, PAGE);
+        network.respond_with(SAME_ORIGIN_ENDPOINT, 204, "text/plain", Vec::new());
+        network.set_auto_complete(true);
+
+        let res = mediate(
+            &browser,
+            5,
+            CROSS_SITE_SCRIPT,
+            "script",
+            "cors",
+            Some(empty),
+        );
+        assert!(matches!(
+            res,
+            BrokerToRenderer::SubresourceDenied { ref reason, .. } if reason.contains("PolicyBlocked")
+        ));
+        assert!(fetches.lock().unwrap().is_empty());
+        drain_reporting(&mut browser);
+        assert_eq!(network.requests().len(), 1);
+    }
+}
