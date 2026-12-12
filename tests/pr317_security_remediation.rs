@@ -101,15 +101,14 @@ fn make_response(
     response
 }
 
-fn open_browser(
-    loader: TestLoader,
-    page_url: &str,
-) -> (
+type BrowserHarness = (
     Browser,
     Rc<ManualNetwork>,
     Rc<ManualClock>,
     Arc<Mutex<Vec<FetchRequest>>>,
-) {
+);
+
+fn open_browser(loader: TestLoader, page_url: &str) -> BrowserHarness {
     let fetches = loader.fetches.clone();
     let network = Rc::new(ManualNetwork::new());
     let clock = Rc::new(ManualClock::new());

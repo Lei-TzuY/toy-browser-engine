@@ -125,7 +125,7 @@ pub(crate) fn decode_sri_base64_digest(value: &str, expected_len: usize) -> Opti
     if unpadded.is_empty()
         || padding > 2
         || unpadded.contains('=')
-        || (padding > 0 && value.len() % 4 != 0)
+        || (padding > 0 && !value.len().is_multiple_of(4))
         || unpadded.len() % 4 == 1
     {
         return None;
@@ -185,7 +185,7 @@ fn is_valid_unmixed_base64_token(value: &str) -> bool {
     if unpadded.is_empty()
         || padding > 2
         || unpadded.contains('=')
-        || (padding > 0 && value.len() % 4 != 0)
+        || (padding > 0 && !value.len().is_multiple_of(4))
         || unpadded.len() % 4 == 1
     {
         return false;

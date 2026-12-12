@@ -37,9 +37,7 @@ impl ReportingEndpointState {
 
     pub fn is_removed(&self, url: &Url) -> bool {
         let canonical = canonicalize_reporting_url(url);
-        self.removed_urls
-            .iter()
-            .any(|removed| *removed == canonical)
+        self.removed_urls.contains(&canonical)
     }
 
     /// Apply terminal delivery outcomes to endpoint state.

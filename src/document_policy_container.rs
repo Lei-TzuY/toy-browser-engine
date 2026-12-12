@@ -79,6 +79,7 @@ impl DocumentPolicyContainer {
 
     /// Apply the document's COEP state using distinct credential flags for the
     /// enforced check and counterfactual report-only check.
+    #[allow(clippy::too_many_arguments)]
     pub fn check_no_cors_response_with_report_only_credentials(
         &self,
         response_headers: &HeaderMap,

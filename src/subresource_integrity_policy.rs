@@ -36,9 +36,11 @@ pub struct SubresourceIntegrityResult {
 /// The request policy gate runs first. A syntactically valid supported integrity
 /// hash only satisfies Integrity-Policy for CORS or same-origin request modes;
 /// malformed or unsupported-only metadata therefore cannot bypass policy. Once
-/// the request is allowed, classic SRI verification applies to supported
-/// metadata. Empty or unsupported-only metadata remains non-verifying for hash
-/// agility in the lower-level SRI verifier.
+/// the request is allowed, SRI verification applies to supported metadata and
+/// fails closed on any supplied malformed or unsupported-only metadata with
+/// `SubresourceIntegrityError::IntegrityMismatch`. Only absent (empty or
+/// `WSP`-only) metadata remains non-verifying; `fetch_integrity::bytes_match_integrity`
+/// retains classic Fetch hash agility for syntactically valid unsupported-only metadata.
 pub fn enforce_subresource_integrity(
     container: &IntegrityPolicyContainer,
     destination: IntegrityPolicyDestination,
