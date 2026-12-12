@@ -242,7 +242,7 @@ impl JsRuntime {
                         self.settle_resolve(&promise, value);
                         return;
                     }
-                    if cors.is_some()
+                    if cors.as_ref().is_some_and(|state| state.needs_preflight)
                         && !response.redirected
                         && !Self::destinations_match(&authorized_url, &response.url)
                     {
