@@ -11,6 +11,14 @@ repository = "https://github.com/Lei-TzuY/toy-browser-engine"
 name = "browser_engine"
 path = "src/main.rs"
 
+[[bin]]
+name = "renderer_worker"
+path = "src/bin/renderer_worker.rs"
+
+[[bin]]
+name = "m3_adversarial_probe"
+path = "src/bin/m3_adversarial_probe.rs"
+
 [lib]
 name = "browser_engine"
 path = "src/lib.rs"
@@ -20,6 +28,7 @@ path = "src/lib.rs"
 # is written from scratch, but format codecs (like font rasterizers) are
 # delegated to focused, pure-Rust libraries.
 fontdue = "0.9.3"
+getrandom = "0.2.17"
 minifb = "0.28.0"
 png = "0.18.1"
 # Default features pull in rayon; a toy engine decodes one small image at a

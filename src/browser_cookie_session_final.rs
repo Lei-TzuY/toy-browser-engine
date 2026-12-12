@@ -7,33 +7,67 @@
 //  part of session state, just like history, localStorage and the network.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::cookie_network::CookieJarRef;
+use crate::async_nav::{conservative_same_site_url, AsyncNavOutcome, AsyncNavigationState};
+use crate::cookie_network::{
+    policy_registry_for_jar, CookieJarRef, CookiePolicyRegistry, CookieRequestPolicy,
+};
 use crate::cookie_same_site::SameSiteRequestContext;
 use crate::document::{
     committed_referrer_context_from_response, Document, LoopReport, PageAction, PointerState,
 };
+use crate::document_policy_container::DocumentPolicyContainer;
 use crate::document_referrer::DocumentReferrerContext;
 use crate::eventloop::{Clock, RealClock};
+use crate::fetch_cors::{cors_unsafe_request_header_names, is_cors_safelisted_method};
+use crate::fetch_cors_preflight::{
+    build_preflight_request, cache_allows as preflight_cache_allows,
+    clear_permissions as clear_preflight_permissions, is_transient_preflight_http_status,
+    preflight_cookie_policy, reporting_preflight_partition_key,
+    store_permissions as store_preflight_permissions, validate_preflight_response,
+};
+use crate::fetch_cors_redirect::{
+    cors_redirect_policy_registry_for_jar, FetchCorsRedirectPolicy,
+    FetchCorsRedirectPolicyRegistry, FetchCredentialsMode, FetchRequestMode,
+};
+use crate::fetch_redirect_policy::{
+    redirect_policy_registry_for_jar, FetchRedirectMode, FetchRedirectPolicyRegistry,
+};
 use crate::forms::{self, encode_form_entries, Submission, SubmissionMethod};
+use crate::hsts_network::HstsCacheRef;
 use crate::input::{Key, KeyEvent};
+use crate::integrity_policy_headers::IntegrityPolicyContainer;
 use crate::navigation_network::NavigationNetwork;
+use crate::net::fetch::MAX_IN_FLIGHT_FETCHES;
 use crate::net::{
-    DefaultNetwork, FetchError, FetchRequest, HeaderMap, LoadError, Method, NetworkBackend,
-    ResourceLoader, Url,
+    DefaultNetwork, FetchCompletion, FetchError, FetchId, FetchRequest, FetchResponse, HeaderMap,
+    LoadError, Method, NetworkBackend, Origin, ResourceLoader, Url,
+};
+use crate::referrer_policy::RedirectReferrerState;
+use crate::reporting_coordinator::ReportingCoordinator;
+use crate::reporting_endpoints::ReportingEndpoints;
+use crate::reporting_retry::ReportingRetryPolicy;
+use crate::reporting_scheduler::{
+    is_reporting_fetch_id, REPORTING_FETCH_ID_BASE, REPORTING_FETCH_ID_NAMESPACE_SIZE,
 };
 use crate::script::interp::{EventInit, JsValue, StorageRef};
 use crate::script::NodePath;
-use crate::session_network::SessionNetwork;
+use crate::session_network::{page_fetch_id_counter_for_jar, SessionNetwork};
 use crate::validation;
 
 /// How long one idle turn of [`Browser::settle_network`] waits on the network
 /// before giving the loop another go.
 const NETWORK_WAIT: Duration = Duration::from_millis(250);
+const REPORTING_USER_AGENT: &str = "toy-browser/1.0";
+const MAX_REPORTING_PREFLIGHT_REEVALUATIONS: u8 = 2;
+/// Defensive bound on un-drained page completions buffered during `pump_reporting_with_poll()`.
+const MAX_BUFFERED_PAGE_COMPLETIONS: usize = MAX_IN_FLIGHT_FETCHES * 4;
+/// Keep report delivery from previous documents bounded across the whole session.
+pub const MAX_RETIRED_REPORTING_COORDINATORS: usize = 4;
 
 /// What happened when a click was delivered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +94,554 @@ struct HyperlinkActivation {
     rel: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct CommittedDocumentPolicies {
+    coep: DocumentPolicyContainer,
+    integrity: IntegrityPolicyContainer,
+    reporting_endpoints: ReportingEndpoints,
+}
+
+impl CommittedDocumentPolicies {
+    fn from_response(response: &FetchResponse) -> Self {
+        Self {
+            coep: DocumentPolicyContainer::from_response_headers(&response.headers),
+            integrity: IntegrityPolicyContainer::from_response(response),
+            reporting_endpoints: ReportingEndpoints::from_response(response),
+        }
+    }
+}
+
+/// A CORS preflight that must complete before a browser-owned report POST.
+struct ReportingPreflight {
+    actual_request: FetchRequest,
+    authorized_url: Url,
+    partition_key: String,
+    source_url: Url,
+    source_origin: String,
+    requested_method: Method,
+    requested_headers: Vec<String>,
+    reevaluations_remaining: u8,
+}
+
+/// Routes browser-owned Reporting API completions away from the page Fetch
+/// registry, and performs the CORS preflight for direct browser-owned POSTs.
+///
+/// **Effective-Destination Atomicity Invariant:** Every Reporting API request
+/// passes through [`ReportingAwareNetwork::dispatch_reporting_request`] so one
+/// HSTS resolution feeds mixed-content checks, CORS classification, preflight
+/// `OPTIONS`, and the actual `POST` destination. When an `OPTIONS` preflight
+/// completes in [`ReportingAwareNetwork::poll_inner`], HSTS is re-evaluated;
+/// if the effective destination changed while `OPTIONS` was in flight, the
+/// stale preflight grant is cleared and authorization restarts from scratch
+/// before any actual `POST` is dispatched.
+struct ReportingAwareNetwork {
+    inner: Rc<dyn NetworkBackend>,
+    cookie_jar: CookieJarRef,
+    hsts_cache: HstsCacheRef,
+    clock: Rc<dyn Clock>,
+    cookie_policy_registry: Option<CookiePolicyRegistry>,
+    cors_redirect_policy_registry: Option<FetchCorsRedirectPolicyRegistry>,
+    redirect_policy_registry: Option<FetchRedirectPolicyRegistry>,
+    pending_preflights: RefCell<HashMap<FetchId, ReportingPreflight>>,
+    approved_preflights: RefCell<HashMap<FetchId, (String, String, Url)>>,
+    expected_reporting_targets: RefCell<HashMap<FetchId, Url>>,
+    active_inner_ids: RefCell<HashSet<FetchId>>,
+    reporting_completions: RefCell<Vec<FetchCompletion>>,
+    page_completions: RefCell<Vec<FetchCompletion>>,
+    rejected_page_completions: RefCell<Vec<FetchCompletion>>,
+}
+
+impl ReportingAwareNetwork {
+    fn new(
+        inner: Rc<dyn NetworkBackend>,
+        cookie_jar: CookieJarRef,
+        hsts_cache: HstsCacheRef,
+        clock: Rc<dyn Clock>,
+        cookie_policy_registry: Option<CookiePolicyRegistry>,
+        cors_redirect_policy_registry: Option<FetchCorsRedirectPolicyRegistry>,
+        redirect_policy_registry: Option<FetchRedirectPolicyRegistry>,
+    ) -> Self {
+        Self {
+            inner,
+            cookie_jar,
+            hsts_cache,
+            clock,
+            cookie_policy_registry,
+            cors_redirect_policy_registry,
+            redirect_policy_registry,
+            pending_preflights: RefCell::new(HashMap::new()),
+            approved_preflights: RefCell::new(HashMap::new()),
+            expected_reporting_targets: RefCell::new(HashMap::new()),
+            active_inner_ids: RefCell::new(HashSet::new()),
+            reporting_completions: RefCell::new(Vec::new()),
+            page_completions: RefCell::new(Vec::new()),
+            rejected_page_completions: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn start_inner(&self, id: FetchId, request: FetchRequest) {
+        self.active_inner_ids.borrow_mut().insert(id);
+        self.inner.start(id, request);
+    }
+
+    fn effective_reporting_url(&self, url: &Url, now_ms: u64) -> Url {
+        self.hsts_cache
+            .borrow_mut()
+            .upgrade_url_purging(url, now_ms)
+    }
+
+    fn destinations_match(expected: &Url, actual: &Url) -> bool {
+        actual.scheme() == expected.scheme()
+            && Origin::of(actual) == Origin::of(expected)
+            && actual.path() == expected.path()
+            && actual.query() == expected.query()
+    }
+
+    fn dispatch_reporting_request(
+        &self,
+        id: FetchId,
+        mut request: FetchRequest,
+        reevaluations_remaining: u8,
+    ) {
+        let Some(source_origin) = request.initiator.clone() else {
+            self.blocked_completion(id, "Reporting API request has no committed document origin");
+            return;
+        };
+        let source_origin_value = source_origin.header_value();
+        let Ok(source_url) = Url::parse(&source_origin_value) else {
+            self.blocked_completion(id, "Reporting API request has an opaque document origin");
+            return;
+        };
+
+        let now_ms = self.clock.now_ms().max(0.0) as u64;
+        // Apply HSTS before evaluating mixed-content, cross-origin, and CORS
+        // preflight requirements so the authorized destination is atomic.
+        let effective_url = self.effective_reporting_url(&request.url, now_ms);
+        if crate::net::scope::is_mixed_content(&source_url, &effective_url) {
+            self.blocked_completion(
+                id,
+                &format!("mixed content: HTTPS document cannot fetch insecure {effective_url}"),
+            );
+            return;
+        }
+        request.url = effective_url.clone();
+
+        let cross_origin = !source_origin.can_fetch(&request.url);
+        let requested_headers = cors_unsafe_request_header_names(&request.headers);
+        let needs_preflight = cross_origin
+            && (!is_cors_safelisted_method(request.method) || !requested_headers.is_empty());
+        let mut preflight_cache_hit = false;
+
+        let partition_key = reporting_preflight_partition_key(&source_origin_value);
+        if needs_preflight {
+            let cached = preflight_cache_allows(
+                &self.cookie_jar,
+                &partition_key,
+                now_ms,
+                &source_origin_value,
+                &effective_url,
+                false,
+                request.method,
+                &requested_headers,
+            );
+            if cached {
+                preflight_cache_hit = true;
+            } else {
+                if !self.configure_request_policy(id, &source_url, Method::Options, true) {
+                    self.blocked_completion(
+                        id,
+                        "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy",
+                    );
+                    return;
+                }
+                let requested_method = request.method;
+                let mut preflight_request = build_preflight_request(
+                    effective_url.clone(),
+                    &source_origin_value,
+                    requested_method,
+                    &requested_headers,
+                );
+                preflight_request.initiator = Some(source_origin);
+                self.pending_preflights.borrow_mut().insert(
+                    id,
+                    ReportingPreflight {
+                        actual_request: request,
+                        authorized_url: effective_url,
+                        partition_key,
+                        source_url,
+                        source_origin: source_origin_value,
+                        requested_method,
+                        requested_headers,
+                        reevaluations_remaining,
+                    },
+                );
+                self.start_inner(id, preflight_request);
+                return;
+            }
+        }
+
+        if !self.configure_request_policy(id, &source_url, request.method, false) {
+            if preflight_cache_hit {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &partition_key,
+                    &source_origin_value,
+                    &effective_url,
+                );
+            }
+            self.blocked_completion(
+                id,
+                "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy",
+            );
+            return;
+        }
+        if preflight_cache_hit {
+            self.approved_preflights.borrow_mut().insert(
+                id,
+                (partition_key, source_origin_value, effective_url.clone()),
+            );
+        }
+        self.expected_reporting_targets
+            .borrow_mut()
+            .insert(id, effective_url);
+        self.start_inner(id, request);
+    }
+
+    fn configure_request_policy(
+        &self,
+        id: FetchId,
+        source_url: &Url,
+        method: Method,
+        preflight: bool,
+    ) -> bool {
+        let (Some(cookie_registry), Some(cors_registry), Some(redirect_registry)) = (
+            self.cookie_policy_registry.as_ref(),
+            self.cors_redirect_policy_registry.as_ref(),
+            self.redirect_policy_registry.as_ref(),
+        ) else {
+            return false;
+        };
+
+        cors_registry.set(
+            id,
+            FetchCorsRedirectPolicy {
+                mode: FetchRequestMode::Cors,
+                source_url: source_url.clone(),
+                credentials: FetchCredentialsMode::Omit,
+                referrer: RedirectReferrerState::no_referrer(),
+            },
+        );
+        redirect_registry.set(id, FetchRedirectMode::Error);
+        let cookie_policy = if preflight {
+            preflight_cookie_policy()
+        } else {
+            CookieRequestPolicy::omit(SameSiteRequestContext::same_site(method))
+        };
+        cookie_registry.set(id, cookie_policy);
+        true
+    }
+
+    fn blocked_completion(&self, id: FetchId, message: &str) {
+        self.reporting_completions
+            .borrow_mut()
+            .push(FetchCompletion {
+                id,
+                result: Err(FetchError::Blocked(message.to_string())),
+            });
+    }
+
+    fn take_reporting_completions(&self) -> Vec<FetchCompletion> {
+        std::mem::take(&mut *self.reporting_completions.borrow_mut())
+    }
+
+    fn push_page_completion(&self, completion: FetchCompletion) {
+        let mut pages = self.page_completions.borrow_mut();
+        debug_assert!(pages.len() < MAX_BUFFERED_PAGE_COMPLETIONS);
+        if pages.len() < MAX_BUFFERED_PAGE_COMPLETIONS {
+            pages.push(completion);
+        }
+    }
+
+    fn live_page_inner_count(&self) -> usize {
+        self.active_inner_ids
+            .borrow()
+            .iter()
+            .filter(|id| !is_reporting_fetch_id(**id))
+            .count()
+    }
+
+    fn poll_inner(&self) {
+        for mut completion in self.inner.poll() {
+            let was_active = self.active_inner_ids.borrow_mut().remove(&completion.id);
+            if !is_reporting_fetch_id(completion.id) {
+                if was_active {
+                    self.push_page_completion(completion);
+                }
+                continue;
+            }
+
+            let pending = self.pending_preflights.borrow_mut().remove(&completion.id);
+            let Some(mut pending) = pending else {
+                let approved = self.approved_preflights.borrow_mut().remove(&completion.id);
+                let expected_target = self
+                    .expected_reporting_targets
+                    .borrow_mut()
+                    .remove(&completion.id);
+                if let (Some(expected_url), Ok(response)) = (expected_target, &completion.result) {
+                    if !Self::destinations_match(&expected_url, &response.url) {
+                        if let Some((partition_key, source_origin, target_url)) = approved {
+                            clear_preflight_permissions(
+                                &self.cookie_jar,
+                                &partition_key,
+                                &source_origin,
+                                &target_url,
+                            );
+                        }
+                        completion.result = Err(FetchError::Blocked(
+                            "CORS: reporting response destination changed after authorization"
+                                .into(),
+                        ));
+                    }
+                } else if let Some((partition_key, source_origin, target_url)) = approved {
+                    if completion.result.is_err() {
+                        clear_preflight_permissions(
+                            &self.cookie_jar,
+                            &partition_key,
+                            &source_origin,
+                            &target_url,
+                        );
+                    }
+                }
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            };
+
+            let response = match completion.result.clone() {
+                Ok(response) => response,
+                Err(error) => {
+                    clear_preflight_permissions(
+                        &self.cookie_jar,
+                        &pending.partition_key,
+                        &pending.source_origin,
+                        &pending.authorized_url,
+                    );
+                    completion.result = Err(error);
+                    self.reporting_completions.borrow_mut().push(completion);
+                    continue;
+                }
+            };
+
+            if !Self::destinations_match(&pending.authorized_url, &response.url) {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.partition_key,
+                    &pending.source_origin,
+                    &pending.authorized_url,
+                );
+                completion.result = Err(FetchError::Blocked(
+                    "CORS: preflight response destination did not match authorized endpoint".into(),
+                ));
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            }
+
+            if !response.redirected && is_transient_preflight_http_status(response.status) {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.partition_key,
+                    &pending.source_origin,
+                    &pending.authorized_url,
+                );
+                let mut transient = FetchResponse::synthetic(
+                    response.url.clone(),
+                    response.status,
+                    None,
+                    Vec::new(),
+                );
+                if let Some(retry_after) = response.headers.get("retry-after") {
+                    transient.headers.insert_raw("retry-after", &retry_after);
+                }
+                completion.result = Ok(transient);
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            }
+
+            if let Err(error) = validate_preflight_response(
+                &pending.source_origin,
+                false,
+                pending.requested_method,
+                &pending.requested_headers,
+                &response,
+            ) {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.partition_key,
+                    &pending.source_origin,
+                    &pending.authorized_url,
+                );
+                completion.result = Err(error);
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            }
+
+            let now_ms = self.clock.now_ms().max(0.0) as u64;
+            let current_effective =
+                self.effective_reporting_url(&pending.actual_request.url, now_ms);
+            if current_effective != pending.authorized_url {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.partition_key,
+                    &pending.source_origin,
+                    &pending.authorized_url,
+                );
+                if pending.reevaluations_remaining == 0 {
+                    completion.result = Err(FetchError::Blocked(
+                        "CORS: reporting effective destination changed repeatedly during preflight"
+                            .into(),
+                    ));
+                    self.reporting_completions.borrow_mut().push(completion);
+                } else {
+                    pending.actual_request.url = current_effective;
+                    self.dispatch_reporting_request(
+                        completion.id,
+                        pending.actual_request,
+                        pending.reevaluations_remaining - 1,
+                    );
+                }
+                continue;
+            }
+
+            store_preflight_permissions(
+                &self.cookie_jar,
+                &pending.partition_key,
+                now_ms,
+                &pending.source_origin,
+                &pending.authorized_url,
+                false,
+                &response,
+            );
+
+            if !self.configure_request_policy(
+                completion.id,
+                &pending.source_url,
+                pending.actual_request.method,
+                false,
+            ) {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.partition_key,
+                    &pending.source_origin,
+                    &pending.authorized_url,
+                );
+                completion.result = Err(FetchError::Blocked(
+                    "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy"
+                        .into(),
+                ));
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            }
+            pending.actual_request.url = pending.authorized_url.clone();
+            self.approved_preflights.borrow_mut().insert(
+                completion.id,
+                (
+                    pending.partition_key,
+                    pending.source_origin,
+                    pending.authorized_url.clone(),
+                ),
+            );
+            self.expected_reporting_targets
+                .borrow_mut()
+                .insert(completion.id, pending.authorized_url);
+            self.start_inner(completion.id, pending.actual_request);
+        }
+    }
+}
+
+impl NetworkBackend for ReportingAwareNetwork {
+    fn start(&self, id: FetchId, request: FetchRequest) {
+        if !is_reporting_fetch_id(id) {
+            let reserved = self.live_page_inner_count() + self.page_completions.borrow().len();
+            if reserved >= MAX_BUFFERED_PAGE_COMPLETIONS {
+                if let Some(registry) = self.cookie_policy_registry.as_ref() {
+                    registry.remove(id);
+                }
+                if let Some(registry) = self.cors_redirect_policy_registry.as_ref() {
+                    registry.remove(id);
+                }
+                if let Some(registry) = self.redirect_policy_registry.as_ref() {
+                    registry.remove(id);
+                }
+                let mut rejected = self.rejected_page_completions.borrow_mut();
+                if rejected.len() < MAX_IN_FLIGHT_FETCHES {
+                    rejected.push(FetchCompletion {
+                        id,
+                        result: Err(FetchError::TooManyRequests),
+                    });
+                }
+                return;
+            }
+            self.start_inner(id, request);
+            return;
+        }
+
+        self.dispatch_reporting_request(id, request, MAX_REPORTING_PREFLIGHT_REEVALUATIONS);
+    }
+
+    fn poll(&self) -> Vec<FetchCompletion> {
+        self.poll_inner();
+        let mut completions = std::mem::take(&mut *self.page_completions.borrow_mut());
+        completions.extend(std::mem::take(
+            &mut *self.rejected_page_completions.borrow_mut(),
+        ));
+        completions
+    }
+
+    fn cancel(&self, id: FetchId) {
+        self.pending_preflights.borrow_mut().remove(&id);
+        self.approved_preflights.borrow_mut().remove(&id);
+        self.expected_reporting_targets.borrow_mut().remove(&id);
+        self.reporting_completions
+            .borrow_mut()
+            .retain(|completion| completion.id != id);
+        self.page_completions
+            .borrow_mut()
+            .retain(|completion| completion.id != id);
+        self.rejected_page_completions
+            .borrow_mut()
+            .retain(|completion| completion.id != id);
+        if let Some(registry) = self.cookie_policy_registry.as_ref() {
+            registry.remove(id);
+        }
+        if let Some(registry) = self.cors_redirect_policy_registry.as_ref() {
+            registry.remove(id);
+        }
+        if let Some(registry) = self.redirect_policy_registry.as_ref() {
+            registry.remove(id);
+        }
+        if self.active_inner_ids.borrow_mut().remove(&id) {
+            self.inner.cancel(id);
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.inner.is_busy()
+            || !self.pending_preflights.borrow().is_empty()
+            || !self.reporting_completions.borrow().is_empty()
+            || !self.page_completions.borrow().is_empty()
+            || !self.rejected_page_completions.borrow().is_empty()
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        if !self.reporting_completions.borrow().is_empty()
+            || !self.page_completions.borrow().is_empty()
+            || !self.rejected_page_completions.borrow().is_empty()
+        {
+            return true;
+        }
+        self.inner.wait(timeout)
+    }
+}
+
 pub struct Browser {
     /// Shared with the network, which may hand it to a worker thread — hence
     /// `Arc` rather than `Box`. The public constructors still take a `Box`, so
@@ -69,6 +651,16 @@ pub struct Browser {
     /// shows. `SessionNetwork` applies HSTS before cookie selection so Secure
     /// cookies observe the URL that actually reaches transport.
     network: Rc<dyn NetworkBackend>,
+    /// Retains Reporting API completions that the page Fetch registry must not see.
+    reporting_network: Rc<ReportingAwareNetwork>,
+    /// Active document's endpoint mapping and delivery/retry state.
+    reporting_coordinator: Rc<RefCell<ReportingCoordinator>>,
+    /// Previous documents may still own in-flight reports or delayed retries.
+    retired_reporting_coordinators: Vec<Rc<RefCell<ReportingCoordinator>>>,
+    /// Reports intentionally discarded when old-document coordinators hit the session cap.
+    discarded_reporting_reports: usize,
+    /// Namespace counter prevents old-document report IDs colliding after navigation.
+    next_reporting_namespace: u64,
     /// Synchronous top-level navigation policy sharing the exact CookieJar,
     /// HSTS cache and clock used by `network`.
     navigation: NavigationNetwork,
@@ -84,6 +676,9 @@ pub struct Browser {
     /// kept beside the current Document because the final HTTP response header
     /// is browsing-session state; standalone Documents may not have one.
     document_referrer: DocumentReferrerContext,
+    /// COEP and Integrity-Policy parsed from the final response that committed
+    /// this document. The Broker copies these into every per-dispatch context.
+    committed_policies: CommittedDocumentPolicies,
     /// Drives the event loop. Real time in a window, virtual time in tests.
     clock: Rc<dyn Clock>,
     /// Loop time at which the current document started, so `performance.now()`
@@ -94,12 +689,36 @@ pub struct Browser {
     site: Url,
     /// Origin-scoped persistent localStorage pools shared across navigation.
     pub local_storage_pool: Rc<RefCell<HashMap<String, StorageRef>>>,
+    /// Original top-level bytes for the confined Renderer path.
+    renderer_source_html: Option<String>,
+    /// Monotonic document identity used to invalidate per-tab Renderer frames.
+    renderer_generation: u64,
 }
 
 impl Browser {
     /// Load `url` and start a session at it, driven by the real clock.
     pub fn open(loader: Box<dyn ResourceLoader>, url: &Url) -> Result<Browser, LoadError> {
         Browser::open_with_clock(loader, url, Rc::new(RealClock::new()))
+    }
+
+    /// Fetch only the top-level response in the Broker. The returned Browser
+    /// keeps an empty shadow Document; untrusted HTML is parsed and executed
+    /// exclusively by the confined Renderer. UI code must use Renderer IPC
+    /// for page rendering and input whenever this constructor is selected.
+    pub fn open_sandboxed(
+        loader: Box<dyn ResourceLoader>,
+        url: &Url,
+    ) -> Result<Browser, LoadError> {
+        let loader: Arc<dyn ResourceLoader> = Arc::from(loader);
+        let transport = Rc::new(DefaultNetwork::new_single_hop(loader.clone()));
+        Browser::open_with_session(
+            loader,
+            transport,
+            url,
+            Rc::new(RealClock::new()),
+            true,
+            true,
+        )
     }
 
     /// Load `url` with a caller-supplied clock.
@@ -162,7 +781,7 @@ impl Browser {
         url: &Url,
         clock: Rc<dyn Clock>,
     ) -> Result<Browser, LoadError> {
-        Browser::open_with_session(loader, transport, url, clock, false)
+        Browser::open_with_session(loader, transport, url, clock, false, false)
     }
 
     fn open_with_single_hop(
@@ -171,7 +790,7 @@ impl Browser {
         url: &Url,
         clock: Rc<dyn Clock>,
     ) -> Result<Browser, LoadError> {
-        Browser::open_with_session(loader, transport, url, clock, true)
+        Browser::open_with_session(loader, transport, url, clock, true, false)
     }
 
     fn open_with_session(
@@ -180,9 +799,9 @@ impl Browser {
         url: &Url,
         clock: Rc<dyn Clock>,
         redirecting_fetch: bool,
+        renderer_only: bool,
     ) -> Result<Browser, LoadError> {
-        let pool: Rc<RefCell<HashMap<String, StorageRef>>> =
-            Rc::new(RefCell::new(HashMap::new()));
+        let pool: Rc<RefCell<HashMap<String, StorageRef>>> = Rc::new(RefCell::new(HashMap::new()));
 
         // Session policy must exist before the first HTTP response arrives so
         // Set-Cookie/HSTS are visible to bootstrap scripts on the first page.
@@ -196,11 +815,12 @@ impl Browser {
         let navigation = NavigationNetwork::new(
             loader.clone(),
             cookie_jar.clone(),
-            hsts_cache,
+            hsts_cache.clone(),
             clock.clone(),
         );
         let initial = navigation.load_initial(url)?;
         let document_referrer = committed_referrer_context_from_response(&initial);
+        let committed_policies = CommittedDocumentPolicies::from_response(&initial);
         let final_url = initial.url.clone();
         let origin = format!("{}://{}", final_url.scheme(), final_url.host());
         let storage = pool
@@ -209,29 +829,77 @@ impl Browser {
             .or_insert_with(|| Rc::new(RefCell::new(Vec::new())))
             .clone();
 
-        let network: Rc<dyn NetworkBackend> = Rc::new(session_network);
-        let mut document = Document::from_response_with_session_subresources_in_site(
-            &initial,
-            &navigation,
-            Some(storage),
-            Some(cookie_jar.clone()),
-            Some(url),
-        );
+        let cookie_policy_registry = policy_registry_for_jar(&cookie_jar);
+        let cors_redirect_policy_registry = cors_redirect_policy_registry_for_jar(&cookie_jar);
+        let redirect_policy_registry = redirect_policy_registry_for_jar(&cookie_jar);
+        let session_network: Rc<dyn NetworkBackend> = Rc::new(session_network);
+        let reporting_network = Rc::new(ReportingAwareNetwork::new(
+            session_network,
+            cookie_jar.clone(),
+            hsts_cache,
+            clock.clone(),
+            cookie_policy_registry,
+            cors_redirect_policy_registry,
+            redirect_policy_registry,
+        ));
+        let network: Rc<dyn NetworkBackend> = reporting_network.clone();
+        let reporting_coordinator = Rc::new(RefCell::new(
+            ReportingCoordinator::with_id_base(
+                committed_policies.reporting_endpoints.clone(),
+                ReportingRetryPolicy::default(),
+                REPORTING_FETCH_ID_BASE,
+            )
+            .with_clock(clock.clone()),
+        ));
+        let renderer_source_html =
+            renderer_only.then(|| String::from_utf8_lossy(&initial.body).into_owned());
+        let mut document = if renderer_only {
+            let mut empty = Document::from_html_in_site(
+                "",
+                &final_url,
+                loader.as_ref(),
+                Some(storage),
+                Some(url),
+            );
+            // The Broker retains the session jar; the Renderer never receives it.
+            empty.runtime.cookie_jar = cookie_jar.clone();
+            empty
+        } else {
+            Document::from_response_with_session_subresources_in_site(
+                &initial,
+                &navigation,
+                Some(storage),
+                Some(cookie_jar.clone()),
+                Some(url),
+            )
+        };
+        document.runtime.fetches.clamp_limit(MAX_IN_FLIGHT_FETCHES);
+        if let Some(counter) = page_fetch_id_counter_for_jar(&cookie_jar) {
+            document.runtime.fetches.bind_id_counter(counter);
+        }
         document.set_network(network.clone());
         let epoch = clock.now_ms();
         Ok(Browser {
             loader,
             network,
+            reporting_network,
+            reporting_coordinator,
+            retired_reporting_coordinators: Vec::new(),
+            discarded_reporting_reports: 0,
+            next_reporting_namespace: 1,
             navigation,
             cookie_jar,
             history: vec![document.url.clone()],
             index: 0,
             document,
             document_referrer,
+            committed_policies,
             clock,
             document_epoch_ms: epoch,
             site: url.clone(),
             local_storage_pool: pool,
+            renderer_source_html,
+            renderer_generation: if renderer_only { 1 } else { 0 },
         })
     }
 
@@ -245,6 +913,146 @@ impl Browser {
 
     pub fn loader(&self) -> &dyn ResourceLoader {
         self.loader.as_ref()
+    }
+
+    pub fn loader_arc(&self) -> Arc<dyn ResourceLoader> {
+        self.loader.clone()
+    }
+
+    pub fn hsts_cache(&self) -> crate::hsts_network::HstsCacheRef {
+        self.navigation.hsts_cache()
+    }
+
+    pub fn clock(&self) -> Rc<dyn Clock> {
+        self.clock.clone()
+    }
+
+    pub fn renderer_source_html(&self) -> Option<&str> {
+        self.renderer_source_html.as_deref()
+    }
+
+    /// COEP state parsed from the final response that committed this document.
+    pub fn document_policy_container(&self) -> &DocumentPolicyContainer {
+        &self.committed_policies.coep
+    }
+
+    /// Integrity-Policy state parsed from the final response that committed this document.
+    pub fn integrity_policy_container(&self) -> &IntegrityPolicyContainer {
+        &self.committed_policies.integrity
+    }
+
+    /// Shared active-document Reporting API coordinator for Broker-mediated
+    /// subresource violations.
+    pub fn reporting_coordinator_handle(&self) -> Rc<RefCell<ReportingCoordinator>> {
+        self.reporting_coordinator.clone()
+    }
+
+    /// Number of old-document coordinators currently retained for delivery.
+    pub fn retired_reporting_coordinator_count(&self) -> usize {
+        self.retired_reporting_coordinators.len()
+    }
+
+    /// Total report records discarded to enforce the session-wide retention cap.
+    pub fn discarded_reporting_report_count(&self) -> usize {
+        self.discarded_reporting_reports
+    }
+
+    fn allocate_reporting_coordinator(
+        &mut self,
+        endpoints: ReportingEndpoints,
+    ) -> Rc<RefCell<ReportingCoordinator>> {
+        let namespace = self.next_reporting_namespace;
+        self.next_reporting_namespace = self.next_reporting_namespace.saturating_add(1);
+        let id_base =
+            REPORTING_FETCH_ID_BASE | namespace.saturating_mul(REPORTING_FETCH_ID_NAMESPACE_SIZE);
+        Rc::new(RefCell::new(
+            ReportingCoordinator::with_id_base(endpoints, ReportingRetryPolicy::default(), id_base)
+                .with_clock(self.clock.clone()),
+        ))
+    }
+
+    fn rotate_reporting_coordinator(&mut self, endpoints: ReportingEndpoints) {
+        let replacement = self.allocate_reporting_coordinator(endpoints);
+        let previous = std::mem::replace(&mut self.reporting_coordinator, replacement);
+        if previous.borrow().is_idle() {
+            return;
+        }
+
+        // Per-document limits are not enough: rapid navigation can otherwise
+        // retain an unbounded number of old coordinators and their network work.
+        // Evict the oldest coordinator before retaining another one, cancelling
+        // dispatched IDs and dropping pending/retry reports as one bounded unit.
+        if self.retired_reporting_coordinators.len() >= MAX_RETIRED_REPORTING_COORDINATORS {
+            let oldest = self.retired_reporting_coordinators.remove(0);
+            let discarded = oldest.borrow_mut().discard_all(self.network.as_ref());
+            self.discarded_reporting_reports =
+                self.discarded_reporting_reports.saturating_add(discarded);
+        }
+        self.retired_reporting_coordinators.push(previous);
+    }
+
+    /// Process browser-owned report completions, queue due retries and dispatch
+    /// deliveries. Report completions are isolated from page Fetch completions.
+    pub fn pump_reporting(&mut self) {
+        let now_ms = self.clock.now_ms().max(0.0) as u64;
+        let mut unhandled = self.reporting_network.take_reporting_completions();
+
+        for coordinator in self
+            .retired_reporting_coordinators
+            .iter()
+            .chain(std::iter::once(&self.reporting_coordinator))
+        {
+            let (_, remaining, _) = coordinator
+                .borrow_mut()
+                .process_completions(unhandled, now_ms);
+            unhandled = remaining;
+        }
+        for completion in unhandled {
+            if !is_reporting_fetch_id(completion.id) {
+                self.reporting_network.push_page_completion(completion);
+            }
+        }
+
+        for coordinator in self
+            .retired_reporting_coordinators
+            .iter()
+            .chain(std::iter::once(&self.reporting_coordinator))
+        {
+            let mut coordinator = coordinator.borrow_mut();
+            coordinator.flush_pending_reports_at(now_ms, REPORTING_USER_AGENT);
+            coordinator.queue_ready_retries(now_ms, 0, REPORTING_USER_AGENT);
+            coordinator.dispatch(self.network.as_ref());
+        }
+
+        // Completed old-document coordinators can now be released. A
+        // coordinator with an in-flight attempt or delayed retry stays alive.
+        self.retired_reporting_coordinators
+            .retain(|coordinator| !coordinator.borrow().is_idle());
+    }
+
+    /// Renderer-only tabs do not run the shadow Document event loop, so they
+    /// explicitly poll the shared backend before driving Reporting API work.
+    /// Page Fetch completions arriving during that poll remain buffered for the
+    /// next page `poll()` / `tick()` rather than being discarded.
+    pub fn pump_reporting_with_poll(&mut self) {
+        self.reporting_network.poll_inner();
+        self.pump_reporting();
+    }
+
+    /// Whether page content is owned by a confined Renderer rather than the
+    /// Broker's shadow Document.
+    pub fn is_renderer_only(&self) -> bool {
+        self.renderer_source_html.is_some()
+    }
+
+    /// Changes only when a new top-level document is committed, including
+    /// reloads of the same URL. Same-document fragment changes keep identity.
+    pub fn renderer_generation(&self) -> u64 {
+        self.renderer_generation
+    }
+
+    pub fn site(&self) -> &Url {
+        &self.site
     }
 
     /// Shared cookie storage for this browser session.
@@ -278,7 +1086,16 @@ impl Browser {
         &self,
         url: &Url,
         method: Method,
-    ) -> Result<(Document, Url, DocumentReferrerContext), LoadError> {
+    ) -> Result<
+        (
+            Document,
+            Url,
+            DocumentReferrerContext,
+            Option<String>,
+            CommittedDocumentPolicies,
+        ),
+        LoadError,
+    > {
         // HSTS runs before cookie selection. SameSite is schemeful, so classify
         // the target that will actually be dispatched rather than the authored
         // pre-upgrade HTTP spelling.
@@ -296,16 +1113,39 @@ impl Browser {
         }
 
         let document_referrer = committed_referrer_context_from_response(&response);
+        let committed_policies = CommittedDocumentPolicies::from_response(&response);
         let final_url = response.url.clone();
         let storage = self.storage_for_url(&final_url);
-        let document = Document::from_response_with_session_subresources_in_site(
-            &response,
-            &self.navigation,
-            Some(storage),
-            Some(self.cookie_jar.clone()),
-            Some(&self.site),
-        );
-        Ok((document, final_url, document_referrer))
+        let renderer_source_html = self
+            .renderer_source_html
+            .as_ref()
+            .map(|_| String::from_utf8_lossy(&response.body).into_owned());
+        let document = if renderer_source_html.is_some() {
+            let mut empty = Document::from_html_in_site(
+                "",
+                &final_url,
+                self.loader.as_ref(),
+                Some(storage),
+                Some(&self.site),
+            );
+            empty.runtime.cookie_jar = self.cookie_jar.clone();
+            empty
+        } else {
+            Document::from_response_with_session_subresources_in_site(
+                &response,
+                &self.navigation,
+                Some(storage),
+                Some(self.cookie_jar.clone()),
+                Some(&self.site),
+            )
+        };
+        Ok((
+            document,
+            final_url,
+            document_referrer,
+            renderer_source_html,
+            committed_policies,
+        ))
     }
 
     /// Fetch and construct one document from an activated HTML hyperlink.
@@ -318,7 +1158,16 @@ impl Browser {
     fn load_hyperlink_document(
         &self,
         activation: &HyperlinkActivation,
-    ) -> Result<(Document, Url, DocumentReferrerContext), LoadError> {
+    ) -> Result<
+        (
+            Document,
+            Url,
+            DocumentReferrerContext,
+            Option<String>,
+            CommittedDocumentPolicies,
+        ),
+        LoadError,
+    > {
         let effective_target = self.navigation.effective_url(&activation.url);
         let context = top_level_context(&self.document.url, &effective_target, Method::Get);
         let request = FetchRequest::get(activation.url.clone());
@@ -340,16 +1189,39 @@ impl Browser {
         }
 
         let document_referrer = committed_referrer_context_from_response(&response);
+        let committed_policies = CommittedDocumentPolicies::from_response(&response);
         let final_url = response.url.clone();
         let storage = self.storage_for_url(&final_url);
-        let document = Document::from_response_with_session_subresources_in_site(
-            &response,
-            &self.navigation,
-            Some(storage),
-            Some(self.cookie_jar.clone()),
-            Some(&self.site),
-        );
-        Ok((document, final_url, document_referrer))
+        let renderer_source_html = self
+            .renderer_source_html
+            .as_ref()
+            .map(|_| String::from_utf8_lossy(&response.body).into_owned());
+        let document = if renderer_source_html.is_some() {
+            let mut empty = Document::from_html_in_site(
+                "",
+                &final_url,
+                self.loader.as_ref(),
+                Some(storage),
+                Some(&self.site),
+            );
+            empty.runtime.cookie_jar = self.cookie_jar.clone();
+            empty
+        } else {
+            Document::from_response_with_session_subresources_in_site(
+                &response,
+                &self.navigation,
+                Some(storage),
+                Some(self.cookie_jar.clone()),
+                Some(&self.site),
+            )
+        };
+        Ok((
+            document,
+            final_url,
+            document_referrer,
+            renderer_source_html,
+            committed_policies,
+        ))
     }
 
     /// Navigate to `url`, pushing a history entry.
@@ -358,9 +1230,14 @@ impl Browser {
     /// same way a real browser jumps within the current page.
     pub fn navigate(&mut self, url: &Url) -> Result<(), LoadError> {
         let history_url = if !url.same_document(self.url()) {
-            let (document, final_url, document_referrer) =
+            let (document, final_url, document_referrer, renderer_source_html, committed_policies) =
                 self.load_navigation_document(url, Method::Get)?;
-            self.replace_document(document, document_referrer);
+            self.replace_document(
+                document,
+                document_referrer,
+                renderer_source_html,
+                committed_policies,
+            );
             final_url
         } else {
             url.clone()
@@ -378,6 +1255,22 @@ impl Browser {
             .resolve(href)
             .ok_or_else(|| LoadError::InvalidUrl(href.to_string()))?;
         self.navigate(&url)
+    }
+
+    /// Navigate an activated link using policy metadata supplied by the
+    /// Renderer after its click handlers have run.
+    pub fn follow_link_with_policy(
+        &mut self,
+        url: &Url,
+        referrerpolicy: Option<String>,
+        rel: Option<String>,
+    ) -> Result<(), LoadError> {
+        let activation = HyperlinkActivation {
+            url: url.clone(),
+            referrerpolicy,
+            rel,
+        };
+        self.navigate_hyperlink(&activation)
     }
 
     /// Snapshot the live `<a>` default-action state after click listeners ran.
@@ -400,7 +1293,9 @@ impl Browser {
             let url = self.document.resolve(href)?;
             return Some(HyperlinkActivation {
                 url,
-                referrerpolicy: element.get_attr("referrerpolicy").map(|value| value.to_string()),
+                referrerpolicy: element
+                    .get_attr("referrerpolicy")
+                    .map(|value| value.to_string()),
                 rel: element.get_attr("rel").map(|value| value.to_string()),
             });
         }
@@ -411,9 +1306,14 @@ impl Browser {
     /// and same-document fragment semantics.
     fn navigate_hyperlink(&mut self, activation: &HyperlinkActivation) -> Result<(), LoadError> {
         let history_url = if !activation.url.same_document(self.url()) {
-            let (document, final_url, document_referrer) =
+            let (document, final_url, document_referrer, renderer_source_html, committed_policies) =
                 self.load_hyperlink_document(activation)?;
-            self.replace_document(document, document_referrer);
+            self.replace_document(
+                document,
+                document_referrer,
+                renderer_source_html,
+                committed_policies,
+            );
             final_url
         } else {
             activation.url.clone()
@@ -427,10 +1327,180 @@ impl Browser {
     /// Reload the current entry from its source.
     pub fn reload(&mut self) -> Result<(), LoadError> {
         let url = self.url().clone();
-        let (document, _final_url, document_referrer) =
+        let (document, _final_url, document_referrer, renderer_source_html, committed_policies) =
             self.load_navigation_document(&url, Method::Get)?;
-        self.replace_document(document, document_referrer);
+        self.replace_document(
+            document,
+            document_referrer,
+            renderer_source_html,
+            committed_policies,
+        );
         Ok(())
+    }
+
+    /// Start an asynchronous non-blocking navigation to `url`.
+    ///
+    /// Returns `Ok(None)` when `url` differs from the active URL only by
+    /// fragment (committed immediately into history without spawning a worker),
+    /// or `Ok(Some(state))` when a background hop thread has been dispatched.
+    pub fn begin_async_navigate(
+        &mut self,
+        url: &Url,
+        nav_id: u64,
+    ) -> Result<Option<AsyncNavigationState>, LoadError> {
+        if url.same_document(self.url()) {
+            self.history.truncate(self.index + 1);
+            self.history.push(url.clone());
+            self.index = self.history.len() - 1;
+            return Ok(None);
+        }
+        Ok(Some(self.start_async_hop_request(url, false, nav_id)))
+    }
+
+    /// Start an asynchronous non-blocking reload of the current history entry.
+    pub fn begin_async_reload(&self, nav_id: u64) -> AsyncNavigationState {
+        let url = self.url().clone();
+        self.start_async_hop_request(&url, true, nav_id)
+    }
+
+    fn start_async_hop_request(
+        &self,
+        url: &Url,
+        is_reload: bool,
+        nav_id: u64,
+    ) -> AsyncNavigationState {
+        let effective_target = self.navigation.effective_url(url);
+        let hop_context = top_level_context(&self.document.url, &effective_target, Method::Get);
+        let raw_req = FetchRequest::get(effective_target);
+        let current_request = self.navigation.prepare_request_hop(&raw_req, hop_context);
+        let rx = AsyncNavigationState::spawn_hop(
+            self.navigation.loader().clone(),
+            current_request.clone(),
+        );
+        AsyncNavigationState {
+            id: nav_id,
+            target_url: url.clone(),
+            is_reload,
+            planner: crate::redirect_policy::RedirectPlanner::default(),
+            hop_context,
+            current_request,
+            rx,
+        }
+    }
+
+    /// Non-blocking poll of an in-flight [`AsyncNavigationState`].
+    ///
+    /// Drives redirect hops through `NavigationNetwork` on the Broker/UI thread
+    /// without ever blocking the event loop on socket I/O.
+    pub fn poll_async_navigate(&mut self, state: &mut AsyncNavigationState) -> AsyncNavOutcome {
+        let Some(hop_result) = state.try_recv_hop() else {
+            return AsyncNavOutcome::Pending;
+        };
+
+        let mut response = match hop_result {
+            Ok(resp) => resp,
+            Err(err) => {
+                return AsyncNavOutcome::Failed {
+                    url: state.target_url.clone(),
+                    error: load_error_from_fetch(&state.target_url, err),
+                };
+            }
+        };
+
+        self.navigation.absorb_response_hop(&mut response);
+
+        match state
+            .planner
+            .next_request(&state.current_request, &response)
+        {
+            Ok(Some(mut next)) => {
+                let next_effective = self.navigation.effective_url(&next.url);
+                let chain_same_site = state.hop_context.same_site
+                    && conservative_same_site_url(&state.current_request.url, &next_effective);
+                next.url = next_effective;
+                let next_ctx = SameSiteRequestContext::new(
+                    chain_same_site,
+                    state.hop_context.top_level_navigation,
+                    next.method,
+                );
+                let effective = self.navigation.prepare_request_hop(&next, next_ctx);
+                state.hop_context = next_ctx;
+                state.current_request = effective.clone();
+                state.rx =
+                    AsyncNavigationState::spawn_hop(self.navigation.loader().clone(), effective);
+                AsyncNavOutcome::Pending
+            }
+            Ok(None) => {
+                if !response.ok() {
+                    return AsyncNavOutcome::Failed {
+                        url: state.target_url.clone(),
+                        error: LoadError::HttpStatus {
+                            url: response.url.to_string(),
+                            status: response.status,
+                        },
+                    };
+                }
+                if state.planner.followed() > 0 {
+                    response.redirected = true;
+                }
+                let document_referrer = committed_referrer_context_from_response(&response);
+                let committed_policies = CommittedDocumentPolicies::from_response(&response);
+                let final_url = response.url.clone();
+                let storage = self.storage_for_url(&final_url);
+                let renderer_source_html = self
+                    .renderer_source_html
+                    .as_ref()
+                    .map(|_| String::from_utf8_lossy(&response.body).into_owned());
+                let document = if renderer_source_html.is_some() {
+                    let mut empty = Document::from_html_in_site(
+                        "",
+                        &final_url,
+                        self.loader.as_ref(),
+                        Some(storage),
+                        Some(&self.site),
+                    );
+                    empty.runtime.cookie_jar = self.cookie_jar.clone();
+                    empty
+                } else {
+                    Document::from_response_with_session_subresources_in_site(
+                        &response,
+                        &self.navigation,
+                        Some(storage),
+                        Some(self.cookie_jar.clone()),
+                        Some(&self.site),
+                    )
+                };
+                self.replace_document(
+                    document,
+                    document_referrer,
+                    renderer_source_html,
+                    committed_policies,
+                );
+                if !state.is_reload {
+                    self.history.truncate(self.index + 1);
+                    self.history.push(final_url.clone());
+                    self.index = self.history.len() - 1;
+                }
+                AsyncNavOutcome::Committed(final_url)
+            }
+            Err(redir_err) => {
+                let error = match redir_err {
+                    crate::redirect_policy::RedirectError::InvalidLocation(l) => {
+                        LoadError::InvalidUrl(l)
+                    }
+                    crate::redirect_policy::RedirectError::UnsupportedScheme(s) => {
+                        LoadError::UnsupportedScheme(s)
+                    }
+                    crate::redirect_policy::RedirectError::TooManyRedirects(u) => {
+                        LoadError::TooManyRedirects(u)
+                    }
+                };
+                AsyncNavOutcome::Failed {
+                    url: state.target_url.clone(),
+                    error,
+                }
+            }
+        }
     }
 
     /// Put a freshly loaded document and its committed policy on screen.
@@ -442,6 +1512,8 @@ impl Browser {
         &mut self,
         mut document: Document,
         document_referrer: DocumentReferrerContext,
+        renderer_source_html: Option<String>,
+        committed_policies: CommittedDocumentPolicies,
     ) {
         // Cancelling first drops the outgoing page's fetch registry, and with
         // it every pending promise: an answer that arrives afterwards has
@@ -451,9 +1523,19 @@ impl Browser {
         // Reassert the invariant here as well for any future replacement path
         // that hands Browser an already-built Document.
         document.runtime.cookie_jar = self.cookie_jar.clone();
+        document.runtime.fetches.clamp_limit(MAX_IN_FLIGHT_FETCHES);
+        if let Some(counter) = page_fetch_id_counter_for_jar(&self.cookie_jar) {
+            document.runtime.fetches.bind_id_counter(counter);
+        }
         document.set_network(self.network.clone());
         self.document = document;
         self.document_referrer = document_referrer;
+        self.rotate_reporting_coordinator(committed_policies.reporting_endpoints.clone());
+        self.committed_policies = committed_policies;
+        self.renderer_source_html = renderer_source_html;
+        if self.renderer_source_html.is_some() {
+            self.renderer_generation = self.renderer_generation.wrapping_add(1);
+        }
         self.document_epoch_ms = self.clock.now_ms();
     }
 
@@ -485,9 +1567,18 @@ impl Browser {
             return;
         }
         match self.load_navigation_document(&url, Method::Get) {
-            Ok((document, _final_url, document_referrer)) => {
-                self.replace_document(document, document_referrer)
-            }
+            Ok((
+                document,
+                _final_url,
+                document_referrer,
+                renderer_source_html,
+                committed_policies,
+            )) => self.replace_document(
+                document,
+                document_referrer,
+                renderer_source_html,
+                committed_policies,
+            ),
             Err(error) => self.document.diagnostics.push(crate::document::Diagnostic {
                 url: url.to_string(),
                 message: error.to_string(),
@@ -603,6 +1694,7 @@ impl Browser {
             self.document
                 .refresh_images_with_committed_referrer(&self.navigation, &referrer);
         }
+        self.pump_reporting();
         report
     }
 
@@ -640,14 +1732,44 @@ impl Browser {
     /// driver can block on input instead of spinning.
     pub fn next_wakeup_in_ms(&self) -> Option<f64> {
         let now = self.now_ms();
-        self.document
+        let page_wakeup = self
+            .document
             .next_wakeup_ms()
-            .map(|deadline| (deadline - now).max(0.0))
+            .map(|deadline| (deadline - now).max(0.0));
+
+        let coordinators = self
+            .retired_reporting_coordinators
+            .iter()
+            .chain(std::iter::once(&self.reporting_coordinator));
+        let pending_reports = coordinators
+            .clone()
+            .any(|coordinator| coordinator.borrow().has_pending_reports());
+        let session_now = self.clock.now_ms().max(0.0) as u64;
+        let reporting_wakeup = if pending_reports {
+            Some(0.0)
+        } else {
+            coordinators
+                .filter_map(|coordinator| coordinator.borrow().next_retry_at_ms())
+                .min()
+                .map(|deadline| deadline.saturating_sub(session_now) as f64)
+        };
+
+        match (page_wakeup, reporting_wakeup) {
+            (Some(page), Some(reporting)) => Some(page.min(reporting)),
+            (Some(page), None) => Some(page),
+            (None, Some(reporting)) => Some(reporting),
+            (None, None) => None,
+        }
     }
 
     /// True while the page has timers, frame callbacks or requests outstanding.
     pub fn has_pending_tasks(&self) -> bool {
         self.document.has_pending_tasks()
+            || !self.reporting_coordinator.borrow().is_idle()
+            || self
+                .retired_reporting_coordinators
+                .iter()
+                .any(|coordinator| !coordinator.borrow().is_idle())
     }
 
     /// The browser-policy network this session fetches through.
@@ -655,11 +1777,12 @@ impl Browser {
         &self.network
     }
 
-    /// Turn the loop until nothing is outstanding, at the current time.
+    /// Drain page Fetch work and currently-dispatchable Reporting API deliveries.
     ///
     /// A request needs one turn to be sent and another to be collected, and
     /// its reactions may start more work, so a caller that just wants the
     /// network to settle would otherwise have to guess how many ticks to run.
+    /// Future backoff retries remain scheduled for the normal event loop.
     ///
     /// When a turn finds nothing to do but something is still in flight, this
     /// blocks on the network rather than spinning — the same thing an idle
@@ -667,9 +1790,10 @@ impl Browser {
     /// sleep to be waited for. `limit` bounds the number of turns, so a page
     /// that fetches in a loop cannot hang a driver.
     pub fn settle_network(&mut self, limit: usize) -> LoopReport {
+        self.pump_reporting();
         let mut combined = LoopReport::default();
         for _ in 0..limit {
-            if !self.document.has_pending_network() {
+            if !self.document.has_pending_network() && !self.has_pending_reporting_transport() {
                 break;
             }
             let report = self.tick();
@@ -679,7 +1803,9 @@ impl Browser {
             combined.network_completions += report.network_completions;
             combined.requests_sent += report.requests_sent;
 
-            if idle && self.document.has_pending_network() {
+            if idle
+                && (self.document.has_pending_network() || self.has_pending_reporting_transport())
+            {
                 // Nothing to run and an answer still owed: wait for it. A wait
                 // that times out only means "not yet" — a slow connection can
                 // take several. It is a backend with no work in progress that
@@ -691,6 +1817,16 @@ impl Browser {
             }
         }
         combined
+    }
+
+    fn has_pending_reporting_transport(&self) -> bool {
+        self.retired_reporting_coordinators
+            .iter()
+            .chain(std::iter::once(&self.reporting_coordinator))
+            .any(|coordinator| {
+                let coordinator = coordinator.borrow();
+                coordinator.has_pending_reports() || coordinator.in_flight_len() > 0
+            })
     }
 
     // ── Keyboard ──────────────────────────────────────────────────────────
@@ -762,6 +1898,14 @@ impl Browser {
         }
         let action = self.document.submit_form(form_path);
         self.after_document_action(action)
+    }
+
+    /// Carry out a form submission prepared inside the confined Renderer.
+    ///
+    /// The Renderer owns the form DOM and successful-control calculation; the
+    /// Broker still owns network dispatch, cookies, redirects and document commit.
+    pub fn submit_renderer_form(&mut self, submission: Submission) -> ClickOutcome {
+        self.perform_submission(submission)
     }
 
     /// Carry out whatever the document asked the session to do.
@@ -927,28 +2071,45 @@ impl Browser {
             "content-type",
             "application/x-www-form-urlencoded; charset=UTF-8",
         );
-        let request = FetchRequest::new(
-            submission.url.clone(),
-            Method::Post,
-            headers,
-            Some(body),
-        );
+        let request = FetchRequest::new(submission.url.clone(), Method::Post, headers, Some(body));
         let effective_target = self.navigation.effective_url(&submission.url);
         let context = top_level_context(&self.document.url, &effective_target, Method::Post);
 
         match self.navigation.fetch(&request, context) {
             Ok(response) if response.ok() => {
                 let document_referrer = committed_referrer_context_from_response(&response);
+                let committed_policies = CommittedDocumentPolicies::from_response(&response);
                 let final_url = response.url.clone();
                 let storage = self.storage_for_url(&final_url);
-                let document = Document::from_response_with_session_subresources_in_site(
-                    &response,
-                    &self.navigation,
-                    Some(storage),
-                    Some(self.cookie_jar.clone()),
-                    Some(&self.site),
+                let renderer_source_html = self
+                    .renderer_source_html
+                    .as_ref()
+                    .map(|_| String::from_utf8_lossy(&response.body).into_owned());
+                let document = if renderer_source_html.is_some() {
+                    let mut empty = Document::from_html_in_site(
+                        "",
+                        &final_url,
+                        self.loader.as_ref(),
+                        Some(storage),
+                        Some(&self.site),
+                    );
+                    empty.runtime.cookie_jar = self.cookie_jar.clone();
+                    empty
+                } else {
+                    Document::from_response_with_session_subresources_in_site(
+                        &response,
+                        &self.navigation,
+                        Some(storage),
+                        Some(self.cookie_jar.clone()),
+                        Some(&self.site),
+                    )
+                };
+                self.replace_document(
+                    document,
+                    document_referrer,
+                    renderer_source_html,
+                    committed_policies,
                 );
-                self.replace_document(document, document_referrer);
                 self.history.truncate(self.index + 1);
                 self.history.push(final_url.clone());
                 self.index = self.history.len() - 1;

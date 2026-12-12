@@ -32,9 +32,10 @@ use crate::net::fetch::{
     file_target_stays_in_directory, FetchError, FetchRequest, FetchResponse, HeaderMap, Method,
     Origin,
 };
-use crate::net::Url;
 use crate::net::scope::is_mixed_content;
+use crate::net::Url;
 use crate::referrer_policy::{RedirectReferrerState, ReferrerPolicy};
+use crate::session_network::hsts_cache_for_jar;
 
 use super::host::{
     decode_text, headers_ref, request_headers_ref, AbortState, Body, HeadersRef, HostObject,
@@ -49,6 +50,8 @@ use super::promise::{self, PromiseRef};
 
 /// The schemes a page may fetch, on top of its own.
 const FETCHABLE_SCHEMES: &[&str] = &["http", "https", "file"];
+/// Maximum number of in-flight HSTS re-evaluations allowed for one direct Fetch preflight.
+const MAX_DIRECT_PREFLIGHT_REEVALUATIONS: u8 = 1;
 
 /// Browser-only state needed while a CORS fetch is in flight.
 #[derive(Debug, Clone)]
@@ -67,7 +70,7 @@ struct CorsFetchState {
 #[derive(Debug)]
 enum PendingFetchStage {
     Actual {
-        request: RequestData,
+        authorized_url: Url,
         cors: Option<CorsFetchState>,
         opaque: bool,
         integrity: String,
@@ -75,8 +78,11 @@ enum PendingFetchStage {
     },
     Preflight {
         request: RequestData,
+        authored_url: Url,
+        authorized_url: Url,
         cookie_policy: CookieRequestPolicy,
         cors: CorsFetchState,
+        reevaluations_remaining: u8,
     },
 }
 
@@ -111,7 +117,7 @@ impl JsRuntime {
 
         match self.prepare_request(&args) {
             Err(error) => self.reject_with(&promise, &error),
-            Ok((request, cookie_policy, cors, opaque)) => {
+            Ok((request, authored_url, cookie_policy, cors, opaque)) => {
                 let signal = request.signal.clone();
                 let redirect = request.redirect;
                 let environment_url = self.url.clone();
@@ -121,14 +127,18 @@ impl JsRuntime {
                     self.referrer_policy,
                 );
                 let redirect_context = fetch_redirect_context(&request, environment_url, referrer);
-                if signal.as_ref().is_some_and(|state| state.aborted_at(self.now_ms)) {
+                if signal
+                    .as_ref()
+                    .is_some_and(|state| state.aborted_at(self.now_ms))
+                {
                     self.reject_with(&promise, &FetchError::Aborted);
                 } else if let Err(error) = consume_fetch_input_body(&args) {
                     self.reject_with(&promise, &error);
                 } else {
+                    let authorized_url = request.url.clone();
                     let needs_preflight = match cors.as_ref() {
                         Some(state) if state.needs_preflight => {
-                            !self.cors_preflight_cache_allows(&request, state)
+                            !self.cors_preflight_cache_allows(&authorized_url, state)
                         }
                         _ => false,
                     };
@@ -144,8 +154,11 @@ impl JsRuntime {
                             redirect_context: redirect_context.clone(),
                             stage: PendingFetchStage::Preflight {
                                 request,
+                                authored_url,
+                                authorized_url,
                                 cookie_policy,
                                 cors,
+                                reevaluations_remaining: MAX_DIRECT_PREFLIGHT_REEVALUATIONS,
                             },
                         };
                         self.queue_fetch(preflight, pending, cors_preflight_cookie_policy())
@@ -161,7 +174,7 @@ impl JsRuntime {
                             redirect,
                             redirect_context,
                             stage: PendingFetchStage::Actual {
-                                request,
+                                authorized_url,
                                 cors,
                                 opaque,
                                 integrity,
@@ -195,14 +208,17 @@ impl JsRuntime {
             stage,
         } = pending;
 
-        if signal.as_ref().is_some_and(|state| state.aborted_at(self.now_ms)) {
+        if signal
+            .as_ref()
+            .is_some_and(|state| state.aborted_at(self.now_ms))
+        {
             self.reject_with(&promise, &FetchError::Aborted);
             return;
         }
 
         match stage {
             PendingFetchStage::Actual {
-                request,
+                authorized_url,
                 cors,
                 opaque,
                 integrity,
@@ -224,6 +240,21 @@ impl JsRuntime {
                             ResponseData::opaque_redirect_from_wire(response),
                         ));
                         self.settle_resolve(&promise, value);
+                        return;
+                    }
+                    if cors.as_ref().is_some_and(|state| state.needs_preflight)
+                        && !response.redirected
+                        && !Self::destinations_match(&authorized_url, &response.url)
+                    {
+                        if let Some(cors) = cors.as_ref().filter(|state| state.needs_preflight) {
+                            self.clear_cors_preflight_permissions(&authorized_url, cors);
+                        }
+                        self.reject_with(
+                            &promise,
+                            &FetchError::Blocked(
+                                "CORS: response destination changed after authorization".into(),
+                            ),
+                        );
                         return;
                     }
                     let redirecting_session =
@@ -252,7 +283,7 @@ impl JsRuntime {
                                 &response,
                             ) {
                                 if cors.needs_preflight {
-                                    self.clear_cors_preflight_permissions(&request, cors);
+                                    self.clear_cors_preflight_permissions(&authorized_url, cors);
                                 }
                                 self.reject_with(&promise, &error);
                                 return;
@@ -298,34 +329,155 @@ impl JsRuntime {
                 }
                 Err(error) => {
                     if let Some(cors) = cors.as_ref().filter(|state| state.needs_preflight) {
-                        self.clear_cors_preflight_permissions(&request, cors);
+                        self.clear_cors_preflight_permissions(&authorized_url, cors);
                     }
                     self.reject_with(&promise, &error);
                 }
             },
             PendingFetchStage::Preflight {
-                request,
-                cookie_policy,
-                cors,
+                mut request,
+                authored_url,
+                authorized_url,
+                mut cookie_policy,
+                mut cors,
+                reevaluations_remaining,
             } => {
                 let response = match result {
                     Ok(response) => response,
                     Err(error) => {
-                        self.clear_cors_preflight_permissions(&request, &cors);
+                        self.clear_cors_preflight_permissions(&authorized_url, &cors);
                         self.reject_with(&promise, &error);
                         return;
                     }
                 };
+                if !Self::destinations_match(&authorized_url, &response.url) {
+                    self.clear_cors_preflight_permissions(&authorized_url, &cors);
+                    self.reject_with(
+                        &promise,
+                        &FetchError::Blocked(
+                            "CORS: preflight response destination mismatch".into(),
+                        ),
+                    );
+                    return;
+                }
                 if let Err(error) = validate_cors_preflight_response(&cors, &response) {
-                    self.clear_cors_preflight_permissions(&request, &cors);
+                    self.clear_cors_preflight_permissions(&authorized_url, &cors);
                     self.reject_with(&promise, &error);
                     return;
                 }
-                self.store_cors_preflight_permissions(&request, &cors, &response);
+
+                // Re-evaluate shared HSTS state after the OPTIONS exchange so an
+                // HSTS upgrade or expiry learned while OPTIONS was in flight
+                // never dispatches the actual request to a different destination
+                // or poisons the preflight cache under the stale scheme.
+                let current_effective = self.effective_fetch_url(&authored_url);
+                if current_effective != authorized_url {
+                    self.clear_cors_preflight_permissions(&authorized_url, &cors);
+                    if is_mixed_content(&self.url, &current_effective) {
+                        self.reject_with(
+                            &promise,
+                            &FetchError::Blocked(format!(
+                                "mixed content: HTTPS document cannot fetch insecure {}",
+                                current_effective
+                            )),
+                        );
+                        return;
+                    }
+                    if reevaluations_remaining == 0 {
+                        self.reject_with(
+                            &promise,
+                            &FetchError::Blocked(
+                                "CORS: HSTS effective destination changed repeatedly during preflight"
+                                    .into(),
+                            ),
+                        );
+                        return;
+                    }
+                    let source_origin = Origin::of(&self.url);
+                    let same_origin = source_origin.can_fetch(&current_effective);
+                    let cross_origin_web = matches!(self.url.scheme(), "http" | "https")
+                        && matches!(current_effective.scheme(), "http" | "https")
+                        && !same_origin;
+                    request.url = current_effective.clone();
+                    {
+                        let mut headers = request.headers.borrow_mut();
+                        if cross_origin_web {
+                            headers.insert_raw("origin", &source_origin.header_value());
+                        } else {
+                            headers.delete("origin");
+                        }
+                    }
+                    cors.initially_cross_origin = cross_origin_web;
+                    cors.needs_preflight = cross_origin_web
+                        && (!is_cors_safelisted_method(cors.requested_method)
+                            || !cors.requested_headers.is_empty());
+                    cookie_policy = build_cookie_policy(
+                        &self.url,
+                        &current_effective,
+                        request.credentials,
+                        request.method,
+                        same_origin,
+                    );
+                    if cors.needs_preflight
+                        && !self.cors_preflight_cache_allows(&current_effective, &cors)
+                    {
+                        let mut preflight = build_cors_preflight_request(&request, &cors);
+                        preflight.initiator = Some(source_origin);
+                        redirect_context.referrer.prepare_request(&mut preflight);
+                        let retry_preflight = PendingFetch {
+                            promise: promise.clone(),
+                            signal,
+                            redirect,
+                            redirect_context,
+                            stage: PendingFetchStage::Preflight {
+                                request,
+                                authored_url,
+                                authorized_url: current_effective,
+                                cookie_policy,
+                                cors,
+                                reevaluations_remaining: reevaluations_remaining - 1,
+                            },
+                        };
+                        if let Err(error) = self.queue_fetch(
+                            preflight,
+                            retry_preflight,
+                            cors_preflight_cookie_policy(),
+                        ) {
+                            self.reject_with(&promise, &error);
+                        }
+                        return;
+                    }
+
+                    let integrity = request.integrity.clone();
+                    let method = request.method;
+                    let mut wire = request.to_wire();
+                    wire.initiator = Some(source_origin);
+                    redirect_context.referrer.prepare_request(&mut wire);
+                    let actual = PendingFetch {
+                        promise: promise.clone(),
+                        signal,
+                        redirect,
+                        redirect_context,
+                        stage: PendingFetchStage::Actual {
+                            authorized_url: current_effective,
+                            cors: Some(cors),
+                            opaque: false,
+                            integrity,
+                            method,
+                        },
+                    };
+                    if let Err(error) = self.queue_fetch(wire, actual, cookie_policy) {
+                        self.reject_with(&promise, &error);
+                    }
+                    return;
+                }
+
+                self.store_cors_preflight_permissions(&authorized_url, &cors, &response);
 
                 let integrity = request.integrity.clone();
                 let method = request.method;
                 let mut wire = request.to_wire();
+                wire.initiator = Some(Origin::of(&self.url));
                 redirect_context.referrer.prepare_request(&mut wire);
                 let actual = PendingFetch {
                     promise: promise.clone(),
@@ -333,7 +485,7 @@ impl JsRuntime {
                     redirect,
                     redirect_context,
                     stage: PendingFetchStage::Actual {
-                        request,
+                        authorized_url,
                         cors: Some(cors),
                         opaque: false,
                         integrity,
@@ -347,13 +499,39 @@ impl JsRuntime {
         }
     }
 
-    fn cors_preflight_cache_allows(&self, request: &RequestData, cors: &CorsFetchState) -> bool {
+    fn effective_now_ms(&self) -> u64 {
+        let fallback = self.now_ms.max(0.0) as u64;
+        hsts_cache_for_jar(&self.cookie_jar)
+            .map(|cache| cache.borrow().effective_now_ms(fallback))
+            .unwrap_or(fallback)
+    }
+
+    fn effective_fetch_url(&self, url: &Url) -> Url {
+        if url.scheme() != "http" {
+            return url.clone();
+        }
+        let Some(cache) = hsts_cache_for_jar(&self.cookie_jar) else {
+            return url.clone();
+        };
+        let now_ms = self.now_ms.max(0.0) as u64;
+        let upgraded = cache.borrow_mut().upgrade_url_purging(url, now_ms);
+        upgraded
+    }
+
+    fn destinations_match(expected: &Url, actual: &Url) -> bool {
+        actual.scheme() == expected.scheme()
+            && Origin::of(actual) == Origin::of(expected)
+            && actual.path() == expected.path()
+            && actual.query() == expected.query()
+    }
+
+    fn cors_preflight_cache_allows(&self, target_url: &Url, cors: &CorsFetchState) -> bool {
         crate::fetch_cors_preflight::cache_allows(
             &self.cookie_jar,
             &cors.partition_key,
-            self.now_ms.max(0.0) as u64,
+            self.effective_now_ms(),
             &cors.source_origin.header_value(),
-            &request.url,
+            target_url,
             cors.credentialed,
             cors.requested_method,
             &cors.requested_headers,
@@ -362,27 +540,27 @@ impl JsRuntime {
 
     fn store_cors_preflight_permissions(
         &self,
-        request: &RequestData,
+        target_url: &Url,
         cors: &CorsFetchState,
         response: &FetchResponse,
     ) {
         crate::fetch_cors_preflight::store_permissions(
             &self.cookie_jar,
             &cors.partition_key,
-            self.now_ms.max(0.0) as u64,
+            self.effective_now_ms(),
             &cors.source_origin.header_value(),
-            &request.url,
+            target_url,
             cors.credentialed,
             response,
         );
     }
 
-    fn clear_cors_preflight_permissions(&self, request: &RequestData, cors: &CorsFetchState) {
+    fn clear_cors_preflight_permissions(&self, target_url: &Url, cors: &CorsFetchState) {
         crate::fetch_cors_preflight::clear_permissions(
             &self.cookie_jar,
             &cors.partition_key,
             &cors.source_origin.header_value(),
-            &request.url,
+            target_url,
         );
     }
 
@@ -394,6 +572,11 @@ impl JsRuntime {
     ) -> Result<(), FetchError> {
         let redirect = pending.redirect;
         let redirect_context = pending.redirect_context.clone();
+        if let Some(counter) =
+            crate::session_network::page_fetch_id_counter_for_jar(&self.cookie_jar)
+        {
+            self.fetches.bind_id_counter(counter);
+        }
         let id = self.fetches.start(request, pending)?;
         if let Some(registry) = policy_registry_for_jar(&self.cookie_jar) {
             registry.set(id, cookie_policy);
@@ -435,6 +618,7 @@ impl JsRuntime {
     ) -> Result<
         (
             RequestData,
+            Url,
             CookieRequestPolicy,
             Option<CorsFetchState>,
             bool,
@@ -443,7 +627,7 @@ impl JsRuntime {
     > {
         let input = args.first().cloned().unwrap_or(JsValue::Undefined);
         let init = args.get(1).cloned().unwrap_or(JsValue::Undefined);
-        let request = self.build_request(input, init)?;
+        let mut request = self.build_request(input, init)?;
         let mode = request.mode;
 
         // Non-follow modes require a Browser session whose transport exposes
@@ -457,9 +641,11 @@ impl JsRuntime {
             ));
         }
 
-        // Policy, applied once, on the URL that will actually be requested,
-        // for the document's own URL — never its `<base href>`.
-        let scheme = request.url.scheme();
+        // Policy, applied once, on the effective URL that will actually be
+        // requested (after HSTS upgrade when available), for the document's own
+        // URL — never its `<base href>`.
+        let authored_url = request.url.clone();
+        let scheme = authored_url.scheme();
         if !FETCHABLE_SCHEMES.contains(&scheme) && scheme != self.url.scheme() {
             return Err(FetchError::UnsupportedScheme(scheme.to_string()));
         }
@@ -469,16 +655,12 @@ impl JsRuntime {
                 "credentials mode \"include\" is only supported for HTTP(S) requests".into(),
             ));
         }
+        request.url = self.effective_fetch_url(&authored_url);
 
         // The document's own URL is the security identity, never its <base href>
         // and never its referrer source.
         let environment_url = &self.url;
-        // Standalone runtimes have no HSTS-aware browser session: reject now.
-        // Browser sessions enforce this at the actual post-HSTS dispatch
-        // boundary, where a Known HSTS Host can be safely upgraded first.
-        if is_mixed_content(environment_url, &request.url)
-            && cors_redirect_policy_registry_for_jar(&self.cookie_jar).is_none()
-        {
+        if is_mixed_content(environment_url, &request.url) {
             return Err(FetchError::Blocked(format!(
                 "mixed content: HTTPS document cannot fetch insecure {}",
                 request.url
@@ -584,18 +766,13 @@ impl JsRuntime {
             _ => None,
         };
 
-        let credentials = match request.credentials {
-            RequestCredentials::Omit => CookieCredentials::Omit,
-            RequestCredentials::SameOrigin if same_origin => CookieCredentials::Include,
-            RequestCredentials::SameOrigin => CookieCredentials::Omit,
-            RequestCredentials::Include => CookieCredentials::Include,
-        };
-        let same_site = if conservative_same_site(environment_url, &request.url) {
-            SameSiteRequestContext::same_site(request.method)
-        } else {
-            SameSiteRequestContext::cross_site_subresource(request.method)
-        };
-        let cookie_policy = CookieRequestPolicy::new(credentials, same_site);
+        let cookie_policy = build_cookie_policy(
+            environment_url,
+            &request.url,
+            request.credentials,
+            request.method,
+            same_origin,
+        );
 
         if request.url.scheme() == "file"
             && !file_target_stays_in_directory(&self.url, &request.url)
@@ -606,7 +783,7 @@ impl JsRuntime {
             )));
         }
 
-        Ok((request, cookie_policy, cors, opaque))
+        Ok((request, authored_url, cookie_policy, cors, opaque))
     }
 
     /// The `Request` constructor, shared with `fetch`'s first argument.
@@ -906,9 +1083,7 @@ impl JsRuntime {
             Builtin::AbortControllerCtor => {
                 host_value(HostObject::AbortController(AbortState::new()))
             }
-            Builtin::AbortSignalCtor => {
-                host_value(HostObject::AbortSignal(AbortState::new()))
-            }
+            Builtin::AbortSignalCtor => host_value(HostObject::AbortSignal(AbortState::new())),
             Builtin::URLCtor => {
                 let url_str = to_string(args.first().unwrap_or(&JsValue::Undefined));
                 let base_str = args.get(1).map(to_string);
@@ -1265,13 +1440,25 @@ impl JsRuntime {
             HostObject::MutationRecord(record) => match prop {
                 "type" => JsValue::Str(record.type_name.clone()),
                 "target" => JsValue::Str(record.target_id.clone()),
-                "attributeName" => record.attribute_name.as_ref().map(|s| JsValue::Str(s.clone())).unwrap_or(JsValue::Null),
+                "attributeName" => record
+                    .attribute_name
+                    .as_ref()
+                    .map(|s| JsValue::Str(s.clone()))
+                    .unwrap_or(JsValue::Null),
                 "addedNodes" => {
-                    let arr: Vec<JsValue> = record.added_nodes.iter().map(|n| JsValue::Str(n.clone())).collect();
+                    let arr: Vec<JsValue> = record
+                        .added_nodes
+                        .iter()
+                        .map(|n| JsValue::Str(n.clone()))
+                        .collect();
                     JsValue::Array(Rc::new(RefCell::new(arr)))
                 }
                 "removedNodes" => {
-                    let arr: Vec<JsValue> = record.removed_nodes.iter().map(|n| JsValue::Str(n.clone())).collect();
+                    let arr: Vec<JsValue> = record
+                        .removed_nodes
+                        .iter()
+                        .map(|n| JsValue::Str(n.clone()))
+                        .collect();
                     JsValue::Array(Rc::new(RefCell::new(arr)))
                 }
                 _ => JsValue::Undefined,
@@ -1587,15 +1774,24 @@ impl JsRuntime {
             HostObject::MutationObserver(data) => match prop {
                 "observe" => {
                     let target_id = args.first().map(to_string).unwrap_or_default();
-                    let (child_list, attributes, character_data, subtree) = if let Some(JsValue::Object(opts)) = args.get(1) {
-                        let cl = object_get(opts, "childList").map(|v| truthy(&v)).unwrap_or(false);
-                        let attr = object_get(opts, "attributes").map(|v| truthy(&v)).unwrap_or(false);
-                        let cd = object_get(opts, "characterData").map(|v| truthy(&v)).unwrap_or(false);
-                        let st = object_get(opts, "subtree").map(|v| truthy(&v)).unwrap_or(false);
-                        (cl, attr, cd, st)
-                    } else {
-                        (true, false, false, false)
-                    };
+                    let (child_list, attributes, character_data, subtree) =
+                        if let Some(JsValue::Object(opts)) = args.get(1) {
+                            let cl = object_get(opts, "childList")
+                                .map(|v| truthy(&v))
+                                .unwrap_or(false);
+                            let attr = object_get(opts, "attributes")
+                                .map(|v| truthy(&v))
+                                .unwrap_or(false);
+                            let cd = object_get(opts, "characterData")
+                                .map(|v| truthy(&v))
+                                .unwrap_or(false);
+                            let st = object_get(opts, "subtree")
+                                .map(|v| truthy(&v))
+                                .unwrap_or(false);
+                            (cl, attr, cd, st)
+                        } else {
+                            (true, false, false, false)
+                        };
                     let mut d = data.borrow_mut();
                     d.targets.retain(|t| t.target_id != target_id);
                     d.targets.push(MutationObserverTarget {
@@ -1606,11 +1802,21 @@ impl JsRuntime {
                         subtree,
                     });
                     d.records.push(MutationRecordData {
-                        type_name: if child_list { "childList".to_string() } else if attributes { "attributes".to_string() } else { "characterData".to_string() },
+                        type_name: if child_list {
+                            "childList".to_string()
+                        } else if attributes {
+                            "attributes".to_string()
+                        } else {
+                            "characterData".to_string()
+                        },
                         target_id,
                         added_nodes: Vec::new(),
                         removed_nodes: Vec::new(),
-                        attribute_name: if attributes { Some("class".to_string()) } else { None },
+                        attribute_name: if attributes {
+                            Some("class".to_string())
+                        } else {
+                            None
+                        },
                     });
                     JsValue::Undefined
                 }
@@ -1623,9 +1829,10 @@ impl JsRuntime {
                 "takeRecords" => {
                     let mut d = data.borrow_mut();
                     let records = std::mem::take(&mut d.records);
-                    let items: Vec<JsValue> = records.into_iter().map(|rec| {
-                        host_value(HostObject::MutationRecord(rec))
-                    }).collect();
+                    let items: Vec<JsValue> = records
+                        .into_iter()
+                        .map(|rec| host_value(HostObject::MutationRecord(rec)))
+                        .collect();
                     JsValue::Array(Rc::new(RefCell::new(items)))
                 }
                 _ => JsValue::Undefined,
@@ -2276,6 +2483,27 @@ fn check_credentials(credentials: &str) -> Result<RequestCredentials, FetchError
     }
 }
 
+fn build_cookie_policy(
+    environment_url: &Url,
+    target_url: &Url,
+    credentials_mode: RequestCredentials,
+    method: Method,
+    same_origin: bool,
+) -> CookieRequestPolicy {
+    let credentials = match credentials_mode {
+        RequestCredentials::Omit => CookieCredentials::Omit,
+        RequestCredentials::SameOrigin if same_origin => CookieCredentials::Include,
+        RequestCredentials::SameOrigin => CookieCredentials::Omit,
+        RequestCredentials::Include => CookieCredentials::Include,
+    };
+    let same_site = if conservative_same_site(environment_url, target_url) {
+        SameSiteRequestContext::same_site(method)
+    } else {
+        SameSiteRequestContext::cross_site_subresource(method)
+    };
+    CookieRequestPolicy::new(credentials, same_site)
+}
+
 fn conservative_same_site(source: &Url, target: &Url) -> bool {
     source.scheme() == target.scheme() && source.host().eq_ignore_ascii_case(target.host())
 }
@@ -2609,7 +2837,7 @@ mod privileged_range_tests {
     #[test]
     fn fetch_wire_boundary_preserves_browser_owned_no_cors_range() {
         let mut runtime = runtime();
-        let (request, _, _, _) = runtime
+        let (request, _, _, _, _) = runtime
             .prepare_request(&[request_value(privileged_request())])
             .expect("privileged request prepares");
         let wire = request.to_wire();

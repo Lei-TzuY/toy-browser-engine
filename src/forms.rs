@@ -139,9 +139,7 @@ pub fn form_controls(dom: &Node, form_path: &[usize]) -> Vec<NodePath> {
         out: &mut Vec<NodePath>,
     ) {
         if let NodeType::Element(element) = &node.node_type {
-            if element.is_form_control()
-                && owning_form(dom, path).as_deref() == Some(form_path)
-            {
+            if element.is_form_control() && owning_form(dom, path).as_deref() == Some(form_path) {
                 out.push(path.clone());
             }
         }
@@ -223,22 +221,59 @@ pub fn request_submitter<'a>(
     Ok(Some(path))
 }
 
-/// The first enabled submit button used by implicit Enter submission.
+/// The form's default submit button: the first submit button in tree order.
+///
+/// This intentionally does not skip a disabled button. HTML implicit
+/// submission targets the first submit button; when that button is disabled,
+/// the user agent does nothing rather than falling through to a later button.
 pub fn implicit_submitter(dom: &Node, form_path: &[usize]) -> Option<NodePath> {
     form_controls(dom, form_path).into_iter().find(|path| {
         dom_api::node_at(dom, path)
             .and_then(|node| node.as_element())
-            .is_some_and(is_submit_control)
+            .is_some_and(is_submit_button)
     })
 }
 
-/// The control a bare Enter press should submit through, if the form has a
-/// single-line text field (HTML's "implicit submission").
+/// Whether Enter in a single-line input may implicitly submit this form.
+///
+/// If a default submit button exists, it must be enabled. Without one, the
+/// form may be implicitly submitted only when it has at most one input
+/// control that blocks implicit submission. Textareas are not blocking fields
+/// because Enter inserts a newline there; unknown input types use the HTML
+/// default text state and therefore count as blocking fields.
 pub fn allows_implicit_submission(dom: &Node, form_path: &[usize]) -> bool {
-    form_controls(dom, form_path)
+    let controls = form_controls(dom, form_path);
+    if let Some(default_button) = controls.iter().find(|path| {
+        dom_api::node_at(dom, path)
+            .and_then(|node| node.as_element())
+            .is_some_and(is_submit_button)
+    }) {
+        return dom_api::node_at(dom, &default_button)
+            .and_then(|node| node.as_element())
+            .is_some_and(|element| !element.is_disabled());
+    }
+
+    let blocking_fields = controls
         .iter()
         .filter_map(|path| dom_api::node_at(dom, path)?.as_element())
-        .any(|element| element.tag_name == "input" && element.is_text_entry())
+        .filter(|element| {
+            element.tag_name == "input"
+                && !matches!(
+                    element.input_type().as_str(),
+                    "hidden"
+                        | "submit"
+                        | "image"
+                        | "reset"
+                        | "button"
+                        | "checkbox"
+                        | "radio"
+                        | "file"
+                        | "color"
+                        | "range"
+                )
+        })
+        .count();
+    blocking_fields <= 1
 }
 
 /// Whether interactive constraint validation is skipped for this submission.
@@ -290,11 +325,13 @@ pub fn owning_select(dom: &Node, option_path: &[usize]) -> Option<NodePath> {
     if option.tag_name != "option" {
         return None;
     }
-    dom_api::ancestor_paths(option_path).into_iter().find(|candidate| {
-        dom_api::node_at(dom, candidate)
-            .and_then(|node| node.as_element())
-            .is_some_and(|element| element.tag_name == "select")
-    })
+    dom_api::ancestor_paths(option_path)
+        .into_iter()
+        .find(|candidate| {
+            dom_api::node_at(dom, candidate)
+                .and_then(|node| node.as_element())
+                .is_some_and(|element| element.tag_name == "select")
+        })
 }
 
 /// Effective selected option indexes for a select.
@@ -896,7 +933,10 @@ mod tests {
         );
         assert_eq!(
             form_data(&dom, &form),
-            vec![("chosen".into(), "b".into()), ("fallback".into(), "y".into())]
+            vec![
+                ("chosen".into(), "b".into()),
+                ("fallback".into(), "y".into())
+            ]
         );
     }
 
@@ -912,7 +952,10 @@ mod tests {
         );
         assert_eq!(
             form_data(&dom, &form),
-            vec![("tag".into(), "rust".into()), ("tag".into(), "Toy Browser".into())]
+            vec![
+                ("tag".into(), "rust".into()),
+                ("tag".into(), "Toy Browser".into())
+            ]
         );
     }
 
@@ -1035,7 +1078,10 @@ mod tests {
         let foreign = dom_api::get_element_by_id(&dom, "foreign").unwrap();
 
         assert_eq!(request_submitter(&dom, &form, None), Ok(None));
-        assert_eq!(request_submitter(&dom, &form, Some(&ok)), Ok(Some(ok.as_slice())));
+        assert_eq!(
+            request_submitter(&dom, &form, Some(&ok)),
+            Ok(Some(ok.as_slice()))
+        );
         assert_eq!(
             request_submitter(&dom, &form, Some(&plain)),
             Err(RequestSubmitterError::NotSubmitButton)
@@ -1071,7 +1117,10 @@ mod tests {
         let base = Url::parse("http://example.com/form").unwrap();
         let submission =
             prepare_submission_with_submitter(&dom, &form, Some(&image), &base).unwrap();
-        assert_eq!(submission.url.to_string(), "http://example.com/image?q=v&spot.x=0&spot.y=0");
+        assert_eq!(
+            submission.url.to_string(),
+            "http://example.com/image?q=v&spot.x=0&spot.y=0"
+        );
     }
 
     #[test]
@@ -1153,7 +1202,10 @@ mod tests {
         assert_eq!(submission.url.to_string(), "http://example.com/publish");
         assert_eq!(
             submission.entries,
-            vec![("q".into(), "v".into()), ("intent".into(), "publish".into())]
+            vec![
+                ("q".into(), "v".into()),
+                ("intent".into(), "publish".into())
+            ]
         );
     }
 
@@ -1174,17 +1226,19 @@ mod tests {
     }
 
     #[test]
-    fn implicit_submitter_is_the_first_enabled_submit_button() {
+    fn implicit_submitter_is_the_first_submit_button_even_when_disabled() {
         let (dom, form) = form_of(
-            r#"<form><input name="q"><button disabled>Disabled</button><button id="first" name="go" value="1">First</button><input id="second" type="submit" name="go" value="2"></form>"#,
+            r#"<form><input name="q"><button id="disabled" disabled>Disabled</button><button id="enabled" name="go" value="1">Enabled</button></form>"#,
         );
-        let first = dom_api::get_element_by_id(&dom, "first").unwrap();
-        assert_eq!(implicit_submitter(&dom, &form), Some(first));
+        let disabled = dom_api::get_element_by_id(&dom, "disabled").unwrap();
+        assert_eq!(implicit_submitter(&dom, &form), Some(disabled));
+        assert!(!allows_implicit_submission(&dom, &form));
     }
 
     #[test]
     fn novalidate_and_formnovalidate_skip_interactive_validation() {
-        let (dom, form) = form_of(r#"<form novalidate><input required><button id="go">Go</button></form>"#);
+        let (dom, form) =
+            form_of(r#"<form novalidate><input required><button id="go">Go</button></form>"#);
         let go = dom_api::get_element_by_id(&dom, "go").unwrap();
         assert!(submission_skips_validation(&dom, &form, Some(&go)));
 
@@ -1198,12 +1252,35 @@ mod tests {
     }
 
     #[test]
-    fn implicit_submission_needs_a_single_line_text_field() {
+    fn implicit_submission_without_default_button_allows_at_most_one_blocking_field() {
         let (dom, form) = form_of(r#"<form><input name="q"></form>"#);
         assert!(allows_implicit_submission(&dom, &form));
 
-        let (dom, form) = form_of(r#"<form><textarea name="t"></textarea></form>"#);
+        let (dom, form) = form_of(r#"<form><input name="q"><input name="other"></form>"#);
         assert!(!allows_implicit_submission(&dom, &form));
+
+        let (dom, form) =
+            form_of(r#"<form><input name="q"><input type="date" name="date"></form>"#);
+        assert!(!allows_implicit_submission(&dom, &form));
+
+        let (dom, form) =
+            form_of(r#"<form><input name="q"><input type="future" name="unknown"></form>"#);
+        assert!(!allows_implicit_submission(&dom, &form));
+
+        let (dom, form) = form_of(r#"<form><input name="q"><textarea name="t"></textarea></form>"#);
+        assert!(allows_implicit_submission(&dom, &form));
+    }
+
+    #[test]
+    fn implicit_submission_with_enabled_default_button_allows_multiple_fields() {
+        let (dom, form) = form_of(
+            r#"<form><input name="q"><input name="other"><button id="go">Go</button></form>"#,
+        );
+        assert!(allows_implicit_submission(&dom, &form));
+        assert_eq!(
+            implicit_submitter(&dom, &form),
+            Some(dom_api::get_element_by_id(&dom, "go").unwrap())
+        );
     }
 
     #[test]

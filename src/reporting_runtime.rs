@@ -10,9 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::net::{FetchCompletion, FetchError, FetchId, NetworkBackend, Url};
 use crate::reporting_delivery::ReportingDeliveryBatch;
-use crate::reporting_retry::{
-    ReportingRetryDecision, ReportingRetryPolicy, ReportingRetryQueue,
-};
+use crate::reporting_retry::{ReportingRetryDecision, ReportingRetryPolicy, ReportingRetryQueue};
 use crate::reporting_scheduler::{ReportingDeliveryOutcome, ReportingDeliveryScheduler};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,9 +59,13 @@ fn parse_http_date_unix_ms(value: &str, now_unix_ms: u64) -> Option<u64> {
 fn parse_imf_fixdate_unix_ms(value: &str) -> Option<u64> {
     // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
     let bytes = value.as_bytes();
-    if bytes.len() != 29 || &bytes[3..5] != b", " || &bytes[7..8] != b" "
-        || &bytes[11..12] != b" " || &bytes[16..17] != b" "
-        || &bytes[19..20] != b":" || &bytes[22..23] != b":"
+    if bytes.len() != 29
+        || &bytes[3..5] != b", "
+        || &bytes[7..8] != b" "
+        || &bytes[11..12] != b" "
+        || &bytes[16..17] != b" "
+        || &bytes[19..20] != b":"
+        || &bytes[22..23] != b":"
         || &bytes[25..29] != b" GMT"
     {
         return None;
@@ -89,9 +91,13 @@ fn parse_rfc850_date_unix_ms(value: &str, now_unix_ms: u64) -> Option<u64> {
         return None;
     }
     let rest = value.get(comma + 1..)?;
-    if rest.len() != 23 || !rest.starts_with(' ') || &rest[3..4] != "-"
-        || &rest[7..8] != "-" || &rest[10..11] != " "
-        || &rest[13..14] != ":" || &rest[16..17] != ":"
+    if rest.len() != 23
+        || !rest.starts_with(' ')
+        || &rest[3..4] != "-"
+        || &rest[7..8] != "-"
+        || &rest[10..11] != " "
+        || &rest[13..14] != ":"
+        || &rest[16..17] != ":"
         || &rest[19..23] != " GMT"
     {
         return None;
@@ -114,9 +120,13 @@ fn parse_rfc850_date_unix_ms(value: &str, now_unix_ms: u64) -> Option<u64> {
 fn parse_asctime_date_unix_ms(value: &str) -> Option<u64> {
     // asctime: Sun Nov  6 08:49:37 1994
     let bytes = value.as_bytes();
-    if bytes.len() != 24 || &bytes[3..4] != b" " || &bytes[7..8] != b" "
-        || &bytes[10..11] != b" " || &bytes[13..14] != b":"
-        || &bytes[16..17] != b":" || &bytes[19..20] != b" "
+    if bytes.len() != 24
+        || &bytes[3..4] != b" "
+        || &bytes[7..8] != b" "
+        || &bytes[10..11] != b" "
+        || &bytes[13..14] != b":"
+        || &bytes[16..17] != b":"
+        || &bytes[19..20] != b" "
     {
         return None;
     }
@@ -249,14 +259,21 @@ pub struct ReportingDeliveryRuntime {
     scheduler: ReportingDeliveryScheduler,
     retries: ReportingRetryQueue,
     attempts: HashMap<FetchId, ReportingAttemptState>,
+    dropped_exhausted_reports: usize,
 }
 
 impl ReportingDeliveryRuntime {
     pub fn new(policy: ReportingRetryPolicy) -> Self {
+        Self::with_id_base(policy, crate::reporting_scheduler::REPORTING_FETCH_ID_BASE)
+    }
+
+    /// Create a runtime with a caller-reserved Reporting API id namespace.
+    pub fn with_id_base(policy: ReportingRetryPolicy, id_base: FetchId) -> Self {
         Self {
-            scheduler: ReportingDeliveryScheduler::new(),
+            scheduler: ReportingDeliveryScheduler::with_id_base(id_base),
             retries: ReportingRetryQueue::new(policy),
             attempts: HashMap::new(),
+            dropped_exhausted_reports: 0,
         }
     }
 
@@ -273,8 +290,20 @@ impl ReportingDeliveryRuntime {
         self.retries.len()
     }
 
+    pub fn next_retry_at_ms(&self) -> Option<u64> {
+        self.retries.next_ready_at_ms()
+    }
+
     pub fn is_idle(&self) -> bool {
         self.scheduler.is_empty() && self.retries.is_empty()
+    }
+
+    pub fn is_namespace_exhausted(&self) -> bool {
+        self.scheduler.is_namespace_exhausted()
+    }
+
+    pub fn dropped_namespace_exhausted_report_count(&self) -> usize {
+        self.dropped_exhausted_reports
     }
 
     /// Drop delayed retries for an endpoint that has been removed by a terminal
@@ -282,6 +311,16 @@ impl ReportingDeliveryRuntime {
     /// by the network backend and will settle normally.
     pub fn discard_retries_for_endpoint(&mut self, endpoint_url: &Url) -> usize {
         self.retries.remove_endpoint(endpoint_url)
+    }
+
+    /// Cancel and discard all scheduler and retry work for a retired document.
+    /// Returns the number of report records no longer retained by this runtime.
+    pub fn discard_all(&mut self, network: &dyn NetworkBackend) -> usize {
+        let scheduled_reports = self.scheduler.discard_all(network);
+        let retry_reports = self.retries.queued_report_count();
+        self.retries = ReportingRetryQueue::new(self.retries.policy());
+        self.attempts.clear();
+        scheduled_reports.saturating_add(retry_reports)
     }
 
     /// Queue a newly-created delivery batch as attempt 1.
@@ -292,7 +331,8 @@ impl ReportingDeliveryRuntime {
         user_agent: &str,
     ) -> Result<FetchId, FetchError> {
         let id = self.scheduler.queue(batch, age_ms, user_agent)?;
-        self.attempts.insert(id, ReportingAttemptState { attempt: 1, age_ms });
+        self.attempts
+            .insert(id, ReportingAttemptState { attempt: 1, age_ms });
         Ok(id)
     }
 
@@ -309,24 +349,42 @@ impl ReportingDeliveryRuntime {
         age_ms: u64,
         user_agent: &str,
     ) -> Vec<(FetchId, u32)> {
-        let capacity = self.scheduler.limit().saturating_sub(self.scheduler.len());
+        if self.scheduler.is_namespace_exhausted() {
+            let dropped = self.retries.clear_all();
+            self.dropped_exhausted_reports = self.dropped_exhausted_reports.saturating_add(dropped);
+            return Vec::new();
+        }
+        let capacity = self.scheduler.available_queue_slots();
         let ready = self.retries.drain_ready_up_to(now_ms, capacity);
         let mut queued = Vec::with_capacity(ready.len());
 
         for entry in ready {
-            let retry_age_ms = age_ms.max(entry.minimum_age_ms);
-            let id = self
-                .scheduler
-                .queue(entry.batch, retry_age_ms, user_agent)
-                .expect("bounded Reporting API retry must fit scheduler capacity");
-            self.attempts.insert(
-                id,
-                ReportingAttemptState {
-                    attempt: entry.attempt,
-                    age_ms: retry_age_ms,
-                },
-            );
-            queued.push((id, entry.attempt));
+            // `minimum_age_ms` is the age at the scheduled retry deadline.
+            // Include any additional time the event loop spent asleep or busy
+            // after that deadline so a delayed retry never understates report age.
+            let deadline_overrun_ms = now_ms.saturating_sub(entry.ready_at_ms);
+            let retry_age_ms = age_ms.max(entry.minimum_age_ms.saturating_add(deadline_overrun_ms));
+            let batch_reports = entry.batch.len();
+            match self.scheduler.queue(entry.batch, retry_age_ms, user_agent) {
+                Ok(id) => {
+                    self.attempts.insert(
+                        id,
+                        ReportingAttemptState {
+                            attempt: entry.attempt,
+                            age_ms: retry_age_ms,
+                        },
+                    );
+                    queued.push((id, entry.attempt));
+                }
+                Err(_) => {
+                    self.dropped_exhausted_reports =
+                        self.dropped_exhausted_reports.saturating_add(batch_reports);
+                }
+            }
+        }
+        if self.scheduler.is_namespace_exhausted() {
+            let dropped = self.retries.clear_all();
+            self.dropped_exhausted_reports = self.dropped_exhausted_reports.saturating_add(dropped);
         }
         queued
     }
@@ -367,23 +425,34 @@ impl ReportingDeliveryRuntime {
         for outcome in outcomes {
             let id = match &outcome {
                 ReportingDeliveryOutcome::Delivered { id, .. }
-                | ReportingDeliveryOutcome::Retryable { id, .. } => *id,
+                | ReportingDeliveryOutcome::Retryable { id, .. }
+                | ReportingDeliveryOutcome::PermanentFailure { id, .. } => *id,
             };
             let state = self.attempts.remove(&id).unwrap_or(ReportingAttemptState {
                 attempt: 1,
                 age_ms: 0,
             });
             let retry = match &outcome {
-                ReportingDeliveryOutcome::Delivered { .. } => None,
-                ReportingDeliveryOutcome::Retryable { batch, .. } => Some(
-                    self.retries.schedule_failure_with_age_and_minimum_delay(
-                        batch.clone(),
-                        state.attempt,
-                        now_ms,
-                        state.age_ms,
-                        retry_after_by_id.get(&id).copied().unwrap_or(0),
-                    ),
-                ),
+                ReportingDeliveryOutcome::Delivered { .. }
+                | ReportingDeliveryOutcome::PermanentFailure { .. } => None,
+                ReportingDeliveryOutcome::Retryable { batch, .. } => {
+                    if self.scheduler.is_namespace_exhausted() {
+                        self.dropped_exhausted_reports =
+                            self.dropped_exhausted_reports.saturating_add(batch.len());
+                        Some(ReportingRetryDecision::DroppedByNamespaceExhaustion {
+                            batch: batch.clone(),
+                            attempts: state.attempt,
+                        })
+                    } else {
+                        Some(self.retries.schedule_failure_with_age_and_minimum_delay(
+                            batch.clone(),
+                            state.attempt,
+                            now_ms,
+                            state.age_ms,
+                            retry_after_by_id.get(&id).copied().unwrap_or(0),
+                        ))
+                    }
+                }
             };
             completed.push(ReportingRuntimeCompletion {
                 attempt: state.attempt,
@@ -399,7 +468,9 @@ impl ReportingDeliveryRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::integrity_policy_reporting::{IntegrityViolationReport, IntegrityViolationReportBody};
+    use crate::integrity_policy_reporting::{
+        IntegrityViolationReport, IntegrityViolationReportBody,
+    };
     use crate::net::{FetchResponse, ManualNetwork};
     use crate::reporting_endpoints::ResolvedIntegrityViolationReport;
     use crate::reporting_scheduler::ReportingDeliveryFailure;
@@ -428,7 +499,12 @@ mod tests {
     #[test]
     fn failed_delivery_reenters_scheduler_after_backoff() {
         let network = ManualNetwork::new();
-        network.respond_with("https://reports.test/collect", 503, "text/plain", Vec::new());
+        network.respond_with(
+            "https://reports.test/collect",
+            503,
+            "text/plain",
+            Vec::new(),
+        );
         network.set_auto_complete(true);
 
         let mut runtime = ReportingDeliveryRuntime::new(ReportingRetryPolicy::new(100, 1000, 3));
@@ -456,6 +532,31 @@ mod tests {
     }
 
     #[test]
+    fn retry_age_includes_time_after_the_retry_deadline() {
+        let network = ManualNetwork::new();
+        let url = Url::parse("https://reports.test/collect").unwrap();
+        let response = FetchResponse::synthetic(url, 503, Some("text/plain"), Vec::new());
+        network.respond("https://reports.test/collect", response);
+        network.set_auto_complete(true);
+
+        let mut runtime = ReportingDeliveryRuntime::new(ReportingRetryPolicy::new(100, 1_000, 3));
+        runtime
+            .queue_initial(batch("https://reports.test/collect"), 250, "ua")
+            .unwrap();
+        runtime.dispatch(&network);
+        runtime.process_completions(network.poll(), 1_000);
+
+        // The retry was due at 1,100 ms with a minimum age of 350 ms.
+        // Dispatching 500 ms late must serialize an age of 850 ms.
+        let queued = runtime.queue_ready_retries(1_600, 0, "ua");
+        assert_eq!(queued.len(), 1);
+        runtime.dispatch(&network);
+        let requests = network.requests();
+        let retry_body = String::from_utf8(requests[1].body.clone().unwrap()).unwrap();
+        assert!(retry_body.contains("\"age\":850"), "{retry_body}");
+    }
+
+    #[test]
     fn retry_after_delta_parser_is_strict_and_saturating() {
         assert_eq!(retry_after_delta_ms("7"), Some(7_000));
         assert_eq!(retry_after_delta_ms(" 12 "), Some(12_000));
@@ -467,22 +568,43 @@ mod tests {
     #[test]
     fn retry_after_http_date_parser_accepts_all_http_date_forms() {
         let base = parse_imf_fixdate_unix_ms("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
-        assert_eq!(retry_after_delay_ms("Sun, 06 Nov 1994 08:49:40 GMT", base), Some(3_000));
-        assert_eq!(retry_after_delay_ms("Sunday, 06-Nov-94 08:49:40 GMT", base), Some(3_000));
-        assert_eq!(retry_after_delay_ms("Sun Nov  6 08:49:40 1994", base), Some(3_000));
-        assert_eq!(retry_after_delay_ms("Sun, 06 Nov 1994 08:49:30 GMT", base), Some(0));
-        assert_eq!(retry_after_delay_ms("Sun, 31 Feb 1994 08:49:40 GMT", base), None);
+        assert_eq!(
+            retry_after_delay_ms("Sun, 06 Nov 1994 08:49:40 GMT", base),
+            Some(3_000)
+        );
+        assert_eq!(
+            retry_after_delay_ms("Sunday, 06-Nov-94 08:49:40 GMT", base),
+            Some(3_000)
+        );
+        assert_eq!(
+            retry_after_delay_ms("Sun Nov  6 08:49:40 1994", base),
+            Some(3_000)
+        );
+        assert_eq!(
+            retry_after_delay_ms("Sun, 06 Nov 1994 08:49:30 GMT", base),
+            Some(0)
+        );
+        assert_eq!(
+            retry_after_delay_ms("Sun, 31 Feb 1994 08:49:40 GMT", base),
+            None
+        );
     }
 
     #[test]
     fn rfc850_two_digit_year_uses_fifty_year_rule() {
         let now = parse_imf_fixdate_unix_ms("Thu, 01 Jan 1970 00:00:00 GMT").unwrap();
         let expected = parse_imf_fixdate_unix_ms("Sun, 06 Nov 1994 08:49:40 GMT").unwrap();
-        assert_eq!(parse_rfc850_date_unix_ms("Sunday, 06-Nov-94 08:49:40 GMT", now), Some(expected));
+        assert_eq!(
+            parse_rfc850_date_unix_ms("Sunday, 06-Nov-94 08:49:40 GMT", now),
+            Some(expected)
+        );
 
         let now = parse_imf_fixdate_unix_ms("Mon, 01 Jan 2091 00:00:00 GMT").unwrap();
         let expected = parse_imf_fixdate_unix_ms("Sat, 06 Nov 2094 08:49:40 GMT").unwrap();
-        assert_eq!(parse_rfc850_date_unix_ms("Sunday, 06-Nov-94 08:49:40 GMT", now), Some(expected));
+        assert_eq!(
+            parse_rfc850_date_unix_ms("Sunday, 06-Nov-94 08:49:40 GMT", now),
+            Some(expected)
+        );
     }
 
     #[test]

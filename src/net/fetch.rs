@@ -21,6 +21,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -38,6 +39,14 @@ pub const MAX_IN_FLIGHT_FETCHES: usize = 6;
 
 /// Identifies one in-flight request.
 pub type FetchId = u64;
+
+/// Exclusive upper bound for page-initiated fetch IDs; bit 63 is reserved for
+/// browser-owned Reporting API requests.
+pub(crate) const PAGE_FETCH_ID_END_EXCLUSIVE: FetchId = 1u64 << 63;
+
+/// Session-wide monotonic counter shared across navigations so a replacement
+/// document never reuses a departed document's `FetchId`.
+pub(crate) type PageFetchIdCounter = Rc<Cell<FetchId>>;
 
 // ── Methods ───────────────────────────────────────────────────────────────────
 
@@ -545,8 +554,11 @@ impl fmt::Display for FetchError {
         match self {
             FetchError::InvalidUrl(url) => write!(f, "TypeError: invalid URL: {url}"),
             FetchError::UnsupportedScheme(scheme) => {
-                write!(f, "TypeError: Failed to fetch: unsupported scheme {scheme}:")
-            },
+                write!(
+                    f,
+                    "TypeError: Failed to fetch: unsupported scheme {scheme}:"
+                )
+            }
             FetchError::UnsupportedMethod(method) => {
                 write!(f, "TypeError: unsupported request method: {method}")
             }
@@ -662,7 +674,6 @@ impl NetworkBackend for OfflineNetwork {
 pub struct LocalNetwork {
     loader: Arc<dyn ResourceLoader>,
     ready: RefCell<Vec<FetchCompletion>>,
-    cancelled: RefCell<HashSet<FetchId>>,
 }
 
 impl LocalNetwork {
@@ -670,7 +681,6 @@ impl LocalNetwork {
         LocalNetwork {
             loader,
             ready: RefCell::new(Vec::new()),
-            cancelled: RefCell::new(HashSet::new()),
         }
     }
 }
@@ -682,16 +692,13 @@ impl NetworkBackend for LocalNetwork {
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
-        let ready = std::mem::take(&mut *self.ready.borrow_mut());
-        let mut cancelled = self.cancelled.borrow_mut();
-        ready
-            .into_iter()
-            .filter(|completion| !cancelled.remove(&completion.id))
-            .collect()
+        std::mem::take(&mut *self.ready.borrow_mut())
     }
 
     fn cancel(&self, id: FetchId) {
-        self.cancelled.borrow_mut().insert(id);
+        self.ready
+            .borrow_mut()
+            .retain(|completion| completion.id != id);
     }
 
     fn is_busy(&self) -> bool {
@@ -712,6 +719,7 @@ pub struct ThreadedNetwork {
     receiver: Receiver<FetchCompletion>,
     /// Completions taken off the channel by `wait`, waiting for a `poll`.
     ready: RefCell<Vec<FetchCompletion>>,
+    in_flight: RefCell<HashSet<FetchId>>,
     cancelled: RefCell<HashSet<FetchId>>,
     workers: RefCell<Vec<JoinHandle<()>>>,
 }
@@ -724,6 +732,7 @@ impl ThreadedNetwork {
             sender,
             receiver,
             ready: RefCell::new(Vec::new()),
+            in_flight: RefCell::new(HashSet::new()),
             cancelled: RefCell::new(HashSet::new()),
             workers: RefCell::new(Vec::new()),
         }
@@ -739,6 +748,7 @@ impl ThreadedNetwork {
 
 impl NetworkBackend for ThreadedNetwork {
     fn start(&self, id: FetchId, request: FetchRequest) {
+        self.in_flight.borrow_mut().insert(id);
         let loader = self.loader.clone();
         let sender = self.sender.clone();
         let worker = std::thread::spawn(move || {
@@ -753,16 +763,32 @@ impl NetworkBackend for ThreadedNetwork {
         self.reap();
         let mut arrived = std::mem::take(&mut *self.ready.borrow_mut());
         arrived.extend(self.receiver.try_iter());
+        let mut in_flight = self.in_flight.borrow_mut();
         let mut cancelled = self.cancelled.borrow_mut();
         arrived
             .into_iter()
-            .filter(|completion| !cancelled.remove(&completion.id))
+            .filter(|completion| {
+                in_flight.remove(&completion.id);
+                !cancelled.remove(&completion.id)
+            })
             .collect()
     }
 
     fn cancel(&self, id: FetchId) {
-        // The socket keeps going, but the answer is dropped on arrival.
-        self.cancelled.borrow_mut().insert(id);
+        let mut ready = self.ready.borrow_mut();
+        let before = ready.len();
+        ready.retain(|completion| completion.id != id);
+        let removed_from_ready = ready.len() != before;
+        drop(ready);
+        if removed_from_ready {
+            self.in_flight.borrow_mut().remove(&id);
+            return;
+        }
+        // Only track cancellations for requests actually in flight on workers so
+        // cancelled IDs never linger after completion or accumulate unboundedly.
+        if self.in_flight.borrow().contains(&id) {
+            self.cancelled.borrow_mut().insert(id);
+        }
     }
 
     fn is_busy(&self) -> bool {
@@ -847,7 +873,6 @@ pub struct ManualNetwork {
     seen: RefCell<Vec<FetchRequest>>,
     /// When set, a started request completes at once from the canned table.
     auto: Cell<bool>,
-    cancelled: RefCell<HashSet<FetchId>>,
 }
 
 impl ManualNetwork {
@@ -1009,19 +1034,16 @@ impl NetworkBackend for ManualNetwork {
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
-        let ready = std::mem::take(&mut *self.ready.borrow_mut());
-        let mut cancelled = self.cancelled.borrow_mut();
-        ready
-            .into_iter()
-            .filter(|completion| !cancelled.remove(&completion.id))
-            .collect()
+        std::mem::take(&mut *self.ready.borrow_mut())
     }
 
     fn cancel(&self, id: FetchId) {
         self.started
             .borrow_mut()
             .retain(|(started, _)| *started != id);
-        self.cancelled.borrow_mut().insert(id);
+        self.ready
+            .borrow_mut()
+            .retain(|completion| completion.id != id);
     }
 
     fn is_busy(&self) -> bool {
@@ -1042,7 +1064,7 @@ impl NetworkBackend for ManualNetwork {
 /// answer to the previous page harmless.
 #[derive(Debug)]
 pub struct FetchRegistry<T> {
-    next_id: FetchId,
+    next_id: PageFetchIdCounter,
     pending: Vec<(FetchId, T)>,
     /// Requests waiting to be handed to a backend.
     outbox: Vec<(FetchId, FetchRequest)>,
@@ -1060,7 +1082,7 @@ impl<T> Default for FetchRegistry<T> {
 impl<T> FetchRegistry<T> {
     pub fn new() -> FetchRegistry<T> {
         FetchRegistry {
-            next_id: 1,
+            next_id: Rc::new(Cell::new(1)),
             pending: Vec::new(),
             outbox: Vec::new(),
             cancelled: Vec::new(),
@@ -1068,9 +1090,33 @@ impl<T> FetchRegistry<T> {
         }
     }
 
+    pub(crate) fn bind_id_counter(&mut self, counter: PageFetchIdCounter) {
+        let mut min_next = self.next_id.get().max(1);
+        for (id, _) in &self.pending {
+            min_next = min_next.max(id.saturating_add(1));
+        }
+        for (id, _) in &self.outbox {
+            min_next = min_next.max(id.saturating_add(1));
+        }
+        for id in &self.cancelled {
+            min_next = min_next.max(id.saturating_add(1));
+        }
+        if counter.get() < min_next {
+            counter.set(min_next.min(PAGE_FETCH_ID_END_EXCLUSIVE));
+        }
+        self.next_id = counter;
+    }
+
+    /// Limit concurrent in-flight fetches for this registry, clamped to the
+    /// supported `[1, MAX_IN_FLIGHT_FETCHES]` contract so buffered completion
+    /// bounds in `ReportingAwareNetwork` cannot be exceeded.
     pub fn with_limit(mut self, limit: usize) -> FetchRegistry<T> {
-        self.limit = limit.max(1);
+        self.limit = limit.clamp(1, MAX_IN_FLIGHT_FETCHES);
         self
+    }
+
+    pub(crate) fn clamp_limit(&mut self, max_limit: usize) {
+        self.limit = self.limit.clamp(1, max_limit.max(1));
     }
 
     pub fn limit(&self) -> usize {
@@ -1079,14 +1125,18 @@ impl<T> FetchRegistry<T> {
 
     /// Record a request and queue it for the network.
     ///
-    /// Fails when the page is already at [`MAX_IN_FLIGHT_FETCHES`], so a
-    /// runaway loop is refused immediately instead of building a backlog.
+    /// Fails when the page is already at [`MAX_IN_FLIGHT_FETCHES`] or when the
+    /// session page ID namespace reaches [`PAGE_FETCH_ID_END_EXCLUSIVE`], so IDs
+    /// never wrap into previous requests or collide with Reporting API IDs.
     pub fn start(&mut self, request: FetchRequest, handle: T) -> Result<FetchId, FetchError> {
         if self.pending.len() >= self.limit {
             return Err(FetchError::TooManyRequests);
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.next_id.get();
+        if id == 0 || id >= PAGE_FETCH_ID_END_EXCLUSIVE {
+            return Err(FetchError::TooManyRequests);
+        }
+        self.next_id.set(id.saturating_add(1));
         self.pending.push((id, handle));
         self.outbox.push((id, request));
         Ok(id)
@@ -1151,10 +1201,10 @@ impl<T> FetchRegistry<T> {
     /// Drop everything — what navigating away from a page does. The handles go
     /// with it, so no promise from the old page can ever be settled.
     pub fn clear(&mut self) -> Vec<FetchId> {
-        let ids: Vec<FetchId> = self.pending.iter().map(|(id, _)| *id).collect();
+        let mut ids: Vec<FetchId> = self.pending.iter().map(|(id, _)| *id).collect();
+        ids.extend(self.cancelled.drain(..));
         self.pending.clear();
         self.outbox.clear();
-        self.cancelled.clear();
         ids
     }
 }
@@ -1599,5 +1649,35 @@ mod tests {
         network.start(1, FetchRequest::get(url("http://x/a")));
         let completions = network.poll();
         assert!(matches!(completions[0].result, Err(FetchError::Io(_))));
+    }
+
+    #[test]
+    fn bind_id_counter_clamps_above_local_pending_and_cancelled_ids() {
+        let mut registry: FetchRegistry<u32> = FetchRegistry::new().with_limit(20);
+        assert_eq!(registry.limit(), MAX_IN_FLIGHT_FETCHES);
+
+        let id1 = registry
+            .start(FetchRequest::get(url("http://x/1")), 1)
+            .unwrap();
+        let id2 = registry
+            .start(FetchRequest::get(url("http://x/2")), 2)
+            .unwrap();
+        assert_eq!((id1, id2), (1, 2));
+        let _ = registry.take_where(|h| *h == 2);
+
+        let low_counter = Rc::new(Cell::new(1));
+        registry.bind_id_counter(low_counter.clone());
+        assert_eq!(low_counter.get(), 3);
+        let id3 = registry
+            .start(FetchRequest::get(url("http://x/3")), 3)
+            .unwrap();
+        assert_eq!(id3, 3);
+
+        let boundary_counter = Rc::new(Cell::new(PAGE_FETCH_ID_END_EXCLUSIVE));
+        registry.bind_id_counter(boundary_counter);
+        assert!(matches!(
+            registry.start(FetchRequest::get(url("http://x/4")), 4),
+            Err(FetchError::TooManyRequests)
+        ));
     }
 }

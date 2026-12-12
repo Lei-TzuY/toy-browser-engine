@@ -7,6 +7,7 @@
 //! destination.
 
 use std::collections::HashSet;
+use std::net::IpAddr;
 
 use crate::http_structured_field::{parse_quoted_string, structured_bare_item_len};
 use crate::integrity_policy_reporting::IntegrityViolationReport;
@@ -90,7 +91,7 @@ impl ReportingEndpoints {
                 return Self::default();
             };
             let resolved = resolve_uri_reference(&url_text, base_url);
-            let Some(mut url) = resolved else {
+            let Some(url) = resolved else {
                 // The dictionary itself was valid, but this member was not a
                 // usable URI-reference. Reporting ignores that member only.
                 continue;
@@ -102,7 +103,7 @@ impl ReportingEndpoints {
             if !is_potentially_trustworthy(&url) {
                 continue;
             }
-            url.set_fragment(None);
+            let url = canonicalize_reporting_url(&url);
             endpoints.push(ReportingEndpoint {
                 name: name.to_string(),
                 url,
@@ -161,12 +162,41 @@ pub fn resolve_integrity_violation_reports(
         .collect()
 }
 
+pub(crate) fn canonicalize_reporting_url(url: &Url) -> Url {
+    let mut canonical = url.clone();
+    canonical.set_fragment(None);
+    if (canonical.scheme() == "https" && canonical.port() == Some(443))
+        || (canonical.scheme() == "http" && canonical.port() == Some(80))
+    {
+        canonical.set_port(None);
+    }
+    canonical
+}
+
 fn resolve_uri_reference(reference: &str, base_url: Option<&Url>) -> Option<Url> {
-    match Url::parse(reference) {
+    if reference.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let resolved = match Url::parse(reference) {
         Ok(url) => Some(url),
         Err(_) if has_scheme_prefix(reference) => None,
         Err(_) => base_url?.join(reference).ok(),
+    }?;
+    if resolved.host().bytes().any(|b| {
+        b <= 0x20
+            || b == 0x7f
+            || matches!(
+                b,
+                b'#' | b'/' | b'<' | b'>' | b'?' | b'@' | b'\\' | b'^' | b'|'
+            )
+    }) || resolved
+        .request_target()
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return None;
     }
+    Some(resolved)
 }
 
 fn has_scheme_prefix(reference: &str) -> bool {
@@ -185,6 +215,11 @@ fn has_scheme_prefix(reference: &str) -> bool {
 }
 
 fn is_potentially_trustworthy(url: &Url) -> bool {
+    // A secure scheme without an authority is not a usable Reporting API
+    // network endpoint (the custom Url parser also represents opaque forms).
+    if url.host().is_empty() {
+        return false;
+    }
     if url.scheme() == "https" {
         return true;
     }
@@ -193,12 +228,18 @@ fn is_potentially_trustworthy(url: &Url) -> bool {
     }
 
     let host = url.host().to_ascii_lowercase();
-    host == "localhost"
-        || host.ends_with(".localhost")
-        || host == "127.0.0.1"
-        || host.starts_with("127.")
-        || host == "::1"
-        || host == "[::1]"
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+
+    // Only literal IP addresses in the loopback range are trustworthy.
+    // A DNS name such as "127.attacker.example" is not an IPv4 loopback
+    // address even though its first label begins with "127.".
+    let ip_host = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(&host);
+    matches!(ip_host.parse::<IpAddr>(), Ok(address) if address.is_loopback())
 }
 
 fn valid_dictionary_key(key: &str) -> bool {

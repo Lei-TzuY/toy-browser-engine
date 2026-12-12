@@ -7,21 +7,18 @@
 //  In `--window` mode [`SystemClipboard`] talks to Win32 `CF_UNICODETEXT`
 //  exclusively when the user presses Ctrl+C, Ctrl+X or Ctrl+V.
 
-/// Minimal text clipboard interface used by the address bar and page controls.
-pub(crate) trait Clipboard {
-    /// Read plain Unicode text from the clipboard, if available.
-    fn get_text(&mut self) -> Option<String>;
-
-    /// Write plain Unicode text to the clipboard.
-    fn set_text(&mut self, text: &str) -> bool;
-}
+/// Shared Broker capability interface used by the address bar and sandboxed pages.
+pub(crate) use browser_engine::broker::ClipboardAccess as Clipboard;
+use browser_engine::ipc::MAX_IPC_CLIPBOARD_TEXT_BYTES;
 
 /// Isolated in-memory clipboard for tests and non-Windows fallback.
+#[cfg(any(not(target_os = "windows"), test))]
 #[derive(Default, Debug, Clone)]
 pub(crate) struct MemoryClipboard {
     text: Option<String>,
 }
 
+#[cfg(any(not(target_os = "windows"), test))]
 impl MemoryClipboard {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -35,12 +32,16 @@ impl MemoryClipboard {
     }
 }
 
+#[cfg(any(not(target_os = "windows"), test))]
 impl Clipboard for MemoryClipboard {
     fn get_text(&mut self) -> Option<String> {
         self.text.clone()
     }
 
     fn set_text(&mut self, text: &str) -> bool {
+        if text.len() > MAX_IPC_CLIPBOARD_TEXT_BYTES {
+            return false;
+        }
         self.text = Some(text.to_string());
         true
     }
@@ -89,6 +90,7 @@ impl SystemClipboard {
 
 #[cfg(target_os = "windows")]
 mod win32 {
+    use super::MAX_IPC_CLIPBOARD_TEXT_BYTES;
     use std::ffi::c_void;
 
     const CF_UNICODETEXT: u32 = 13;
@@ -149,6 +151,11 @@ mod win32 {
             if byte_len < 2 {
                 return Some(String::new());
             }
+            // CF_UNICODETEXT uses UTF-16. Bound the source allocation before
+            // mapping it, then enforce the UTF-8 wire cap after decoding.
+            if byte_len > MAX_IPC_CLIPBOARD_TEXT_BYTES.saturating_mul(2) + 2 {
+                return None;
+            }
             let ptr = GlobalLock(handle) as *const u16;
             if ptr.is_null() {
                 return None;
@@ -156,7 +163,7 @@ mod win32 {
             let units = std::slice::from_raw_parts(ptr, byte_len / 2);
             let text = super::decode_cf_unicodetext(units);
             GlobalUnlock(handle);
-            Some(text)
+            (text.len() <= MAX_IPC_CLIPBOARD_TEXT_BYTES).then_some(text)
         }
     }
 
@@ -166,9 +173,8 @@ mod win32 {
                 Some(g) => g,
                 None => return false,
             };
-            if EmptyClipboard() == 0 {
-                return false;
-            }
+            // Prepare the replacement before clearing the existing clipboard.
+            // Allocation/lock failures must not destroy the user's current text.
             let units = super::encode_cf_unicodetext(text);
             let bytes = units.len() * std::mem::size_of::<u16>();
             let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
@@ -182,6 +188,10 @@ mod win32 {
             }
             std::ptr::copy_nonoverlapping(units.as_ptr(), dst, units.len());
             GlobalUnlock(hmem);
+            if EmptyClipboard() == 0 {
+                GlobalFree(hmem);
+                return false;
+            }
             if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
                 // Only free if SetClipboardData failed; otherwise the system
                 // owns `hmem`.
@@ -206,6 +216,9 @@ impl Clipboard for SystemClipboard {
     }
 
     fn set_text(&mut self, text: &str) -> bool {
+        if text.len() > MAX_IPC_CLIPBOARD_TEXT_BYTES {
+            return false;
+        }
         #[cfg(target_os = "windows")]
         {
             win32::write_unicode_text(self.hwnd, text)
@@ -220,6 +233,13 @@ impl Clipboard for SystemClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_clipboard_rejects_text_over_the_ipc_cap() {
+        let mut cb = MemoryClipboard::new();
+        assert!(!cb.set_text(&"x".repeat(MAX_IPC_CLIPBOARD_TEXT_BYTES + 1)));
+        assert_eq!(cb.get_text(), None);
+    }
 
     #[test]
     fn memory_clipboard_roundtrips_unicode_and_surrogate_pairs() {

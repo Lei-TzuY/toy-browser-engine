@@ -13,8 +13,10 @@
 //  input to the active tab and paints only that one.
 
 use browser_engine::{
+    async_nav::{AsyncNavOutcome, AsyncNavigationState},
     browser::{Browser, ClickOutcome},
     input::KeyEvent,
+    ipc::RendererInputEvent,
     net::{url_from_argument, LoadError},
 };
 
@@ -38,17 +40,26 @@ pub(crate) enum TabCommand {
 }
 
 pub(crate) struct Tab {
+    pub id: u64,
     pub browser: Browser,
     pub toolbar: Toolbar,
     pub scroll_y: f32,
+    pending_navigation: Option<AsyncNavigationState>,
+    next_nav_id: u64,
+    renderer_input_events: Vec<RendererInputEvent>,
 }
 
 impl Tab {
     pub(crate) fn new(browser: Browser, width: usize) -> Tab {
+        static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Tab {
+            id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             browser,
             toolbar: Toolbar::new(width),
             scroll_y: 0.0,
+            pending_navigation: None,
+            next_nav_id: 1,
+            renderer_input_events: Vec::new(),
         }
     }
 
@@ -89,11 +100,27 @@ impl Tab {
         chrome_only: bool,
         clipboard: &mut dyn crate::clipboard::Clipboard,
     ) -> Option<Command> {
-        let dispatch = self
-            .toolbar
-            .dispatch_keys_with_clipboard(events, clipboard);
+        let dispatch = self.toolbar.dispatch_keys_with_clipboard(events, clipboard);
         if !chrome_only {
             for event in dispatch.page {
+                if self.browser.is_renderer_only() {
+                    let key = event.key.key_value();
+                    let modifiers = event.modifiers;
+                    self.renderer_input_events
+                        .push(RendererInputEvent::KeyDown {
+                            key: key.clone(),
+                            shift: modifiers.shift,
+                            ctrl: modifiers.ctrl,
+                            alt: modifiers.alt,
+                        });
+                    self.renderer_input_events.push(RendererInputEvent::KeyUp {
+                        key,
+                        shift: modifiers.shift,
+                        ctrl: modifiers.ctrl,
+                        alt: modifiers.alt,
+                    });
+                    continue;
+                }
                 let (outcome, prevented) = self.browser.key_down_with_default_check(&event);
                 if !prevented
                     && !matches!(outcome, ClickOutcome::Navigated(_))
@@ -133,21 +160,29 @@ impl Tab {
     /// Clear any uncommitted IME preedit on both the address bar and the DOM.
     pub(crate) fn clear_ime_preedit(&mut self) {
         self.toolbar.set_ime_preedit("", 0);
-        self.browser.document_mut().set_ime_preedit("", 0);
+        if self.browser.is_renderer_only() {
+            self.renderer_input_events
+                .push(RendererInputEvent::ImePreedit {
+                    text: String::new(),
+                    cursor: 0,
+                });
+        } else {
+            self.browser.document_mut().set_ime_preedit("", 0);
+        }
     }
 
     /// Focus the address bar (`Ctrl+L`) and drop any stale DOM IME preedit.
     pub(crate) fn focus_address(&mut self) {
         let current = self.browser.url().to_string();
         self.toolbar.focus_address(&current);
-        self.browser.document_mut().set_ime_preedit("", 0);
+        self.clear_page_ime_preedit();
     }
 
     /// Deliver a toolbar pointer press and drop stale DOM preedit if editing began.
     pub(crate) fn press_toolbar(&mut self, x: f32, y: f32, shift: bool) {
         let current = self.browser.url().to_string();
         self.toolbar.press(x, y, &current, shift);
-        self.browser.document_mut().set_ime_preedit("", 0);
+        self.clear_page_ime_preedit();
     }
 
     /// Route an uncommitted IME composition to whichever surface has focus
@@ -156,10 +191,38 @@ impl Tab {
     pub(crate) fn set_ime_preedit(&mut self, text: &str, cursor: usize) {
         if self.toolbar.is_editing() {
             self.toolbar.set_ime_preedit(text, cursor);
-            self.browser.document_mut().set_ime_preedit("", 0);
+            self.clear_page_ime_preedit();
+        } else if self.browser.is_renderer_only() {
+            self.renderer_input_events
+                .push(RendererInputEvent::ImePreedit {
+                    text: text.to_string(),
+                    cursor: cursor.min(u32::MAX as usize) as u32,
+                });
         } else {
             self.browser.document_mut().set_ime_preedit(text, cursor);
         }
+    }
+
+    fn clear_page_ime_preedit(&mut self) {
+        if self.browser.is_renderer_only() {
+            self.renderer_input_events
+                .push(RendererInputEvent::ImePreedit {
+                    text: String::new(),
+                    cursor: 0,
+                });
+        } else {
+            self.browser.document_mut().set_ime_preedit("", 0);
+        }
+    }
+
+    pub(crate) fn queue_renderer_input_event(&mut self, event: RendererInputEvent) {
+        if self.browser.is_renderer_only() {
+            self.renderer_input_events.push(event);
+        }
+    }
+
+    pub(crate) fn take_renderer_input_events(&mut self) -> Vec<RendererInputEvent> {
+        std::mem::take(&mut self.renderer_input_events)
     }
 
     /// Window-client caret rectangle `(x, y, line_height)` for positioning
@@ -171,6 +234,9 @@ impl Tab {
         toolbar_height: usize,
         width: usize,
     ) -> Option<(i32, i32, i32)> {
+        if self.browser.is_renderer_only() && !self.toolbar.is_editing() {
+            return None;
+        }
         if self.toolbar.is_editing() {
             let (x, y, h) = self.toolbar.caret_rect()?;
             Some((
@@ -179,10 +245,7 @@ impl Tab {
                 h.ceil().max(1.0) as i32,
             ))
         } else {
-            let (x, y, h) = self
-                .browser
-                .document()
-                .focused_caret_rect(width as f32)?;
+            let (x, y, h) = self.browser.document().focused_caret_rect(width as f32)?;
             let client_y = y - self.scroll_y + (tab_strip_height + toolbar_height) as f32;
             Some((
                 x.round() as i32,
@@ -192,7 +255,87 @@ impl Tab {
         }
     }
 
-    /// Carry out a toolbar button, Alt shortcut or address-field navigation.
+    /// Cancel any in-flight asynchronous top-level navigation for this tab.
+    pub(crate) fn cancel_async_navigation(&mut self) {
+        self.pending_navigation = None;
+        self.next_nav_id = self.next_nav_id.saturating_add(1);
+    }
+
+    /// Start a toolbar command without blocking the 60 Hz UI loop on
+    /// `Command::Navigate` or `Command::Reload`.
+    pub(crate) fn start_command_async(&mut self, command: Command) {
+        self.cancel_async_navigation();
+        match command {
+            Command::Back => {
+                if self.browser.back() {
+                    self.scroll_y = 0.0;
+                }
+            }
+            Command::Forward => {
+                if self.browser.forward() {
+                    self.scroll_y = 0.0;
+                }
+            }
+            Command::Reload => {
+                let id = self.next_nav_id;
+                self.next_nav_id = self.next_nav_id.saturating_add(1);
+                self.pending_navigation = Some(self.browser.begin_async_reload(id));
+            }
+            Command::Navigate(target) => {
+                let url = url_from_argument(&target);
+                let id = self.next_nav_id;
+                self.next_nav_id = self.next_nav_id.saturating_add(1);
+                match self.browser.begin_async_navigate(&url, id) {
+                    Ok(None) => {
+                        println!("→ {}", self.browser.url());
+                        self.scroll_y = 0.0;
+                        self.toolbar.navigation_succeeded();
+                    }
+                    Ok(Some(state)) => {
+                        self.pending_navigation = Some(state);
+                    }
+                    Err(error) => {
+                        eprintln!("could not open {url}: {error}");
+                        self.toolbar
+                            .navigation_failed(format!("Could not open {url}: {error}"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Poll any pending asynchronous navigation for completion without blocking.
+    /// Returns `true` when navigation reached a terminal state (commit or error).
+    pub(crate) fn poll_async_navigation(&mut self) -> bool {
+        let Some(mut state) = self.pending_navigation.take() else {
+            return false;
+        };
+        match self.browser.poll_async_navigate(&mut state) {
+            AsyncNavOutcome::Pending => {
+                self.pending_navigation = Some(state);
+                false
+            }
+            AsyncNavOutcome::Committed(final_url) => {
+                if !state.is_reload() {
+                    println!("→ {final_url}");
+                    self.scroll_y = 0.0;
+                    self.toolbar.navigation_succeeded();
+                }
+                true
+            }
+            AsyncNavOutcome::Failed { url, error } => {
+                eprintln!("could not open {url}: {error}");
+                if !state.is_reload() {
+                    self.toolbar
+                        .navigation_failed(format!("Could not open {url}: {error}"));
+                }
+                true
+            }
+        }
+    }
+
+    /// Carry out a toolbar button, Alt shortcut or address-field navigation synchronously.
+    #[allow(dead_code)]
     pub(crate) fn run_command(&mut self, command: Command) {
         match command {
             Command::Back => {
@@ -317,6 +460,10 @@ impl Tabs {
 
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Tab> {
         self.tabs.iter_mut()
+    }
+
+    pub(crate) fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.tabs.iter().map(|tab| tab.id)
     }
 
     pub(crate) fn labels(&self) -> Vec<String> {

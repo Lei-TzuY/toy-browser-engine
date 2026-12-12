@@ -11,10 +11,10 @@ use crate::integrity_policy::{IntegrityPolicyDestination, IntegrityPolicyRequest
 use crate::integrity_policy_headers::IntegrityPolicyContainer;
 use crate::integrity_report_queue::IntegrityReportQueue;
 use crate::navigation_network::NavigationNetwork;
-use crate::net::{FetchRequest, FetchResponse, Method, Origin, Url};
+use crate::net::{FetchError, FetchRequest, FetchResponse, Method, Origin, Url};
 use crate::subresource_integrity_policy::{
     enforce_subresource_integrity, evaluate_subresource_integrity_policy,
-    integrity_metadata_has_supported_expression, SubresourceIntegrityError,
+    is_ineligible_no_cors_sri, SubresourceIntegrityError,
 };
 
 /// Successful HTML subresource fetch metadata.
@@ -65,6 +65,22 @@ impl std::error::Error for HtmlSubresourceIntegrityError {}
 /// CORS before transport; same-origin resources can use the ordinary path.
 /// Finally, response bytes are checked before the caller can execute or parse
 /// them.
+fn ensure_demo_scheme_authority(
+    effective_target: &Url,
+    referrer: &DocumentReferrerContext,
+) -> Result<(), HtmlSubresourceIntegrityError> {
+    if effective_target.scheme() == "demo"
+        && referrer
+            .source()
+            .is_none_or(|source| source.scheme() != "demo")
+    {
+        return Err(HtmlSubresourceIntegrityError::Network(
+            "non-demo document cannot load browser-internal demo:// resources".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn fetch_html_subresource_with_integrity(
     navigation: &NavigationNetwork,
     referrer: &DocumentReferrerContext,
@@ -76,9 +92,10 @@ pub fn fetch_html_subresource_with_integrity(
     integrity_metadata: &str,
 ) -> Result<HtmlSubresourceIntegrityResult, HtmlSubresourceIntegrityError> {
     let effective_target = navigation.effective_url(url);
-    let same_origin = referrer.source().is_some_and(|source| {
-        Origin::of(source) == Origin::of(&effective_target)
-    });
+    ensure_demo_scheme_authority(&effective_target, referrer)?;
+    let same_origin = referrer
+        .source()
+        .is_some_and(|source| Origin::of(source) == Origin::of(&effective_target));
     let mode = if same_origin {
         IntegrityPolicyRequestMode::SameOrigin
     } else if crossorigin.is_some() {
@@ -99,13 +116,17 @@ pub fn fetch_html_subresource_with_integrity(
         return Err(HtmlSubresourceIntegrityError::PolicyBlocked);
     }
 
+    let parsed_integrity = crate::fetch_integrity::parse_integrity_metadata(integrity_metadata);
+
     // SRI on a foreign classic script/stylesheet is only trustworthy after the
     // CORS protocol authorizes the response. Reject before I/O rather than
     // fetching an opaque response and hashing bytes that script could not read.
-    if !same_origin
-        && mode == IntegrityPolicyRequestMode::NoCors
-        && integrity_metadata_has_supported_expression(integrity_metadata)
-    {
+    if is_ineligible_no_cors_sri(
+        !parsed_integrity.is_absent,
+        mode == IntegrityPolicyRequestMode::NoCors,
+        is_local,
+        !same_origin,
+    ) {
         return Err(HtmlSubresourceIntegrityError::CorsRequired);
     }
 
@@ -115,15 +136,49 @@ pub fn fetch_html_subresource_with_integrity(
     });
     let context = SameSiteRequestContext::new(same_site, false, Method::Get);
     let request = FetchRequest::get(url.clone());
-    let response = referrer
-        .fetch_subresource_with_cors_credentials(
-            navigation,
-            &request,
-            context,
-            referrerpolicy,
-            crossorigin,
-        )
-        .map_err(|error| HtmlSubresourceIntegrityError::Network(error.to_string()))?;
+    let response = if crossorigin.is_none() && !parsed_integrity.is_absent && !is_local {
+        let Some(source) = referrer.source() else {
+            return Err(HtmlSubresourceIntegrityError::CorsRequired);
+        };
+        let required_origin = Origin::of(source);
+        navigation
+            .fetch_with_referrer_same_origin_only(
+                &request,
+                context,
+                Some(referrer.subresource_redirect_state(referrerpolicy)),
+                &required_origin,
+            )
+            .map_err(|error| match error {
+                FetchError::Blocked(ref reason) if reason.contains("no-cors SRI") => {
+                    HtmlSubresourceIntegrityError::CorsRequired
+                }
+                other => HtmlSubresourceIntegrityError::Network(other.to_string()),
+            })?
+    } else {
+        referrer
+            .fetch_subresource_with_cors_credentials(
+                navigation,
+                &request,
+                context,
+                referrerpolicy,
+                crossorigin,
+            )
+            .map_err(|error| HtmlSubresourceIntegrityError::Network(error.to_string()))?
+    };
+
+    // Defense-in-depth post-response eligibility guard before status checks or SRI hashing.
+    let response_local = !matches!(response.url.scheme(), "http" | "https");
+    let response_cross_origin = referrer
+        .source()
+        .is_none_or(|source| Origin::of(source) != Origin::of(&response.url));
+    if is_ineligible_no_cors_sri(
+        !parsed_integrity.is_absent,
+        crossorigin.is_none(),
+        response_local,
+        response_cross_origin,
+    ) {
+        return Err(HtmlSubresourceIntegrityError::CorsRequired);
+    }
 
     if !response.ok() {
         return Err(HtmlSubresourceIntegrityError::HttpStatus(response.status));
@@ -170,9 +225,10 @@ pub fn fetch_html_subresource_with_integrity_reporting(
     integrity_metadata: &str,
 ) -> Result<HtmlSubresourceIntegrityResult, HtmlSubresourceIntegrityError> {
     let effective_target = navigation.effective_url(url);
-    let same_origin = referrer.source().is_some_and(|source| {
-        Origin::of(source) == Origin::of(&effective_target)
-    });
+    ensure_demo_scheme_authority(&effective_target, referrer)?;
+    let same_origin = referrer
+        .source()
+        .is_some_and(|source| Origin::of(source) == Origin::of(&effective_target));
     let mode = if same_origin {
         IntegrityPolicyRequestMode::SameOrigin
     } else if crossorigin.is_some() {

@@ -8,6 +8,7 @@
 
 use crate::net::Url;
 use crate::reporting_delivery::ReportingDeliveryBatch;
+use crate::reporting_endpoints::canonicalize_reporting_url;
 use crate::reporting_scheduler::ReportingDeliveryOutcome;
 
 /// One second before the first retry.
@@ -16,6 +17,8 @@ pub const DEFAULT_REPORTING_RETRY_INITIAL_DELAY_MS: u64 = 1_000;
 pub const DEFAULT_REPORTING_RETRY_MAX_DELAY_MS: u64 = 60_000;
 /// Maximum delivery attempts, including the original attempt.
 pub const DEFAULT_REPORTING_MAX_ATTEMPTS: u32 = 5;
+/// Maximum number of individual report records retained in delayed retries per document.
+pub const MAX_REPORTING_RETRY_REPORTS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReportingRetryPolicy {
@@ -84,6 +87,16 @@ pub enum ReportingRetryDecision {
         batch: ReportingDeliveryBatch,
         attempts: u32,
     },
+    DroppedByCapacity {
+        batch: ReportingDeliveryBatch,
+        attempts: u32,
+        queued_reports: usize,
+        max_reports: usize,
+    },
+    DroppedByNamespaceExhaustion {
+        batch: ReportingDeliveryBatch,
+        attempts: u32,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -108,8 +121,24 @@ impl ReportingRetryQueue {
         self.entries.len()
     }
 
+    /// Number of report records retained across all delayed retry batches.
+    pub fn queued_report_count(&self) -> usize {
+        self.entries.iter().map(|entry| entry.batch.len()).sum()
+    }
+
+    /// Earliest monotonic deadline at which a delayed retry can be dispatched.
+    pub fn next_ready_at_ms(&self) -> Option<u64> {
+        self.entries.iter().map(|entry| entry.ready_at_ms).min()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub fn clear_all(&mut self) -> usize {
+        let dropped = self.queued_report_count();
+        self.entries.clear();
+        dropped
     }
 
     /// Remove delayed retries targeting a concrete endpoint URL.
@@ -118,9 +147,10 @@ impl ReportingRetryQueue {
     /// delivery attempt that observed it. Any older failures for the same URL
     /// must therefore be discarded before they become eligible again.
     pub fn remove_endpoint(&mut self, endpoint_url: &Url) -> usize {
+        let canonical = canonicalize_reporting_url(endpoint_url);
         let before = self.entries.len();
         self.entries
-            .retain(|entry| &entry.batch.endpoint_url != endpoint_url);
+            .retain(|entry| canonicalize_reporting_url(&entry.batch.endpoint_url) != canonical);
         before - self.entries.len()
     }
 
@@ -143,13 +173,7 @@ impl ReportingRetryQueue {
         now_ms: u64,
         age_ms: u64,
     ) -> ReportingRetryDecision {
-        self.schedule_failure_with_age_and_minimum_delay(
-            batch,
-            failed_attempt,
-            now_ms,
-            age_ms,
-            0,
-        )
+        self.schedule_failure_with_age_and_minimum_delay(batch, failed_attempt, now_ms, age_ms, 0)
     }
 
     /// Schedule a failed delivery while honoring a server-requested minimum
@@ -168,6 +192,16 @@ impl ReportingRetryQueue {
             return ReportingRetryDecision::Dropped {
                 batch,
                 attempts: failed_attempt,
+            };
+        }
+
+        let queued_reports = self.queued_report_count();
+        if batch.len() > MAX_REPORTING_RETRY_REPORTS.saturating_sub(queued_reports) {
+            return ReportingRetryDecision::DroppedByCapacity {
+                batch,
+                attempts: failed_attempt,
+                queued_reports,
+                max_reports: MAX_REPORTING_RETRY_REPORTS,
             };
         }
 
@@ -202,10 +236,11 @@ impl ReportingRetryQueue {
         age_ms: u64,
     ) -> Option<ReportingRetryDecision> {
         match outcome {
-            ReportingDeliveryOutcome::Delivered { .. } => None,
-            ReportingDeliveryOutcome::Retryable { batch, .. } => Some(
-                self.schedule_failure_with_age(batch, attempt, now_ms, age_ms),
-            ),
+            ReportingDeliveryOutcome::Delivered { .. }
+            | ReportingDeliveryOutcome::PermanentFailure { .. } => None,
+            ReportingDeliveryOutcome::Retryable { batch, .. } => {
+                Some(self.schedule_failure_with_age(batch, attempt, now_ms, age_ms))
+            }
         }
     }
 
@@ -235,7 +270,9 @@ impl ReportingRetryQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::integrity_policy_reporting::{IntegrityViolationReport, IntegrityViolationReportBody};
+    use crate::integrity_policy_reporting::{
+        IntegrityViolationReport, IntegrityViolationReportBody,
+    };
     use crate::reporting_endpoints::ResolvedIntegrityViolationReport;
 
     fn batch(endpoint: &str) -> ReportingDeliveryBatch {
@@ -294,14 +331,50 @@ mod tests {
 
         let first = queue.drain_ready_up_to(10, 2);
         assert_eq!(first.len(), 2);
-        assert_eq!(first[0].batch.endpoint_url.to_string(), "https://reports.test/a");
-        assert_eq!(first[1].batch.endpoint_url.to_string(), "https://reports.test/b");
+        assert_eq!(
+            first[0].batch.endpoint_url.to_string(),
+            "https://reports.test/a"
+        );
+        assert_eq!(
+            first[1].batch.endpoint_url.to_string(),
+            "https://reports.test/b"
+        );
         assert_eq!(queue.len(), 1);
 
         let second = queue.drain_ready_up_to(10, 2);
         assert_eq!(second.len(), 1);
-        assert_eq!(second[0].batch.endpoint_url.to_string(), "https://reports.test/c");
+        assert_eq!(
+            second[0].batch.endpoint_url.to_string(),
+            "https://reports.test/c"
+        );
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn retry_queue_caps_total_retained_report_records() {
+        let mut queue = ReportingRetryQueue::new(ReportingRetryPolicy::new(10, 10, 4));
+        for _ in 0..MAX_REPORTING_RETRY_REPORTS {
+            assert!(matches!(
+                queue.schedule_failure(batch("https://reports.test/collect"), 1, 0),
+                ReportingRetryDecision::Scheduled(_)
+            ));
+        }
+
+        assert_eq!(queue.queued_report_count(), MAX_REPORTING_RETRY_REPORTS);
+        let overflow = queue.schedule_failure(batch("https://reports.test/overflow"), 1, 0);
+        assert!(matches!(
+            overflow,
+            ReportingRetryDecision::DroppedByCapacity {
+                queued_reports: MAX_REPORTING_RETRY_REPORTS,
+                max_reports: MAX_REPORTING_RETRY_REPORTS,
+                ..
+            }
+        ));
+        assert_eq!(queue.queued_report_count(), MAX_REPORTING_RETRY_REPORTS);
+
+        let drained = queue.drain_ready_up_to(10, 1);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(queue.queued_report_count(), MAX_REPORTING_RETRY_REPORTS - 1);
     }
 
     #[test]
@@ -316,7 +389,10 @@ mod tests {
         assert_eq!(queue.len(), 1);
         let ready = queue.drain_ready(10);
         assert_eq!(ready.len(), 1);
-        assert_eq!(ready[0].batch.endpoint_url.to_string(), "https://reports.test/b");
+        assert_eq!(
+            ready[0].batch.endpoint_url.to_string(),
+            "https://reports.test/b"
+        );
         assert_eq!(queue.remove_endpoint(&endpoint), 0);
     }
 

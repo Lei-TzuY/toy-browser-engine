@@ -1,6 +1,6 @@
 use browser_engine::forms::{
-    implicit_submitter, prepare_submission_with_submitter, submission_skips_validation,
-    SubmissionMethod,
+    allows_implicit_submission, implicit_submitter, prepare_submission_with_submitter,
+    submission_skips_validation, SubmissionMethod,
 };
 use browser_engine::html::parse_html;
 use browser_engine::net::Url;
@@ -19,8 +19,7 @@ fn submitter_overrides_destination_method_and_contributes_its_value() {
     let preview = dom_api::get_element_by_id(&dom, "preview").unwrap();
     let base = Url::parse("http://example.test/editor").unwrap();
 
-    let submission =
-        prepare_submission_with_submitter(&dom, &form, Some(&preview), &base).unwrap();
+    let submission = prepare_submission_with_submitter(&dom, &form, Some(&preview), &base).unwrap();
 
     assert_eq!(submission.method, SubmissionMethod::Get);
     assert_eq!(
@@ -30,7 +29,7 @@ fn submitter_overrides_destination_method_and_contributes_its_value() {
 }
 
 #[test]
-fn implicit_submitter_and_validation_override_are_explicit() {
+fn disabled_first_submit_button_remains_default_and_suppresses_implicit_submission() {
     let dom = parse_html(
         r#"<form id="f">
              <input name="q" required>
@@ -42,6 +41,10 @@ fn implicit_submitter_and_validation_override_are_explicit() {
     let form = dom_api::get_element_by_id(&dom, "f").unwrap();
     let draft = dom_api::get_element_by_id(&dom, "draft").unwrap();
 
-    assert_eq!(implicit_submitter(&dom, &form), Some(draft.clone()));
+    let disabled_default = implicit_submitter(&dom, &form).unwrap();
+    assert!(dom_api::node_at(&dom, &disabled_default)
+        .and_then(|node| node.as_element())
+        .is_some_and(|element| element.is_disabled()));
+    assert!(!allows_implicit_submission(&dom, &form));
     assert!(submission_skips_validation(&dom, &form, Some(&draft)));
 }

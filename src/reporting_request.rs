@@ -4,16 +4,15 @@
 //! one serialized batch into the concrete HTTP request that can be handed to a
 //! transport without going through script Fetch request construction.
 
-use crate::net::{FetchRequest, HeaderMap, Method};
+use crate::net::{FetchRequest, HeaderMap, Method, Origin, Url};
 use crate::reporting_delivery::{ReportingDeliveryBatch, REPORTING_CONTENT_TYPE};
 
 /// Build one Reporting API delivery request.
 ///
 /// The request is intentionally constructed from a fresh header list. Reporting
 /// delivery is browser-generated traffic, so authored page headers, cookies,
-/// Origin, and Referer state are not inherited here. A higher-level scheduler
-/// may add browser-owned transport policy, but must not merge script headers
-/// into this request.
+/// and Referer state are not inherited here. The Origin header is derived from
+/// the committed document URL in the report, not from renderer-controlled data.
 pub fn build_reporting_delivery_request(
     batch: &ReportingDeliveryBatch,
     age_ms: u64,
@@ -22,12 +21,24 @@ pub fn build_reporting_delivery_request(
     let mut headers = HeaderMap::new();
     headers.insert_raw("content-type", REPORTING_CONTENT_TYPE);
 
-    FetchRequest::new(
+    let mut request = FetchRequest::new(
         batch.endpoint_url.clone(),
         Method::Post,
         headers,
         Some(batch.to_json(age_ms, user_agent).into_bytes()),
-    )
+    );
+    if let Some(source_url) = batch
+        .reports
+        .first()
+        .and_then(|resolved| Url::parse(&resolved.report.body.document_url).ok())
+    {
+        let source_origin = Origin::of(&source_url);
+        request
+            .headers
+            .insert_raw("origin", &source_origin.header_value());
+        request.initiator = Some(source_origin);
+    }
+    request
 }
 
 /// Build requests for all delivery batches while preserving batch order.
@@ -50,7 +61,9 @@ pub fn reporting_delivery_succeeded(status: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::integrity_policy_reporting::{IntegrityViolationReport, IntegrityViolationReportBody};
+    use crate::integrity_policy_reporting::{
+        IntegrityViolationReport, IntegrityViolationReportBody,
+    };
     use crate::net::Url;
     use crate::reporting_endpoints::ResolvedIntegrityViolationReport;
 
@@ -88,9 +101,12 @@ mod tests {
             request.headers.get("content-type").as_deref(),
             Some(REPORTING_CONTENT_TYPE)
         );
-        assert_eq!(request.headers.len(), 1);
+        assert_eq!(request.headers.len(), 2);
         assert!(!request.headers.has("cookie"));
-        assert!(!request.headers.has("origin"));
+        assert_eq!(
+            request.headers.get("origin").as_deref(),
+            Some("https://example.test")
+        );
         assert!(!request.headers.has("referer"));
 
         let body = String::from_utf8(request.body.unwrap()).unwrap();

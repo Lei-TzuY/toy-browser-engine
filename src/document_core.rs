@@ -27,7 +27,8 @@ use crate::image::{ImageCache, RasterImage};
 use crate::input::{FocusDirection, Key, KeyEvent};
 use crate::layout::{layout_tree_with, LayoutBox};
 use crate::net::{
-    LoadError, NetworkBackend, OfflineNetwork, Requester, ResourceLoader, SubresourceLoader, Url,
+    LoadError, NetworkBackend, OfflineNetwork, Requester, ResourceLoader, SubresourceLoader,
+    SubresourceRequest, Url,
 };
 use crate::paint::{paint_with_scroll, Canvas};
 use crate::script::interp::{EventInit, EventOutcome, JsValue, PendingAction};
@@ -283,6 +284,19 @@ impl Document {
         storage: Option<crate::script::interp::StorageRef>,
         site: Option<&Url>,
     ) -> Document {
+        Document::from_html_in_site_with_quiet_console(html, url, loader, storage, site, false)
+    }
+
+    /// Build a document while optionally suppressing JavaScript console output.
+    /// Confined Renderer workers reserve stdout exclusively for framed IPC.
+    pub fn from_html_in_site_with_quiet_console(
+        html: &str,
+        url: &Url,
+        loader: &dyn ResourceLoader,
+        storage: Option<crate::script::interp::StorageRef>,
+        site: Option<&Url>,
+        quiet_console: bool,
+    ) -> Document {
         let mut dom = crate::html::parse_html(html);
         let base_url = base_url_of(&dom, url);
         let requester = Requester::new(url, site);
@@ -305,6 +319,7 @@ impl Document {
             &subresources,
             &mut diagnostics,
             storage,
+            quiet_console,
         );
 
         let mut document = Document {
@@ -337,23 +352,38 @@ impl Document {
     pub fn refresh_images(&mut self, loader: &dyn ResourceLoader) {
         let loader = SubresourceLoader::new(loader, &self.requester);
         for source in image_sources(&self.dom) {
-            let Ok(url) = self.base_url.join(&source) else {
+            let Ok(url) = self.base_url.join(&source.src) else {
                 self.diagnostics.push(Diagnostic {
-                    url: source.clone(),
+                    url: source.src.clone(),
                     message: "could not resolve image URL".into(),
                 });
                 continue;
             };
-            if self.images.get(&url).is_some() || self.images.error(&url).is_some() {
+            let request = SubresourceRequest::new(
+                url.clone(),
+                "image",
+                crossorigin_fetch_mode(source.crossorigin.as_deref()),
+                source.integrity.clone(),
+            );
+            if self.images.get_subresource(&request).is_some()
+                || self.images.error_subresource(&request).is_some()
+            {
                 continue;
             }
-            if let Err(message) = self.images.fetch(&url, &loader) {
+            if let Err(message) = self.images.fetch_subresource(&request, &loader) {
                 self.diagnostics.push(Diagnostic {
                     url: url.to_string(),
                     message,
                 });
             }
         }
+    }
+
+    /// Append trusted embedder CSS after document stylesheets.
+    pub fn append_stylesheet_text(&mut self, css: &str) {
+        let parsed = parse_css(css);
+        self.stylesheet.rules.extend(parsed.rules);
+        self.stylesheet.keyframes.extend(parsed.keyframes);
     }
 
     /// Resolve a reference (an `href`, `src`, …) against this document's base.
@@ -365,7 +395,13 @@ impl Document {
     fn image_for(&self, element: &ElementData) -> Option<Rc<RasterImage>> {
         let source = element.get_attr("src")?;
         let url = self.base_url.join(source).ok()?;
-        self.images.get(&url)
+        let request = SubresourceRequest::new(
+            url,
+            "image",
+            crossorigin_fetch_mode(element.get_attr("crossorigin")),
+            element.get_attr("integrity").map(str::to_string),
+        );
+        self.images.get_subresource(&request)
     }
 
     /// Style the DOM for a viewport width and pointer state.
@@ -388,8 +424,14 @@ impl Document {
                 .and_then(|p| dom_api::node_at(&self.dom, &p)),
         };
         let mut styled = style_tree_full(&self.dom, &self.stylesheet, viewport_width, &interaction);
-        self.animations.borrow_mut().update_and_apply(&mut styled, &self.stylesheet, self.runtime.now_ms);
-        self.transitions.borrow_mut().update_and_apply(&mut styled, self.runtime.now_ms);
+        self.animations.borrow_mut().update_and_apply(
+            &mut styled,
+            &self.stylesheet,
+            self.runtime.now_ms,
+        );
+        self.transitions
+            .borrow_mut()
+            .update_and_apply(&mut styled, self.runtime.now_ms);
         styled
     }
 
@@ -426,7 +468,19 @@ impl Document {
 
     /// The DOM path of the node at a point in page coordinates.
     pub fn hit_test(&self, x: f32, y: f32, viewport_width: f32) -> Option<NodePath> {
-        let styled = self.style_tree(viewport_width, &PointerState::default());
+        self.hit_test_with_pointer(x, y, viewport_width, &PointerState::default())
+    }
+
+    /// Hit-test against the current pointer state so :hover/:active layout
+    /// changes are reflected in the Worker-owned page.
+    pub fn hit_test_with_pointer(
+        &self,
+        x: f32,
+        y: f32,
+        viewport_width: f32,
+        pointer: &PointerState,
+    ) -> Option<NodePath> {
+        let styled = self.style_tree(viewport_width, pointer);
         let layout = self.layout(&styled, viewport_width);
         let node = layout.hit_test(x, y)?;
         dom_api::path_of(&self.dom, node)
@@ -593,7 +647,22 @@ impl Document {
         let network_completions = self.deliver_network_completions();
         let requests_sent = self.dispatch_network_requests();
         let timers_run = self.run_due_timers(now_ms);
-        let frames_run = self.run_animation_frames(now_ms);
+
+        // Input tasks, timer deadlines and network completions can happen
+        // between rendering opportunities. Do not let one of those turns run
+        // requestAnimationFrame early. CSS animations/transitions use the same
+        // frame cadence so the Worker can repaint them at a bounded rate.
+        let has_frame_work = self.runtime.scheduler.frame_count() > 0
+            || self.transitions.borrow().has_active()
+            || self.animations.borrow().has_active(now_ms);
+        let next_frame_ms = self.runtime.last_animation_frame_ms + 16.0;
+        let frames_run = if has_frame_work && now_ms >= next_frame_ms {
+            self.runtime.last_animation_frame_ms = now_ms;
+            self.run_animation_frames(now_ms)
+        } else {
+            0
+        };
+
         self.run_microtask_checkpoint();
         LoopReport {
             timers_run,
@@ -745,19 +814,22 @@ impl Document {
 
     /// When this document next needs a turn, in event-loop milliseconds.
     ///
-    /// `Some(0.0)` means "as soon as possible" (a frame is pending); `None`
-    /// means the page is idle and the driver can wait for input.
+    /// Microtasks and pending network work request an immediate turn. Animation
+    /// frames and active visual animations are paced at the next 16 ms frame
+    /// boundary. None means the page is idle and the driver can wait for input.
     pub fn next_wakeup_ms(&self) -> Option<f64> {
         if self.has_pending_microtasks()
-            || self.runtime.scheduler.frame_count() > 0
             // A request needs a turn to be sent, and another to be collected.
             || self.has_pending_network()
         {
             return Some(0.0);
         }
         let js_deadline = self.runtime.scheduler.next_deadline_ms();
-        if self.transitions.borrow().has_active() || self.animations.borrow().has_active(self.runtime.now_ms) {
-            let next_frame = self.runtime.now_ms + 16.0;
+        if self.runtime.scheduler.frame_count() > 0
+            || self.transitions.borrow().has_active()
+            || self.animations.borrow().has_active(self.runtime.now_ms)
+        {
+            let next_frame = self.runtime.last_animation_frame_ms + 16.0;
             Some(match js_deadline {
                 Some(d) => d.min(next_frame),
                 None => next_frame,
@@ -843,6 +915,14 @@ impl Document {
     /// only have one event.
     pub fn key_down(&mut self, event: &KeyEvent) -> PageAction {
         self.key_down_outcome(event).0
+    }
+
+    /// Dispatch a trusted keydown at a captured target without running its
+    /// default action. Browser/Renderer callers use this when validation must
+    /// happen before the default form-submit action.
+    pub fn dispatch_keydown_at(&mut self, target: &[usize], event: &KeyEvent) -> bool {
+        self.dispatch(target, "keydown", key_event_init(event))
+            .default_prevented
     }
 
     /// Like [`Document::key_down`], also reporting whether a `keydown`
@@ -1166,6 +1246,14 @@ impl Document {
         dom_api::node_at(&self.dom, &path)?.as_element()
     }
 
+    /// Whether the focused control can receive an explicit user paste.
+    /// Read-only and disabled controls are excluded; password controls remain
+    /// pasteable, while their contents are never exposed by `copy_selection`.
+    pub fn can_paste(&self) -> bool {
+        self.focused_text_element()
+            .is_some_and(|element| !element.is_disabled() && !element.is_readonly())
+    }
+
     /// Text that Ctrl+C would copy from the focused control: its selection.
     /// `None` without a selection, and always for `type=password`, so a
     /// password can never be copied out of the page.
@@ -1249,7 +1337,11 @@ impl Document {
                 prefix.extend(preedit.chars().take(cursor));
             }
         }
-        let line = if element.tag_name == "textarea" { line } else { 0 };
+        let line = if element.tag_name == "textarea" {
+            line
+        } else {
+            0
+        };
         Some((
             box_info.content_x + crate::text::measure_text(&prefix, font_size),
             box_info.content_y + line as f32 * line_height,
@@ -1306,6 +1398,15 @@ fn base_url_of(dom: &Node, document_url: &Url) -> Url {
         .unwrap_or_else(|| document_url.clone())
 }
 
+/// Translate an HTML CORS settings attribute into the Broker's mode vocabulary.
+fn crossorigin_fetch_mode(crossorigin: Option<&str>) -> &'static str {
+    match crate::cors_settings::parse_cors_settings_attribute(crossorigin) {
+        None => "no-cors",
+        Some(crate::cors_settings::CorsSettingsAttribute::Anonymous) => "cors",
+        Some(crate::cors_settings::CorsSettingsAttribute::UseCredentials) => "cors-credentials",
+    }
+}
+
 /// Author stylesheets in document order, under the UA defaults.
 fn collect_stylesheet(
     dom: &Node,
@@ -1322,7 +1423,11 @@ fn collect_stylesheet(
                 stylesheet.rules.extend(parsed.rules);
                 stylesheet.keyframes.extend(parsed.keyframes);
             }
-            StyleSource::Link(href) => {
+            StyleSource::Link {
+                href,
+                crossorigin,
+                integrity,
+            } => {
                 let Ok(url) = base_url.join(&href) else {
                     diagnostics.push(Diagnostic {
                         url: href.clone(),
@@ -1330,7 +1435,13 @@ fn collect_stylesheet(
                     });
                     continue;
                 };
-                match loader.load(&url) {
+                let request = SubresourceRequest::new(
+                    url.clone(),
+                    "style",
+                    crossorigin_fetch_mode(crossorigin.as_deref()),
+                    integrity,
+                );
+                match loader.load_subresource(&request) {
                     Ok(resource) => {
                         let parsed = parse_css(&resource.text());
                         stylesheet.rules.extend(parsed.rules);
@@ -1349,7 +1460,11 @@ fn collect_stylesheet(
 
 enum StyleSource {
     Inline(String),
-    Link(String),
+    Link {
+        href: String,
+        crossorigin: Option<String>,
+        integrity: Option<String>,
+    },
 }
 
 /// `<style>` blocks and `<link rel=stylesheet>` hrefs, in document order.
@@ -1381,7 +1496,11 @@ fn style_sources(dom: &Node) -> Vec<StyleSource> {
                     // `rel` may list several tokens, e.g. "alternate stylesheet".
                     if rel.split_whitespace().any(|token| token == "stylesheet") {
                         if let Some(href) = element.get_attr("href") {
-                            out.push(StyleSource::Link(href.to_string()));
+                            out.push(StyleSource::Link {
+                                href: href.to_string(),
+                                crossorigin: element.get_attr("crossorigin").map(str::to_string),
+                                integrity: element.get_attr("integrity").map(str::to_string),
+                            });
                         }
                     }
                     return;
@@ -1407,11 +1526,13 @@ fn run_scripts(
     loader: &dyn ResourceLoader,
     diagnostics: &mut Vec<Diagnostic>,
     storage: Option<crate::script::interp::StorageRef>,
+    quiet_console: bool,
 ) -> JsRuntime {
     // Sources are collected before execution: a script may restructure the DOM
     // underneath us, and the document-order list is fixed at parse time.
     let sources = script_sources(dom);
     let mut runtime = JsRuntime::for_document(document_url.clone(), base_url.clone());
+    runtime.set_quiet(quiet_console);
     runtime.referrer_source = Some(document_url.clone());
     runtime.referrer_policy = referrer_policy;
     if let Some(s) = storage {
@@ -1421,7 +1542,11 @@ fn run_scripts(
     for source in sources {
         match source {
             ScriptSource::Inline(code) => runtime.run_script(dom, &code),
-            ScriptSource::External(src) => {
+            ScriptSource::External {
+                src,
+                crossorigin,
+                integrity,
+            } => {
                 let Ok(url) = base_url.join(&src) else {
                     diagnostics.push(Diagnostic {
                         url: src.clone(),
@@ -1429,7 +1554,13 @@ fn run_scripts(
                     });
                     continue;
                 };
-                match loader.load(&url) {
+                let request = SubresourceRequest::new(
+                    url.clone(),
+                    "script",
+                    crossorigin_fetch_mode(crossorigin.as_deref()),
+                    integrity,
+                );
+                match loader.load_subresource(&request) {
                     Ok(resource) => runtime.run_script(dom, &resource.text()),
                     Err(error) => diagnostics.push(Diagnostic {
                         url: url.to_string(),
@@ -1444,7 +1575,11 @@ fn run_scripts(
 
 enum ScriptSource {
     Inline(String),
-    External(String),
+    External {
+        src: String,
+        crossorigin: Option<String>,
+        integrity: Option<String>,
+    },
 }
 
 fn script_sources(dom: &Node) -> Vec<ScriptSource> {
@@ -1457,9 +1592,11 @@ fn script_sources(dom: &Node) -> Vec<ScriptSource> {
             if element.tag_name == "script" {
                 match element.get_attr("src") {
                     // `src` wins: the element's contents are ignored, as in HTML.
-                    Some(src) if !src.trim().is_empty() => {
-                        out.push(ScriptSource::External(src.to_string()))
-                    }
+                    Some(src) if !src.trim().is_empty() => out.push(ScriptSource::External {
+                        src: src.to_string(),
+                        crossorigin: element.get_attr("crossorigin").map(str::to_string),
+                        integrity: element.get_attr("integrity").map(str::to_string),
+                    }),
                     _ => {
                         let code: String = node
                             .children
@@ -1504,18 +1641,29 @@ fn seed_textarea_values(dom: &mut Node) {
     walk(dom);
 }
 
-/// Every `<img src>` value in the tree, in document order.
-fn image_sources(dom: &Node) -> Vec<String> {
+/// One image element's URL and request policy, in document order.
+#[derive(Debug, Clone)]
+struct ImageSource {
+    src: String,
+    crossorigin: Option<String>,
+    integrity: Option<String>,
+}
+
+fn image_sources(dom: &Node) -> Vec<ImageSource> {
     let mut out = Vec::new();
     walk(dom, &mut out);
     return out;
 
-    fn walk(node: &Node, out: &mut Vec<String>) {
+    fn walk(node: &Node, out: &mut Vec<ImageSource>) {
         if let NodeType::Element(element) = &node.node_type {
             if element.tag_name == "img" {
                 if let Some(src) = element.get_attr("src") {
                     if !src.trim().is_empty() {
-                        out.push(src.to_string());
+                        out.push(ImageSource {
+                            src: src.to_string(),
+                            crossorigin: element.get_attr("crossorigin").map(str::to_string),
+                            integrity: element.get_attr("integrity").map(str::to_string),
+                        });
                     }
                 }
             }
@@ -2966,9 +3114,53 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_animation_frame_asks_for_an_immediate_turn() {
-        let document = page(r#"<script>requestAnimationFrame(function () {});</script>"#);
-        assert_eq!(document.next_wakeup_ms(), Some(0.0));
+    fn timers_do_not_run_animation_frames_before_the_next_frame_boundary() {
+        let mut document = page(
+            r#"<script>
+                setTimeout(function () { console.log("timer"); }, 5);
+                requestAnimationFrame(function () { console.log("frame"); });
+            </script>"#,
+        );
+        assert_eq!(document.next_wakeup_ms(), Some(5.0));
+
+        document.run_event_loop(5.0);
+        assert_eq!(logs(&document), "timer");
+        assert_eq!(document.next_wakeup_ms(), Some(16.0));
+
+        document.run_event_loop(15.0);
+        assert_eq!(logs(&document), "timer");
+        assert_eq!(document.next_wakeup_ms(), Some(16.0));
+
+        document.run_event_loop(16.0);
+        assert_eq!(logs(&document), "timer\nframe");
+        assert_eq!(document.next_wakeup_ms(), None);
+    }
+
+    #[test]
+    fn self_rescheduled_animation_frames_wait_for_the_following_frame_boundary() {
+        let mut document = page(
+            r#"<script>
+                let frames = 0;
+                function step() {
+                    frames++;
+                    console.log("frame " + frames);
+                    if (frames < 2) requestAnimationFrame(step);
+                }
+                requestAnimationFrame(step);
+            </script>"#,
+        );
+        assert_eq!(document.next_wakeup_ms(), Some(16.0));
+        document.run_event_loop(16.0);
+        assert_eq!(logs(&document), "frame 1");
+        assert_eq!(document.next_wakeup_ms(), Some(32.0));
+
+        document.run_event_loop(20.0);
+        assert_eq!(logs(&document), "frame 1");
+        assert_eq!(document.next_wakeup_ms(), Some(32.0));
+
+        document.run_event_loop(32.0);
+        assert_eq!(logs(&document), "frame 1\nframe 2");
+        assert_eq!(document.next_wakeup_ms(), None);
     }
 
     #[test]
@@ -4808,7 +5000,14 @@ mod tests {
         tick_at(&mut document, 10.0);
         let output = logs(&document);
         assert!(output.contains("timer from promise"), "{output}");
-        assert!(output.contains("frame from promise"), "{output}");
+        assert!(
+            !output.contains("frame from promise"),
+            "rAF must wait for the next frame boundary: {output}"
+        );
+        assert_eq!(document.next_wakeup_ms(), Some(16.0));
+
+        tick_at(&mut document, 16.0);
+        assert!(logs(&document).contains("frame from promise"));
     }
 
     #[test]
