@@ -15,9 +15,7 @@ use crate::cookie_same_site::SameSiteRequestContext;
 use crate::eventloop::Clock;
 use crate::hsts_network::HstsCacheRef;
 use crate::net::scope::is_mixed_content_origin;
-use crate::net::{
-    FetchError, FetchRequest, FetchResponse, LoadError, Method, Origin, ResourceLoader, Url,
-};
+use crate::net::{FetchError, FetchRequest, FetchResponse, LoadError, Origin, ResourceLoader, Url};
 use crate::redirect_policy::{RedirectError, RedirectPlanner};
 use crate::referrer_policy::RedirectReferrerState;
 
@@ -430,7 +428,7 @@ mod tests {
     use crate::cookie::CookieJar;
     use crate::eventloop::ManualClock;
     use crate::hsts::HstsCache;
-    use crate::net::{HeaderMap, MemoryLoader};
+    use crate::net::{HeaderMap, MemoryLoader, Method};
 
     fn url(input: &str) -> Url {
         Url::parse(input).unwrap()
