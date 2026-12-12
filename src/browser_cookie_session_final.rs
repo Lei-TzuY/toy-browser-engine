@@ -26,8 +26,9 @@ use crate::eventloop::{Clock, RealClock};
 use crate::fetch_cors::{cors_unsafe_request_header_names, is_cors_safelisted_method};
 use crate::fetch_cors_preflight::{
     build_preflight_request, cache_allows as preflight_cache_allows,
-    clear_permissions as clear_preflight_permissions, preflight_cookie_policy,
-    store_permissions as store_preflight_permissions, validate_preflight_response,
+    clear_permissions as clear_preflight_permissions, is_transient_preflight_http_status,
+    preflight_cookie_policy, store_permissions as store_preflight_permissions,
+    validate_preflight_response,
 };
 use crate::fetch_cors_redirect::{
     cors_redirect_policy_registry_for_jar, FetchCorsRedirectPolicy,
@@ -422,6 +423,27 @@ impl ReportingAwareNetwork {
                 completion.result = Err(FetchError::Blocked(
                     "CORS: preflight response destination did not match authorized endpoint".into(),
                 ));
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            }
+
+            if !response.redirected && is_transient_preflight_http_status(response.status) {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.source_origin,
+                    &pending.source_origin,
+                    &pending.authorized_url,
+                );
+                let mut transient = FetchResponse::synthetic(
+                    response.url.clone(),
+                    response.status,
+                    None,
+                    Vec::new(),
+                );
+                if let Some(retry_after) = response.headers.get("retry-after") {
+                    transient.headers.insert_raw("retry-after", &retry_after);
+                }
+                completion.result = Ok(transient);
                 self.reporting_completions.borrow_mut().push(completion);
                 continue;
             }

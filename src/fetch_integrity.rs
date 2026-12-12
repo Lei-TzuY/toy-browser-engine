@@ -51,7 +51,9 @@ impl SriAlgorithm {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SriDigest {
     Valid(Vec<u8>),
-    Invalid,
+    /// Token followed valid unmixed Base64 grammar for a known algorithm, but
+    /// failed exact digest length or Base64 padding/mod-4 decoding.
+    WrongDigestLength,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,18 +178,13 @@ pub(crate) fn decode_sri_base64_digest(value: &str, expected_len: usize) -> Opti
     (out.len() == expected_len).then_some(out)
 }
 
-fn is_valid_unmixed_base64_token(value: &str) -> bool {
+fn is_sri_base64_value_syntax(value: &str) -> bool {
     if value.is_empty() {
         return false;
     }
     let unpadded = value.trim_end_matches('=');
     let padding = value.len().saturating_sub(unpadded.len());
-    if unpadded.is_empty()
-        || padding > 2
-        || unpadded.contains('=')
-        || (padding > 0 && !value.len().is_multiple_of(4))
-        || unpadded.len() % 4 == 1
-    {
+    if unpadded.is_empty() || padding > 2 || unpadded.contains('=') {
         return false;
     }
     let has_standard = unpadded.bytes().any(|b| matches!(b, b'+' | b'/'));
@@ -200,12 +197,35 @@ fn is_valid_unmixed_base64_token(value: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_'))
 }
 
+fn is_valid_unmixed_base64_token(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let unpadded = value.trim_end_matches('=');
+    let padding = value.len().saturating_sub(unpadded.len());
+    if (padding > 0 && !value.len().is_multiple_of(4)) || unpadded.len() % 4 == 1 {
+        return false;
+    }
+    is_sri_base64_value_syntax(value)
+}
+
 /// Canonical SRI metadata tokenizer and parser.
 ///
-/// Per the SRI grammar, hash expressions are separated strictly by HTTP `WSP`
-/// (`' '` or `'\t'`), never `\n`, `\r`, `\x0c`, or `\x0b`. Expression splitting
-/// uses `split_once('-')` so URL-safe Base64 `-` characters inside the digest
-/// are never treated as delimiters.
+/// Per the W3C Subresource Integrity Recommendation (§3.1 ABNF
+/// `WSP = %x20 / %x09`), hash expressions are separated strictly by HTTP
+/// `WSP` (`' '` or `'\t'`), deliberately rejecting `\n`, `\r`, `\x0c`, and
+/// `\x0b` identically across `Integrity-Policy` gating and SRI verification so
+/// no parser differential can arise. Expression splitting uses `split_once('-')`
+/// so URL-safe Base64 `-` characters inside the digest are never treated as
+/// delimiters.
+///
+/// Syntax-invalid digest tokens (such as non-Base64 characters, mixed
+/// standard/URL-safe alphabets, or `>`2 trailing `=` characters) are ignored as
+/// non-expressions when another valid hash expression is present, while still
+/// failing closed (`IntegrityMatch::Malformed` / `PolicyBlocked`) when no
+/// supported expression succeeds. Syntactically valid `base64-value` tokens
+/// whose decoded length mismatches a known algorithm still participate in
+/// strongest-algorithm precedence (`SriDigest::WrongDigestLength`).
 pub(crate) fn parse_integrity_metadata(metadata: &str) -> ParsedIntegrityMetadata {
     let mut parsed = ParsedIntegrityMetadata::default();
     let mut saw_token = false;
@@ -241,10 +261,12 @@ pub(crate) fn parse_integrity_metadata(metadata: &str) -> ParsedIntegrityMetadat
                 }),
                 None => {
                     parsed.has_malformed_token = true;
-                    parsed.supported.push(SriExpression {
-                        algorithm: alg,
-                        digest: SriDigest::Invalid,
-                    });
+                    if is_sri_base64_value_syntax(digest) {
+                        parsed.supported.push(SriExpression {
+                            algorithm: alg,
+                            digest: SriDigest::WrongDigestLength,
+                        });
+                    }
                 }
             }
         } else if is_valid_unmixed_base64_token(digest) {

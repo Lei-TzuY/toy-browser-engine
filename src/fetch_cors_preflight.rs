@@ -394,6 +394,10 @@ pub(crate) fn preflight_cookie_policy() -> CookieRequestPolicy {
     )
 }
 
+pub(crate) fn is_transient_preflight_http_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500..=599)
+}
+
 pub(crate) fn validate_preflight_response(
     source_origin: &str,
     credentialed: bool,
