@@ -40,6 +40,7 @@ struct RedirectPreflight {
     credentialed: bool,
     requested_method: crate::net::Method,
     requested_headers: Vec<String>,
+    reevaluated: bool,
 }
 
 struct RedirectChain {
@@ -304,8 +305,26 @@ impl NetworkBackend for SessionRedirectNetwork {
             };
             chain.current_request.url = response_url.clone();
 
-            if let Some(preflight) = chain.pending_preflight.take() {
+            if let Some(mut preflight) = chain.pending_preflight.take() {
                 let response = completion.result.as_ref().expect("checked above");
+                if response.url.scheme() != preflight.effective_url.scheme()
+                    || Origin::of(&response.url) != Origin::of(&preflight.effective_url)
+                {
+                    if let Some(partition_key) = Self::preflight_partition_key(&chain) {
+                        clear_preflight_permissions(
+                            &self.cookie_jar,
+                            &partition_key,
+                            &preflight.serialized_origin,
+                            &preflight.actual_request.url,
+                        );
+                    }
+                    completion.result = Err(FetchError::Blocked(
+                        "CORS: redirect preflight destination did not match authorized target"
+                            .into(),
+                    ));
+                    visible.push(completion);
+                    continue;
+                }
                 if let Err(error) = validate_preflight_response(
                     &preflight.serialized_origin,
                     preflight.credentialed,
@@ -323,6 +342,49 @@ impl NetworkBackend for SessionRedirectNetwork {
                     }
                     completion.result = Err(error);
                     visible.push(completion);
+                    continue;
+                }
+
+                let current_effective = self.effective_url(&preflight.actual_request);
+                if current_effective != preflight.effective_url {
+                    if let Some(partition_key) = Self::preflight_partition_key(&chain) {
+                        clear_preflight_permissions(
+                            &self.cookie_jar,
+                            &partition_key,
+                            &preflight.serialized_origin,
+                            &preflight.actual_request.url,
+                        );
+                    }
+                    let mixed = chain.request_policy.as_ref().is_some_and(|policy| {
+                        is_mixed_content(&policy.source_url, &current_effective)
+                    });
+                    if preflight.reevaluated || mixed {
+                        completion.result = Err(FetchError::Blocked(
+                            "CORS: redirect effective destination changed during preflight".into(),
+                        ));
+                        visible.push(completion);
+                        continue;
+                    }
+                    preflight.actual_request.url = current_effective.clone();
+                    preflight.effective_url = current_effective.clone();
+                    preflight.reevaluated = true;
+                    let mut preflight_request = build_preflight_request(
+                        current_effective.clone(),
+                        &preflight.serialized_origin,
+                        preflight.requested_method,
+                        &preflight.requested_headers,
+                    );
+                    Self::prepare_referrer_for_effective_target(
+                        &chain.referrer,
+                        &mut preflight_request,
+                        &current_effective,
+                    );
+                    self.cookie_policies.set(id, preflight_cookie_policy());
+                    chain.current_preflight_target = Some(current_effective);
+                    chain.current_request = preflight_request.clone();
+                    chain.pending_preflight = Some(preflight);
+                    self.chains.borrow_mut().insert(id, chain);
+                    self.inner.start(id, preflight_request);
                     continue;
                 }
 
@@ -592,6 +654,7 @@ impl NetworkBackend for SessionRedirectNetwork {
                                 credentialed,
                                 requested_method,
                                 requested_headers,
+                                reevaluated: false,
                             });
                             chain.current_request = preflight_request.clone();
                             self.chains.borrow_mut().insert(id, chain);

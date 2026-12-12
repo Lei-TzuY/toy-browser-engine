@@ -43,7 +43,7 @@ use crate::integrity_policy_headers::IntegrityPolicyContainer;
 use crate::navigation_network::NavigationNetwork;
 use crate::net::{
     DefaultNetwork, FetchCompletion, FetchError, FetchId, FetchRequest, FetchResponse, HeaderMap,
-    LoadError, Method, NetworkBackend, ResourceLoader, Url,
+    LoadError, Method, NetworkBackend, Origin, ResourceLoader, Url,
 };
 use crate::referrer_policy::RedirectReferrerState;
 use crate::reporting_coordinator::ReportingCoordinator;
@@ -61,6 +61,7 @@ use crate::validation;
 /// before giving the loop another go.
 const NETWORK_WAIT: Duration = Duration::from_millis(250);
 const REPORTING_USER_AGENT: &str = "toy-browser/1.0";
+const MAX_REPORTING_PREFLIGHT_REEVALUATIONS: u8 = 2;
 /// Keep report delivery from previous documents bounded across the whole session.
 pub const MAX_RETIRED_REPORTING_COORDINATORS: usize = 4;
 
@@ -109,14 +110,25 @@ impl CommittedDocumentPolicies {
 /// A CORS preflight that must complete before a browser-owned report POST.
 struct ReportingPreflight {
     actual_request: FetchRequest,
+    authorized_url: Url,
     source_url: Url,
     source_origin: String,
     requested_method: Method,
     requested_headers: Vec<String>,
+    reevaluations_remaining: u8,
 }
 
 /// Routes browser-owned Reporting API completions away from the page Fetch
 /// registry, and performs the CORS preflight for direct browser-owned POSTs.
+///
+/// **Effective-Destination Atomicity Invariant:** Every Reporting API request
+/// passes through [`ReportingAwareNetwork::dispatch_reporting_request`] so one
+/// HSTS resolution feeds mixed-content checks, CORS classification, preflight
+/// `OPTIONS`, and the actual `POST` destination. When an `OPTIONS` preflight
+/// completes in [`ReportingAwareNetwork::poll_inner`], HSTS is re-evaluated;
+/// if the effective destination changed while `OPTIONS` was in flight, the
+/// stale preflight grant is cleared and authorization restarts from scratch
+/// before any actual `POST` is dispatched.
 struct ReportingAwareNetwork {
     inner: Rc<dyn NetworkBackend>,
     cookie_jar: CookieJarRef,
@@ -127,6 +139,7 @@ struct ReportingAwareNetwork {
     redirect_policy_registry: Option<FetchRedirectPolicyRegistry>,
     pending_preflights: RefCell<HashMap<FetchId, ReportingPreflight>>,
     approved_preflights: RefCell<HashMap<FetchId, (String, Url)>>,
+    expected_reporting_targets: RefCell<HashMap<FetchId, Url>>,
     reporting_completions: RefCell<Vec<FetchCompletion>>,
     page_completions: RefCell<Vec<FetchCompletion>>,
 }
@@ -151,6 +164,7 @@ impl ReportingAwareNetwork {
             redirect_policy_registry,
             pending_preflights: RefCell::new(HashMap::new()),
             approved_preflights: RefCell::new(HashMap::new()),
+            expected_reporting_targets: RefCell::new(HashMap::new()),
             reporting_completions: RefCell::new(Vec::new()),
             page_completions: RefCell::new(Vec::new()),
         }
@@ -160,6 +174,118 @@ impl ReportingAwareNetwork {
         self.hsts_cache
             .borrow_mut()
             .upgrade_url_purging(url, now_ms)
+    }
+
+    fn destinations_match(expected: &Url, actual: &Url) -> bool {
+        actual.scheme() == expected.scheme() && Origin::of(actual) == Origin::of(expected)
+    }
+
+    fn dispatch_reporting_request(
+        &self,
+        id: FetchId,
+        mut request: FetchRequest,
+        reevaluations_remaining: u8,
+    ) {
+        let Some(source_origin) = request.initiator.clone() else {
+            self.blocked_completion(id, "Reporting API request has no committed document origin");
+            return;
+        };
+        let source_origin_value = source_origin.header_value();
+        let Ok(source_url) = Url::parse(&source_origin_value) else {
+            self.blocked_completion(id, "Reporting API request has an opaque document origin");
+            return;
+        };
+
+        let now_ms = self.clock.now_ms().max(0.0) as u64;
+        // Apply HSTS before evaluating mixed-content, cross-origin, and CORS
+        // preflight requirements so the authorized destination is atomic.
+        let effective_url = self.effective_reporting_url(&request.url, now_ms);
+        if crate::net::scope::is_mixed_content(&source_url, &effective_url) {
+            self.blocked_completion(
+                id,
+                &format!("mixed content: HTTPS document cannot fetch insecure {effective_url}"),
+            );
+            return;
+        }
+        request.url = effective_url.clone();
+
+        let cross_origin = !source_origin.can_fetch(&request.url);
+        let requested_headers = cors_unsafe_request_header_names(&request.headers);
+        let needs_preflight = cross_origin
+            && (!is_cors_safelisted_method(request.method) || !requested_headers.is_empty());
+        let mut preflight_cache_hit = false;
+
+        if needs_preflight {
+            let partition_key = source_origin_value.clone();
+            let cached = preflight_cache_allows(
+                &self.cookie_jar,
+                &partition_key,
+                now_ms,
+                &source_origin_value,
+                &effective_url,
+                false,
+                request.method,
+                &requested_headers,
+            );
+            if cached {
+                preflight_cache_hit = true;
+            } else {
+                if !self.configure_request_policy(id, &source_url, Method::Options, true) {
+                    self.blocked_completion(
+                        id,
+                        "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy",
+                    );
+                    return;
+                }
+                let requested_method = request.method;
+                let mut preflight_request = build_preflight_request(
+                    effective_url.clone(),
+                    &source_origin_value,
+                    requested_method,
+                    &requested_headers,
+                );
+                preflight_request.initiator = Some(source_origin);
+                self.pending_preflights.borrow_mut().insert(
+                    id,
+                    ReportingPreflight {
+                        actual_request: request,
+                        authorized_url: effective_url,
+                        source_url,
+                        source_origin: source_origin_value,
+                        requested_method,
+                        requested_headers,
+                        reevaluations_remaining,
+                    },
+                );
+                self.inner.start(id, preflight_request);
+                return;
+            }
+        }
+
+        if !self.configure_request_policy(id, &source_url, request.method, false) {
+            if preflight_cache_hit {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &source_origin_value,
+                    &source_origin_value,
+                    &effective_url,
+                );
+            }
+            self.blocked_completion(
+                id,
+                "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy",
+            );
+            return;
+        }
+        if preflight_cache_hit {
+            self.approved_preflights
+                .borrow_mut()
+                .insert(id, (source_origin_value, effective_url.clone()));
+        }
+        self.expected_reporting_targets
+            .borrow_mut()
+            .insert(id, effective_url);
+        self.inner.start(id, request);
     }
 
     fn configure_request_policy(
@@ -221,10 +347,28 @@ impl ReportingAwareNetwork {
             }
 
             let pending = self.pending_preflights.borrow_mut().remove(&completion.id);
-            let Some(pending) = pending else {
-                if let Some((source_origin, target_url)) =
-                    self.approved_preflights.borrow_mut().remove(&completion.id)
-                {
+            let Some(mut pending) = pending else {
+                let approved = self.approved_preflights.borrow_mut().remove(&completion.id);
+                let expected_target = self
+                    .expected_reporting_targets
+                    .borrow_mut()
+                    .remove(&completion.id);
+                if let (Some(expected_url), Ok(response)) = (expected_target, &completion.result) {
+                    if !Self::destinations_match(&expected_url, &response.url) {
+                        if let Some((source_origin, target_url)) = approved {
+                            clear_preflight_permissions(
+                                &self.cookie_jar,
+                                &source_origin,
+                                &source_origin,
+                                &target_url,
+                            );
+                        }
+                        completion.result = Err(FetchError::Blocked(
+                            "CORS: reporting response destination changed after authorization"
+                                .into(),
+                        ));
+                    }
+                } else if let Some((source_origin, target_url)) = approved {
                     if completion.result.is_err() {
                         clear_preflight_permissions(
                             &self.cookie_jar,
@@ -245,13 +389,27 @@ impl ReportingAwareNetwork {
                         &self.cookie_jar,
                         &pending.source_origin,
                         &pending.source_origin,
-                        &pending.actual_request.url,
+                        &pending.authorized_url,
                     );
                     completion.result = Err(error);
                     self.reporting_completions.borrow_mut().push(completion);
                     continue;
                 }
             };
+
+            if !Self::destinations_match(&pending.authorized_url, &response.url) {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.source_origin,
+                    &pending.source_origin,
+                    &pending.authorized_url,
+                );
+                completion.result = Err(FetchError::Blocked(
+                    "CORS: preflight response destination did not match authorized endpoint".into(),
+                ));
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            }
 
             if let Err(error) = validate_preflight_response(
                 &pending.source_origin,
@@ -264,19 +422,46 @@ impl ReportingAwareNetwork {
                     &self.cookie_jar,
                     &pending.source_origin,
                     &pending.source_origin,
-                    &pending.actual_request.url,
+                    &pending.authorized_url,
                 );
                 completion.result = Err(error);
                 self.reporting_completions.borrow_mut().push(completion);
                 continue;
             }
 
+            let now_ms = self.clock.now_ms().max(0.0) as u64;
+            let current_effective =
+                self.effective_reporting_url(&pending.actual_request.url, now_ms);
+            if current_effective != pending.authorized_url {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.source_origin,
+                    &pending.source_origin,
+                    &pending.authorized_url,
+                );
+                if pending.reevaluations_remaining == 0 {
+                    completion.result = Err(FetchError::Blocked(
+                        "CORS: reporting effective destination changed repeatedly during preflight"
+                            .into(),
+                    ));
+                    self.reporting_completions.borrow_mut().push(completion);
+                } else {
+                    pending.actual_request.url = current_effective;
+                    self.dispatch_reporting_request(
+                        completion.id,
+                        pending.actual_request,
+                        pending.reevaluations_remaining - 1,
+                    );
+                }
+                continue;
+            }
+
             store_preflight_permissions(
                 &self.cookie_jar,
                 &pending.source_origin,
-                self.clock.now_ms().max(0.0) as u64,
+                now_ms,
                 &pending.source_origin,
-                &pending.actual_request.url,
+                &pending.authorized_url,
                 false,
                 &response,
             );
@@ -291,7 +476,7 @@ impl ReportingAwareNetwork {
                     &self.cookie_jar,
                     &pending.source_origin,
                     &pending.source_origin,
-                    &pending.actual_request.url,
+                    &pending.authorized_url,
                 );
                 completion.result = Err(FetchError::Blocked(
                     "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy"
@@ -300,118 +485,27 @@ impl ReportingAwareNetwork {
                 self.reporting_completions.borrow_mut().push(completion);
                 continue;
             }
+            pending.actual_request.url = pending.authorized_url.clone();
             self.approved_preflights.borrow_mut().insert(
                 completion.id,
-                (pending.source_origin, pending.actual_request.url.clone()),
+                (pending.source_origin, pending.authorized_url.clone()),
             );
+            self.expected_reporting_targets
+                .borrow_mut()
+                .insert(completion.id, pending.authorized_url);
             self.inner.start(completion.id, pending.actual_request);
         }
     }
 }
 
 impl NetworkBackend for ReportingAwareNetwork {
-    fn start(&self, id: FetchId, mut request: FetchRequest) {
+    fn start(&self, id: FetchId, request: FetchRequest) {
         if !is_reporting_fetch_id(id) {
             self.inner.start(id, request);
             return;
         }
 
-        let Some(source_origin) = request.initiator.clone() else {
-            self.blocked_completion(id, "Reporting API request has no committed document origin");
-            return;
-        };
-        let source_origin_value = source_origin.header_value();
-        let Ok(source_url) = Url::parse(&source_origin_value) else {
-            self.blocked_completion(id, "Reporting API request has an opaque document origin");
-            return;
-        };
-
-        let now_ms = self.clock.now_ms().max(0.0) as u64;
-        // Apply HSTS before evaluating cross-origin / preflight requirements so
-        // an http://localhost endpoint upgraded to https://localhost cannot
-        // bypass CORS preflight across the scheme boundary.
-        let effective_url = self.effective_reporting_url(&request.url, now_ms);
-        if crate::net::scope::is_mixed_content(&source_url, &effective_url) {
-            self.blocked_completion(
-                id,
-                &format!("mixed content: HTTPS document cannot fetch insecure {effective_url}"),
-            );
-            return;
-        }
-        request.url = effective_url;
-
-        let cross_origin = !source_origin.can_fetch(&request.url);
-        let requested_headers = cors_unsafe_request_header_names(&request.headers);
-        let needs_preflight = cross_origin
-            && (!is_cors_safelisted_method(request.method) || !requested_headers.is_empty());
-        let mut preflight_cache_hit = false;
-
-        if needs_preflight {
-            let partition_key = source_origin_value.clone();
-            let cached = preflight_cache_allows(
-                &self.cookie_jar,
-                &partition_key,
-                now_ms,
-                &source_origin_value,
-                &request.url,
-                false,
-                request.method,
-                &requested_headers,
-            );
-            if cached {
-                preflight_cache_hit = true;
-            } else {
-                if !self.configure_request_policy(id, &source_url, Method::Options, true) {
-                    self.blocked_completion(
-                        id,
-                        "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy",
-                    );
-                    return;
-                }
-                let requested_method = request.method;
-                let mut preflight_request = build_preflight_request(
-                    request.url.clone(),
-                    &source_origin_value,
-                    requested_method,
-                    &requested_headers,
-                );
-                preflight_request.initiator = Some(source_origin);
-                self.pending_preflights.borrow_mut().insert(
-                    id,
-                    ReportingPreflight {
-                        actual_request: request,
-                        source_url,
-                        source_origin: source_origin_value,
-                        requested_method,
-                        requested_headers,
-                    },
-                );
-                self.inner.start(id, preflight_request);
-                return;
-            }
-        }
-
-        if !self.configure_request_policy(id, &source_url, request.method, false) {
-            if preflight_cache_hit {
-                clear_preflight_permissions(
-                    &self.cookie_jar,
-                    &source_origin_value,
-                    &source_origin_value,
-                    &request.url,
-                );
-            }
-            self.blocked_completion(
-                id,
-                "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy",
-            );
-            return;
-        }
-        if preflight_cache_hit {
-            self.approved_preflights
-                .borrow_mut()
-                .insert(id, (source_origin_value, request.url.clone()));
-        }
-        self.inner.start(id, request);
+        self.dispatch_reporting_request(id, request, MAX_REPORTING_PREFLIGHT_REEVALUATIONS);
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
@@ -422,6 +516,7 @@ impl NetworkBackend for ReportingAwareNetwork {
     fn cancel(&self, id: FetchId) {
         self.pending_preflights.borrow_mut().remove(&id);
         self.approved_preflights.borrow_mut().remove(&id);
+        self.expected_reporting_targets.borrow_mut().remove(&id);
         self.reporting_completions
             .borrow_mut()
             .retain(|completion| completion.id != id);
