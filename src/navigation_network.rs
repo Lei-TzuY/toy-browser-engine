@@ -15,7 +15,9 @@ use crate::cookie_same_site::SameSiteRequestContext;
 use crate::eventloop::Clock;
 use crate::hsts_network::HstsCacheRef;
 use crate::net::scope::is_mixed_content_origin;
-use crate::net::{FetchError, FetchRequest, FetchResponse, LoadError, Method, ResourceLoader, Url};
+use crate::net::{
+    FetchError, FetchRequest, FetchResponse, LoadError, Method, Origin, ResourceLoader, Url,
+};
 use crate::redirect_policy::{RedirectError, RedirectPlanner};
 use crate::referrer_policy::RedirectReferrerState;
 
@@ -201,7 +203,29 @@ impl NavigationNetwork {
         &self,
         request: &FetchRequest,
         context: SameSiteRequestContext,
+        referrer: Option<RedirectReferrerState>,
+    ) -> Result<FetchResponse, FetchError> {
+        self.fetch_with_referrer_checked(request, context, referrer, None)
+    }
+
+    /// Perform a synchronous subresource request that must stay strictly within
+    /// `required_origin` across HSTS resolution and all HTTP redirect hops.
+    pub(crate) fn fetch_with_referrer_same_origin_only(
+        &self,
+        request: &FetchRequest,
+        context: SameSiteRequestContext,
+        referrer: Option<RedirectReferrerState>,
+        required_origin: &Origin,
+    ) -> Result<FetchResponse, FetchError> {
+        self.fetch_with_referrer_checked(request, context, referrer, Some(required_origin))
+    }
+
+    fn fetch_with_referrer_checked(
+        &self,
+        request: &FetchRequest,
+        context: SameSiteRequestContext,
         mut referrer: Option<RedirectReferrerState>,
+        required_origin: Option<&Origin>,
     ) -> Result<FetchResponse, FetchError> {
         let mut planner = RedirectPlanner::default();
         let mut current = request.clone();
@@ -216,6 +240,13 @@ impl NavigationNetwork {
 
         loop {
             let mut effective = self.prepare_request(&current, hop_context);
+            if let Some(required) = required_origin {
+                if Origin::of(&effective.url) != *required {
+                    return Err(FetchError::Blocked(
+                        "cross-origin redirect denied for no-cors SRI".into(),
+                    ));
+                }
+            }
             if initiator
                 .as_ref()
                 .is_some_and(|source| is_mixed_content_origin(source, &effective.url))

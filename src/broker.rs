@@ -43,7 +43,7 @@ use crate::reporting_coordinator::ReportingCoordinator;
 use crate::sandbox::{ConfinedChild, ConfinementConfig, ConfinementReport};
 use crate::subresource_cors::validate_subresource_cors_response_with_origin;
 use crate::subresource_integrity_policy::{
-    enforce_subresource_integrity, evaluate_subresource_integrity_policy,
+    enforce_subresource_integrity, evaluate_subresource_integrity_policy, is_ineligible_no_cors_sri,
 };
 
 /// Render result validated by the Broker from an isolated Renderer worker.
@@ -397,11 +397,12 @@ impl BrokerResourceMediator {
             // Reject cross-origin no-CORS requests carrying integrity metadata
             // before network dispatch (and on every redirect hop) so callers
             // cannot use SRI as an authenticated opaque-response hash oracle.
-            if !parsed_integrity.is_absent
-                && crossorigin_attr.is_none()
-                && (tainted_origin || target_origin != ctx.committed_origin)
-                && !matches!(effective_url.scheme(), "file" | "demo")
-            {
+            if is_ineligible_no_cors_sri(
+                !parsed_integrity.is_absent,
+                crossorigin_attr.is_none(),
+                matches!(effective_url.scheme(), "file" | "demo"),
+                tainted_origin || target_origin != ctx.committed_origin,
+            ) {
                 return BrokerToRenderer::SubresourceDenied {
                     request_id: *request_id,
                     reason:
@@ -627,11 +628,12 @@ impl BrokerResourceMediator {
 
         // 6. Verify SRI bytes after the request-time Integrity-Policy gate.
         // Defense-in-depth: never hash an opaque cross-origin no-CORS response.
-        if !parsed_integrity.is_absent
-            && crossorigin_attr.is_none()
-            && (tainted_origin || target_origin != ctx.committed_origin)
-            && !sri_is_local
-        {
+        if is_ineligible_no_cors_sri(
+            !parsed_integrity.is_absent,
+            crossorigin_attr.is_none(),
+            sri_is_local,
+            tainted_origin || target_origin != ctx.committed_origin,
+        ) {
             return BrokerToRenderer::SubresourceDenied {
                 request_id: *request_id,
                 reason: "cross-origin no-cors subresource with integrity metadata requires CORS"

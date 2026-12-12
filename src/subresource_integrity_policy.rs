@@ -30,6 +30,18 @@ pub struct SubresourceIntegrityResult {
     pub report_only_violation: bool,
 }
 
+/// Return whether a subresource carrying non-absent SRI metadata is ineligible
+/// for integrity validation because it is a non-local `no-cors` cross-origin or
+/// redirect-tainted request/response.
+pub(crate) fn is_ineligible_no_cors_sri(
+    has_integrity_metadata: bool,
+    is_no_cors: bool,
+    is_local: bool,
+    cross_origin_or_tainted: bool,
+) -> bool {
+    has_integrity_metadata && is_no_cors && !is_local && cross_origin_or_tainted
+}
+
 /// Evaluate an element subresource against the committed document
 /// `Integrity-Policy` and, when applicable, verify its response bytes using SRI.
 ///
