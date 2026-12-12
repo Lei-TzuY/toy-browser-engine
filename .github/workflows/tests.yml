@@ -42,23 +42,84 @@ jobs:
       - name: Check formatting of Rust files changed by this event
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
         shell: bash
         run: |
-          base_sha="$BASE_SHA"
-          if [[ "$base_sha" =~ ^0+$ ]]; then
-            base_sha="$(git rev-parse HEAD^)"
+          set -euo pipefail
+          base_sha="${BASE_SHA:-}"
+          default_branch="${DEFAULT_BRANCH:-main}"
+          resolved_base=""
+          fallback_full=0
+
+          if [[ -n "$base_sha" && ! "$base_sha" =~ ^0+$ ]]; then
+            if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$base_sha" 2>/dev/null || true
+            fi
+            if git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
+              resolved_base="$base_sha"
+            fi
           fi
-          if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "$base_sha"
+
+          if [[ -z "$resolved_base" && -n "$default_branch" ]]; then
+            git fetch --no-tags --depth=1 origin "+refs/heads/${default_branch}:refs/remotes/origin/${default_branch}" 2>/dev/null || true
+            if git rev-parse --verify "refs/remotes/origin/${default_branch}^{commit}" >/dev/null 2>&1; then
+              resolved_base="$(git merge-base "refs/remotes/origin/${default_branch}" "$GITHUB_SHA" 2>/dev/null || true)"
+              if [[ -z "$resolved_base" && "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" == "true" ]]; then
+                git fetch --no-tags --unshallow origin 2>/dev/null || true
+                git fetch --no-tags origin "+refs/heads/${default_branch}:refs/remotes/origin/${default_branch}" 2>/dev/null || true
+                resolved_base="$(git merge-base "refs/remotes/origin/${default_branch}" "$GITHUB_SHA" 2>/dev/null || true)"
+              fi
+            fi
           fi
-          git cat-file -e "${base_sha}^{commit}"
-          mapfile -t rust_files < <(git diff --name-only "$base_sha" "$GITHUB_SHA" -- '*.rs')
-          if (( ${#rust_files[@]} == 0 )); then
-            echo "No Rust files changed; formatting audit skipped."
+
+          if [[ -z "$resolved_base" ]]; then
+            if [[ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" == "true" ]]; then
+              git fetch --no-tags --depth=2 origin "$GITHUB_SHA" 2>/dev/null || true
+            fi
+            if git rev-parse --verify "${GITHUB_SHA}^1^{commit}" >/dev/null 2>&1; then
+              resolved_base="$(git rev-parse "${GITHUB_SHA}^1")"
+            fi
+          fi
+
+          rust_files=()
+          if [[ -n "$resolved_base" && "$resolved_base" != "$GITHUB_SHA" ]]; then
+            echo "Formatting diff base: ${resolved_base}..${GITHUB_SHA}"
+            if raw_diff="$(git diff --name-only --diff-filter=ACMR "$resolved_base" "$GITHUB_SHA" -- '*.rs')"; then
+              while IFS= read -r path; do
+                [[ -n "$path" ]] && rust_files+=("$path")
+              done <<< "$raw_diff"
+            else
+              echo "::warning::git diff failed for ${resolved_base}..${GITHUB_SHA}; falling back to conservative Rust formatting check"
+              fallback_full=1
+            fi
+          else
+            echo "::warning::Unable to establish a reliable diff base (BASE_SHA=${base_sha}); falling back to conservative Rust formatting check"
+            fallback_full=1
+          fi
+
+          if (( fallback_full == 1 )); then
+            while IFS= read -r path; do
+              [[ -n "$path" ]] && rust_files+=("$path")
+            done < <(git ls-files -- 'src/*.rs' 'src/**/*.rs' 'tests/*.rs' 'tests/**/*.rs')
+          fi
+
+          existing_files=()
+          for f in "${rust_files[@]}"; do
+            if [[ -f "$f" ]]; then
+              existing_files+=("$f")
+            fi
+          done
+
+          if (( ${#existing_files[@]} == 0 )); then
+            echo "No existing Rust files changed; formatting audit complete."
             exit 0
           fi
-          printf 'Formatting audit: %s\\n' "${rust_files[@]}"
-          rustfmt --edition 2021 --check --config skip_children=true "${rust_files[@]}"
+
+          printf 'Formatting audit (%d files):
+' "${#existing_files[@]}"
+          printf '  %s
+' "${existing_files[@]}"
+          rustfmt --edition 2021 --check --config skip_children=true "${existing_files[@]}"
       - name: Run Clippy baseline audit (report warnings without gating legacy debt)
         run: cargo clippy --locked --all-targets --message-format=short
 
