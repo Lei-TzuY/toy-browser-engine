@@ -3,7 +3,7 @@
 // ============================================================
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -12,7 +12,9 @@ use crate::cookie::CookieJar;
 use crate::cookie_same_site::SameSiteRequestContext;
 use crate::eventloop::Clock;
 use crate::net::fetch::Method;
-use crate::net::{FetchCompletion, FetchId, FetchRequest, FetchResponse, NetworkBackend};
+use crate::net::{
+    FetchCompletion, FetchError, FetchId, FetchRequest, FetchResponse, NetworkBackend,
+};
 
 /// Shared cookie storage for one browser session.
 pub type CookieJarRef = Rc<RefCell<CookieJar>>;
@@ -85,11 +87,7 @@ impl CookiePolicyRegistry {
 
     /// Attach browser-owned cookie policy to an id before `NetworkBackend::start`.
     /// Re-registering an id replaces its previous pending policy.
-    pub fn set(
-        &self,
-        id: FetchId,
-        policy: CookieRequestPolicy,
-    ) -> Option<CookieRequestPolicy> {
+    pub fn set(&self, id: FetchId, policy: CookieRequestPolicy) -> Option<CookieRequestPolicy> {
         self.policies.borrow_mut().insert(id, policy)
     }
 
@@ -209,6 +207,7 @@ pub struct CookieNetwork {
     jar: CookieJarRef,
     clock: Rc<dyn Clock>,
     request_policies: CookiePolicyRegistry,
+    active_ids: RefCell<HashSet<FetchId>>,
 }
 
 impl CookieNetwork {
@@ -217,12 +216,7 @@ impl CookieNetwork {
         jar: CookieJarRef,
         clock: Rc<dyn Clock>,
     ) -> CookieNetwork {
-        CookieNetwork::with_policy_registry(
-            inner,
-            jar,
-            clock,
-            CookiePolicyRegistry::new(),
-        )
+        CookieNetwork::with_policy_registry(inner, jar, clock, CookiePolicyRegistry::new())
     }
 
     /// Build a decorator around an existing registry. This is useful to a
@@ -240,6 +234,7 @@ impl CookieNetwork {
             jar,
             clock,
             request_policies,
+            active_ids: RefCell::new(HashSet::new()),
         }
     }
 
@@ -313,11 +308,7 @@ impl CookieNetwork {
         request
     }
 
-    fn absorb_response(
-        &self,
-        response: &mut FetchResponse,
-        credentials: CookieCredentials,
-    ) {
+    fn absorb_response(&self, response: &mut FetchResponse, credentials: CookieCredentials) {
         if matches!(response.url.scheme(), "http" | "https")
             && credentials == CookieCredentials::Include
         {
@@ -351,12 +342,35 @@ impl Drop for CookieNetwork {
 }
 
 impl NetworkBackend for CookieNetwork {
-    fn start(&self, id: FetchId, request: FetchRequest) {
-        self.inner.start(id, self.prepare_request(id, request));
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
+        let admission = {
+            let active = self.active_ids.borrow();
+            crate::net::check_backend_admission(
+                id,
+                active.contains(&id),
+                active.len(),
+                crate::net::fetch::MAX_BACKEND_ADMISSIONS,
+            )
+        };
+        if let Err(error) = admission {
+            if !matches!(error, FetchError::DuplicateRequestId(_)) {
+                self.request_policies.remove(id);
+            }
+            return Err(error);
+        }
+        if let Err(error) = self.inner.start(id, self.prepare_request(id, request)) {
+            if !matches!(error, FetchError::DuplicateRequestId(_)) {
+                self.request_policies.remove(id);
+            }
+            return Err(error);
+        }
+        self.active_ids.borrow_mut().insert(id);
+        Ok(())
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
         let mut completions = self.inner.poll();
+        completions.retain(|completion| self.active_ids.borrow_mut().remove(&completion.id));
         for completion in &mut completions {
             let policy = self.request_policies.remove(completion.id);
             let credentials = policy
@@ -371,11 +385,13 @@ impl NetworkBackend for CookieNetwork {
 
     fn cancel(&self, id: FetchId) {
         self.request_policies.remove(id);
-        self.inner.cancel(id);
+        if self.active_ids.borrow_mut().remove(&id) {
+            self.inner.cancel(id);
+        }
     }
 
     fn is_busy(&self) -> bool {
-        self.inner.is_busy()
+        !self.active_ids.borrow().is_empty() || self.inner.is_busy()
     }
 
     fn wait(&self, timeout: Duration) -> bool {

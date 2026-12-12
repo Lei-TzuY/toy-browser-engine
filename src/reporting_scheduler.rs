@@ -62,6 +62,7 @@ fn is_terminal_fetch_error(error: &FetchError) -> bool {
             | FetchError::UnsupportedScheme(_)
             | FetchError::UnsupportedMethod(_)
             | FetchError::BadRequest(_)
+            | FetchError::DuplicateRequestId(_)
             | FetchError::TooManyRedirects(_)
             | FetchError::Aborted
     )
@@ -78,6 +79,7 @@ pub struct ReportingDeliveryScheduler {
     id_end_exclusive: FetchId,
     pending: Vec<(FetchId, ReportingDeliveryBatch)>,
     outbox: Vec<(FetchId, FetchRequest)>,
+    admission_failures: Vec<FetchCompletion>,
     limit: usize,
 }
 
@@ -104,12 +106,13 @@ impl ReportingDeliveryScheduler {
             id_end_exclusive: next_id.saturating_add(REPORTING_FETCH_ID_NAMESPACE_SIZE),
             pending: Vec::new(),
             outbox: Vec::new(),
+            admission_failures: Vec::new(),
             limit: MAX_IN_FLIGHT_REPORTING_DELIVERIES,
         }
     }
 
     pub fn with_limit(mut self, limit: usize) -> Self {
-        self.limit = limit.max(1);
+        self.limit = limit.clamp(1, MAX_IN_FLIGHT_REPORTING_DELIVERIES);
         self
     }
 
@@ -168,7 +171,13 @@ impl ReportingDeliveryScheduler {
         let outbox = std::mem::take(&mut self.outbox);
         let count = outbox.len();
         for (id, request) in outbox {
-            network.start(id, request);
+            if let Err(error) = network.start(id, request) {
+                // Each entry consumes an existing pending slot until classified.
+                self.admission_failures.push(FetchCompletion {
+                    id,
+                    result: Err(error),
+                });
+            }
         }
         count
     }
@@ -180,7 +189,12 @@ impl ReportingDeliveryScheduler {
     /// completions cannot outlive a retired document coordinator.
     /// Returns the number of report records discarded across pending batches.
     pub fn discard_all(&mut self, network: &dyn NetworkBackend) -> usize {
-        let queued_ids: Vec<FetchId> = self.outbox.iter().map(|(id, _)| *id).collect();
+        let queued_ids: Vec<FetchId> = self
+            .outbox
+            .iter()
+            .map(|(id, _)| *id)
+            .chain(self.admission_failures.iter().map(|c| c.id))
+            .collect();
         let mut discarded_reports = 0usize;
         for (id, batch) in self.pending.drain(..) {
             discarded_reports = discarded_reports.saturating_add(batch.len());
@@ -189,6 +203,7 @@ impl ReportingDeliveryScheduler {
             }
         }
         self.outbox.clear();
+        self.admission_failures.clear();
         discarded_reports
     }
 
@@ -211,10 +226,12 @@ impl ReportingDeliveryScheduler {
         &mut self,
         completions: Vec<FetchCompletion>,
     ) -> (Vec<ReportingDeliveryOutcome>, Vec<FetchCompletion>) {
+        let mut completions_local = std::mem::take(&mut self.admission_failures);
+        completions_local.extend(completions);
         let mut outcomes = Vec::new();
         let mut unhandled = Vec::new();
 
-        for completion in completions {
+        for completion in completions_local {
             let Some(index) = self.pending.iter().position(|(id, _)| *id == completion.id) else {
                 unhandled.push(completion);
                 continue;
@@ -469,15 +486,17 @@ mod tests {
             b"ok".to_vec(),
         );
         network.set_auto_complete(true);
-        network.start(
-            1,
-            FetchRequest::new(
-                Url::parse("https://example.test/data").unwrap(),
-                Method::Get,
-                HeaderMap::new(),
-                None,
-            ),
-        );
+        network
+            .start(
+                1,
+                FetchRequest::new(
+                    Url::parse("https://example.test/data").unwrap(),
+                    Method::Get,
+                    HeaderMap::new(),
+                    None,
+                ),
+            )
+            .expect("test request admitted");
         let mut scheduler = ReportingDeliveryScheduler::new();
         let completions = network.poll();
         let (outcomes, unhandled) = scheduler.process_completions(completions);

@@ -31,14 +31,18 @@ fn legacy_numeric_ipv4_hosts_never_learn_or_apply_hsts() {
         transport.respond_text(&plain_url, "plain");
 
         let network = HstsNetwork::with_new_cache(transport.clone(), clock);
-        network.start(index as u64 * 2 + 1, FetchRequest::get(url(&bootstrap_url)));
+        network
+            .start(index as u64 * 2 + 1, FetchRequest::get(url(&bootstrap_url)))
+            .expect("test request admitted");
         assert_eq!(network.poll().len(), 1, "bootstrap completion for {host}");
         assert!(
             network.cache().borrow().is_empty(),
             "legacy IPv4 spelling {host} must not create HSTS state"
         );
 
-        network.start(index as u64 * 2 + 2, FetchRequest::get(url(&plain_url)));
+        network
+            .start(index as u64 * 2 + 2, FetchRequest::get(url(&plain_url)))
+            .expect("test request admitted");
         assert_eq!(
             transport.requests().last().unwrap().url.to_string(),
             plain_url,
@@ -66,17 +70,21 @@ fn ordinary_numeric_dns_labels_are_not_misclassified_as_ipv4() {
     transport.respond_text("https://123.example.test/data", "upgraded");
 
     let network = HstsNetwork::with_new_cache(transport.clone(), clock);
-    network.start(
-        1,
-        FetchRequest::get(url("https://123.example.test/bootstrap")),
-    );
+    network
+        .start(
+            1,
+            FetchRequest::get(url("https://123.example.test/bootstrap")),
+        )
+        .expect("test request admitted");
     assert_eq!(network.poll().len(), 1);
     assert!(network
         .cache()
         .borrow()
         .is_known_host("123.example.test", 0));
 
-    network.start(2, FetchRequest::get(url("http://123.example.test/data")));
+    network
+        .start(2, FetchRequest::get(url("http://123.example.test/data")))
+        .expect("test request admitted");
     assert_eq!(
         transport.requests().last().unwrap().url.to_string(),
         "https://123.example.test/data"

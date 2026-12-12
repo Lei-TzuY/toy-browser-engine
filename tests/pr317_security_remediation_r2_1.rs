@@ -1228,7 +1228,9 @@ fn r2_1_n7a_legacy_ipv4_literals_never_learn_or_upgrade_hsts_in_any_layer() {
             clock.clone(),
         );
         let hsts_net = HstsNetwork::new(transport, shared_cache, clock);
-        hsts_net.start(1, FetchRequest::get(http_url.clone()));
+        hsts_net
+            .start(1, FetchRequest::get(http_url.clone()))
+            .expect("test request admitted");
     }
 }
 

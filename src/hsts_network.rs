@@ -3,12 +3,13 @@
 // ============================================================
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
 use crate::eventloop::Clock;
 use crate::hsts::HstsCache;
-use crate::net::{FetchCompletion, FetchId, FetchRequest, NetworkBackend};
+use crate::net::{FetchCompletion, FetchError, FetchId, FetchRequest, NetworkBackend};
 
 /// Shared HSTS state for one browser session/profile.
 pub type HstsCacheRef = Rc<RefCell<HstsCache>>;
@@ -31,6 +32,7 @@ pub struct HstsNetwork {
     inner: Rc<dyn NetworkBackend>,
     cache: HstsCacheRef,
     clock: Rc<dyn Clock>,
+    active_ids: RefCell<HashSet<FetchId>>,
 }
 
 impl HstsNetwork {
@@ -46,6 +48,7 @@ impl HstsNetwork {
             inner,
             cache,
             clock,
+            active_ids: RefCell::new(HashSet::new()),
         }
     }
 
@@ -100,12 +103,24 @@ impl HstsNetwork {
 }
 
 impl NetworkBackend for HstsNetwork {
-    fn start(&self, id: FetchId, request: FetchRequest) {
-        self.inner.start(id, self.prepare_request(request));
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
+        {
+            let active = self.active_ids.borrow();
+            crate::net::check_backend_admission(
+                id,
+                active.contains(&id),
+                active.len(),
+                crate::net::fetch::MAX_BACKEND_ADMISSIONS,
+            )?;
+        }
+        self.inner.start(id, self.prepare_request(request))?;
+        self.active_ids.borrow_mut().insert(id);
+        Ok(())
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
         let mut completions = self.inner.poll();
+        completions.retain(|completion| self.active_ids.borrow_mut().remove(&completion.id));
         for completion in &mut completions {
             self.absorb_completion(completion);
         }
@@ -113,11 +128,13 @@ impl NetworkBackend for HstsNetwork {
     }
 
     fn cancel(&self, id: FetchId) {
-        self.inner.cancel(id);
+        if self.active_ids.borrow_mut().remove(&id) {
+            self.inner.cancel(id);
+        }
     }
 
     fn is_busy(&self) -> bool {
-        self.inner.is_busy()
+        !self.active_ids.borrow().is_empty() || self.inner.is_busy()
     }
 
     fn wait(&self, timeout: Duration) -> bool {

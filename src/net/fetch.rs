@@ -36,6 +36,27 @@ use super::ResourceLoader;
 /// this point requests are rejected rather than queued, so the failure is
 /// immediate and visible instead of a silent backlog.
 pub const MAX_IN_FLIGHT_FETCHES: usize = 6;
+/// Session transport budget: 24 page reservations plus 5 x 6 reporting
+/// reservations (the current and four retained document coordinators).
+pub const MAX_BACKEND_ADMISSIONS: usize = MAX_IN_FLIGHT_FETCHES * 9;
+
+pub(crate) fn check_backend_admission(
+    id: FetchId,
+    duplicate: bool,
+    occupied: usize,
+    limit: usize,
+) -> Result<(), FetchError> {
+    if id == 0 {
+        return Err(FetchError::BadRequest("invalid zero FetchId".into()));
+    }
+    if duplicate {
+        return Err(FetchError::DuplicateRequestId(id));
+    }
+    if occupied >= limit {
+        return Err(FetchError::TooManyRequests);
+    }
+    Ok(())
+}
 
 /// Identifies one in-flight request.
 pub type FetchId = u64;
@@ -545,7 +566,9 @@ pub enum FetchError {
     TooManyRedirects(String),
     /// `AbortController::abort()`.
     Aborted,
-    /// Past [`MAX_IN_FLIGHT_FETCHES`].
+    /// A request with this identity is already owned by the backend.
+    DuplicateRequestId(FetchId),
+    /// The applicable admission or page-registry budget is exhausted.
     TooManyRequests,
 }
 
@@ -581,11 +604,10 @@ impl fmt::Display for FetchError {
                 write!(f, "TypeError: Failed to fetch: too many redirects at {url}")
             }
             FetchError::Aborted => write!(f, "AbortError: the request was aborted"),
-            FetchError::TooManyRequests => write!(
-                f,
-                "TypeError: Failed to fetch: too many requests in flight \
-                 (at most {MAX_IN_FLIGHT_FETCHES} at a time)"
-            ),
+            FetchError::DuplicateRequestId(id) => write!(f, "TypeError: duplicate FetchId {id}"),
+            FetchError::TooManyRequests => {
+                write!(f, "TypeError: Failed to fetch: too many requests in flight")
+            }
         }
     }
 }
@@ -605,15 +627,20 @@ pub struct FetchCompletion {
 /// on the network, and must never touch the DOM, the runtime or a promise —
 /// they turn a [`FetchRequest`] into a [`FetchCompletion`] and nothing else.
 pub trait NetworkBackend {
-    /// Begin a request. Returns immediately.
-    fn start(&self, id: FetchId, request: FetchRequest);
+    /// Admit a request without waiting for network I/O. Ok transfers ownership
+    /// of id until one terminal completion is polled or cancellation suppresses it.
+    /// Err is synchronous non-admission: no work or completion is owed.
+    /// Duplicate live/undrained IDs must be rejected without altering their owner.
+    /// Callers allocate IDs and must not reuse cancelled IDs while old work can
+    /// still produce a completion. Implementations must bound pending/ready work.
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError>;
 
     /// Take every completion that has arrived since the last call.
     fn poll(&self) -> Vec<FetchCompletion>;
 
     /// Stop delivering `id`. The request may already be on the wire; what this
     /// guarantees is that its result never reaches the page.
-    fn cancel(&self, _id: FetchId) {}
+    fn cancel(&self, id: FetchId);
 
     /// True while a request is outstanding, so a driver knows to keep turning.
     fn is_busy(&self) -> bool {
@@ -649,11 +676,23 @@ impl OfflineNetwork {
 }
 
 impl NetworkBackend for OfflineNetwork {
-    fn start(&self, id: FetchId, _request: FetchRequest) {
-        self.ready.borrow_mut().push(FetchCompletion {
+    fn start(&self, id: FetchId, _request: FetchRequest) -> Result<(), FetchError> {
+        let mut ready = self.ready.borrow_mut();
+        check_backend_admission(
+            id,
+            ready.iter().any(|c| c.id == id),
+            ready.len(),
+            MAX_BACKEND_ADMISSIONS,
+        )?;
+        ready.push(FetchCompletion {
             id,
             result: Err(FetchError::Io("no network is attached to this page".into())),
         });
+        Ok(())
+    }
+
+    fn cancel(&self, id: FetchId) {
+        self.ready.borrow_mut().retain(|c| c.id != id);
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
@@ -686,9 +725,19 @@ impl LocalNetwork {
 }
 
 impl NetworkBackend for LocalNetwork {
-    fn start(&self, id: FetchId, request: FetchRequest) {
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
+        {
+            let ready = self.ready.borrow();
+            check_backend_admission(
+                id,
+                ready.iter().any(|c| c.id == id),
+                ready.len(),
+                MAX_BACKEND_ADMISSIONS,
+            )?;
+        }
         let result = self.loader.fetch(&request);
         self.ready.borrow_mut().push(FetchCompletion { id, result });
+        Ok(())
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
@@ -747,16 +796,31 @@ impl ThreadedNetwork {
 }
 
 impl NetworkBackend for ThreadedNetwork {
-    fn start(&self, id: FetchId, request: FetchRequest) {
-        self.in_flight.borrow_mut().insert(id);
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
+        self.reap();
+        {
+            let owned = self.in_flight.borrow();
+            check_backend_admission(
+                id,
+                owned.contains(&id),
+                owned.len().max(self.workers.borrow().len()),
+                MAX_BACKEND_ADMISSIONS,
+            )?;
+        }
         let loader = self.loader.clone();
         let sender = self.sender.clone();
-        let worker = std::thread::spawn(move || {
-            let result = loader.fetch(&request);
-            // The page may be gone by now; a closed channel is not an error.
-            let _ = sender.send(FetchCompletion { id, result });
-        });
+        let worker = std::thread::Builder::new()
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    loader.fetch(&request)
+                }))
+                .unwrap_or_else(|_| Err(FetchError::Io("transport worker panicked".into())));
+                let _ = sender.send(FetchCompletion { id, result });
+            })
+            .map_err(|err| FetchError::Io(err.to_string()))?;
+        self.in_flight.borrow_mut().insert(id);
         self.workers.borrow_mut().push(worker);
+        Ok(())
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
@@ -768,8 +832,9 @@ impl NetworkBackend for ThreadedNetwork {
         arrived
             .into_iter()
             .filter(|completion| {
-                in_flight.remove(&completion.id);
-                !cancelled.remove(&completion.id)
+                let owned = in_flight.remove(&completion.id);
+                let was_cancelled = cancelled.remove(&completion.id);
+                owned && !was_cancelled
             })
             .collect()
     }
@@ -782,6 +847,7 @@ impl NetworkBackend for ThreadedNetwork {
         drop(ready);
         if removed_from_ready {
             self.in_flight.borrow_mut().remove(&id);
+            self.cancelled.borrow_mut().remove(&id);
             return;
         }
         // Only track cancellations for requests actually in flight on workers so
@@ -826,7 +892,7 @@ impl DefaultNetwork {
 }
 
 impl NetworkBackend for DefaultNetwork {
-    fn start(&self, id: FetchId, request: FetchRequest) {
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
         match request.url.scheme() {
             "http" | "https" => self.threaded.start(id, request),
             _ => self.local.start(id, request),
@@ -1025,12 +1091,23 @@ impl ManualNetwork {
 }
 
 impl NetworkBackend for ManualNetwork {
-    fn start(&self, id: FetchId, request: FetchRequest) {
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
+        {
+            let started = self.started.borrow();
+            let ready = self.ready.borrow();
+            check_backend_admission(
+                id,
+                started.iter().any(|(i, _)| *i == id) || ready.iter().any(|c| c.id == id),
+                started.len() + ready.len(),
+                MAX_BACKEND_ADMISSIONS,
+            )?;
+        }
         self.seen.borrow_mut().push(request.clone());
         self.started.borrow_mut().push((id, request));
         if self.auto.get() {
             self.complete(id);
         }
+        Ok(())
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
@@ -1174,6 +1251,13 @@ impl<T> FetchRegistry<T> {
         self.outbox.retain(|(id, _)| !ids.contains(id));
         self.cancelled.extend(ids);
         taken
+    }
+
+    /// Cancel one handle, including an unsent request.
+    pub(crate) fn cancel_id(&mut self, id: FetchId) -> Option<T> {
+        let handle = self.take(id)?;
+        self.outbox.retain(|(queued, _)| *queued != id);
+        Some(handle)
     }
 
     /// Take the ids whose answers should no longer be delivered.
@@ -1540,7 +1624,9 @@ mod tests {
     fn the_manual_network_holds_requests_until_told_to_complete() {
         let network = ManualNetwork::new();
         network.respond_json("http://x/api", r#"{"ok":true}"#);
-        network.start(1, FetchRequest::get(url("http://x/api")));
+        network
+            .start(1, FetchRequest::get(url("http://x/api")))
+            .expect("test request admitted");
 
         assert_eq!(network.pending_count(), 1);
         assert!(network.poll().is_empty(), "nothing completes on its own");
@@ -1557,7 +1643,9 @@ mod tests {
     #[test]
     fn the_manual_network_answers_unregistered_urls_with_a_404() {
         let network = ManualNetwork::new();
-        network.start(1, FetchRequest::get(url("http://x/missing")));
+        network
+            .start(1, FetchRequest::get(url("http://x/missing")))
+            .expect("test request admitted");
         network.complete_all();
 
         let completions = network.poll();
@@ -1573,7 +1661,9 @@ mod tests {
     fn the_manual_network_can_fail_at_the_network_level() {
         let network = ManualNetwork::new();
         network.fail("http://x/down", FetchError::Io("connection refused".into()));
-        network.start(1, FetchRequest::get(url("http://x/down")));
+        network
+            .start(1, FetchRequest::get(url("http://x/down")))
+            .expect("test request admitted");
         network.complete_all();
 
         assert!(network.poll()[0].result.is_err());
@@ -1585,7 +1675,7 @@ mod tests {
         network.respond_text("http://x/doc", "a long document");
         let mut request = FetchRequest::get(url("http://x/doc"));
         request.method = Method::Head;
-        network.start(1, request);
+        network.start(1, request).expect("test request admitted");
         network.complete_all();
 
         let completions = network.poll();
@@ -1599,7 +1689,9 @@ mod tests {
     fn cancelling_drops_a_completion_before_it_is_delivered() {
         let network = ManualNetwork::new();
         network.respond_text("http://x/a", "body");
-        network.start(1, FetchRequest::get(url("http://x/a")));
+        network
+            .start(1, FetchRequest::get(url("http://x/a")))
+            .expect("test request admitted");
         network.complete(1);
         network.cancel(1);
         assert!(network.poll().is_empty());
@@ -1610,7 +1702,9 @@ mod tests {
         let network = ManualNetwork::new();
         network.respond_text("http://x/a", "body");
         network.set_auto_complete(true);
-        network.start(1, FetchRequest::get(url("http://x/a")));
+        network
+            .start(1, FetchRequest::get(url("http://x/a")))
+            .expect("test request admitted");
 
         // Even in auto mode, `start` produced no callback — only a completion
         // waiting to be collected.
@@ -1623,15 +1717,17 @@ mod tests {
         let network = ManualNetwork::new();
         let mut headers = HeaderMap::new();
         headers.set("content-type", "application/json").unwrap();
-        network.start(
-            1,
-            FetchRequest::new(
-                url("http://x/api"),
-                Method::Post,
-                headers,
-                Some(b"{\"a\":1}".to_vec()),
-            ),
-        );
+        network
+            .start(
+                1,
+                FetchRequest::new(
+                    url("http://x/api"),
+                    Method::Post,
+                    headers,
+                    Some(b"{\"a\":1}".to_vec()),
+                ),
+            )
+            .expect("test request admitted");
 
         let sent = network.requests();
         assert_eq!(sent.len(), 1);
@@ -1646,7 +1742,9 @@ mod tests {
     #[test]
     fn the_offline_network_fails_every_request() {
         let network = OfflineNetwork::new();
-        network.start(1, FetchRequest::get(url("http://x/a")));
+        network
+            .start(1, FetchRequest::get(url("http://x/a")))
+            .expect("test request admitted");
         let completions = network.poll();
         assert!(matches!(completions[0].result, Err(FetchError::Io(_))));
     }

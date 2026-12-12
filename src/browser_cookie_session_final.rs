@@ -52,7 +52,8 @@ use crate::reporting_coordinator::ReportingCoordinator;
 use crate::reporting_endpoints::ReportingEndpoints;
 use crate::reporting_retry::ReportingRetryPolicy;
 use crate::reporting_scheduler::{
-    is_reporting_fetch_id, REPORTING_FETCH_ID_BASE, REPORTING_FETCH_ID_NAMESPACE_SIZE,
+    is_reporting_fetch_id, MAX_IN_FLIGHT_REPORTING_DELIVERIES, REPORTING_FETCH_ID_BASE,
+    REPORTING_FETCH_ID_NAMESPACE_SIZE,
 };
 use crate::script::interp::{EventInit, JsValue, StorageRef};
 use crate::script::NodePath;
@@ -68,6 +69,8 @@ const MAX_REPORTING_PREFLIGHT_REEVALUATIONS: u8 = 2;
 const MAX_BUFFERED_PAGE_COMPLETIONS: usize = MAX_IN_FLIGHT_FETCHES * 4;
 /// Keep report delivery from previous documents bounded across the whole session.
 pub const MAX_RETIRED_REPORTING_COORDINATORS: usize = 4;
+const MAX_BUFFERED_REPORTING_COMPLETIONS: usize =
+    (MAX_RETIRED_REPORTING_COORDINATORS + 1) * MAX_IN_FLIGHT_REPORTING_DELIVERIES;
 
 /// What happened when a click was delivered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,7 +151,6 @@ struct ReportingAwareNetwork {
     active_inner_ids: RefCell<HashSet<FetchId>>,
     reporting_completions: RefCell<Vec<FetchCompletion>>,
     page_completions: RefCell<Vec<FetchCompletion>>,
-    rejected_page_completions: RefCell<Vec<FetchCompletion>>,
 }
 
 impl ReportingAwareNetwork {
@@ -175,13 +177,44 @@ impl ReportingAwareNetwork {
             active_inner_ids: RefCell::new(HashSet::new()),
             reporting_completions: RefCell::new(Vec::new()),
             page_completions: RefCell::new(Vec::new()),
-            rejected_page_completions: RefCell::new(Vec::new()),
         }
     }
 
-    fn start_inner(&self, id: FetchId, request: FetchRequest) {
+    fn clear_owned_policies(&self, id: FetchId) {
+        if let Some(registry) = self.cookie_policy_registry.as_ref() {
+            registry.remove(id);
+        }
+        if let Some(registry) = self.cors_redirect_policy_registry.as_ref() {
+            registry.remove(id);
+        }
+        if let Some(registry) = self.redirect_policy_registry.as_ref() {
+            registry.remove(id);
+        }
+    }
+
+    fn start_inner(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
+        if let Err(error) = self.inner.start(id, request) {
+            if !matches!(error, FetchError::DuplicateRequestId(_)) {
+                self.clear_owned_policies(id);
+            }
+            if let Some(pending) = self.pending_preflights.borrow_mut().remove(&id) {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.partition_key,
+                    &pending.source_origin,
+                    &pending.authorized_url,
+                );
+            }
+            if let Some((partition, origin, target)) =
+                self.approved_preflights.borrow_mut().remove(&id)
+            {
+                clear_preflight_permissions(&self.cookie_jar, &partition, &origin, &target);
+            }
+            self.expected_reporting_targets.borrow_mut().remove(&id);
+            return Err(error);
+        }
         self.active_inner_ids.borrow_mut().insert(id);
-        self.inner.start(id, request);
+        Ok(())
     }
 
     fn effective_reporting_url(&self, url: &Url, now_ms: u64) -> Url {
@@ -202,15 +235,15 @@ impl ReportingAwareNetwork {
         id: FetchId,
         mut request: FetchRequest,
         reevaluations_remaining: u8,
-    ) {
+    ) -> Result<(), FetchError> {
         let Some(source_origin) = request.initiator.clone() else {
             self.blocked_completion(id, "Reporting API request has no committed document origin");
-            return;
+            return Ok(());
         };
         let source_origin_value = source_origin.header_value();
         let Ok(source_url) = Url::parse(&source_origin_value) else {
             self.blocked_completion(id, "Reporting API request has an opaque document origin");
-            return;
+            return Ok(());
         };
 
         let now_ms = self.clock.now_ms().max(0.0) as u64;
@@ -222,7 +255,7 @@ impl ReportingAwareNetwork {
                 id,
                 &format!("mixed content: HTTPS document cannot fetch insecure {effective_url}"),
             );
-            return;
+            return Ok(());
         }
         request.url = effective_url.clone();
 
@@ -252,7 +285,7 @@ impl ReportingAwareNetwork {
                         id,
                         "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy",
                     );
-                    return;
+                    return Ok(());
                 }
                 let requested_method = request.method;
                 let mut preflight_request = build_preflight_request(
@@ -275,8 +308,7 @@ impl ReportingAwareNetwork {
                         reevaluations_remaining,
                     },
                 );
-                self.start_inner(id, preflight_request);
-                return;
+                return self.start_inner(id, preflight_request);
             }
         }
 
@@ -293,7 +325,7 @@ impl ReportingAwareNetwork {
                 id,
                 "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy",
             );
-            return;
+            return Ok(());
         }
         if preflight_cache_hit {
             self.approved_preflights.borrow_mut().insert(
@@ -304,7 +336,7 @@ impl ReportingAwareNetwork {
         self.expected_reporting_targets
             .borrow_mut()
             .insert(id, effective_url);
-        self.start_inner(id, request);
+        self.start_inner(id, request)
     }
 
     fn configure_request_policy(
@@ -356,27 +388,19 @@ impl ReportingAwareNetwork {
 
     fn push_page_completion(&self, completion: FetchCompletion) {
         let mut pages = self.page_completions.borrow_mut();
-        debug_assert!(pages.len() < MAX_BUFFERED_PAGE_COMPLETIONS);
-        if pages.len() < MAX_BUFFERED_PAGE_COMPLETIONS {
-            pages.push(completion);
-        }
-    }
-
-    fn live_page_inner_count(&self) -> usize {
-        self.active_inner_ids
-            .borrow()
-            .iter()
-            .filter(|id| !is_reporting_fetch_id(**id))
-            .count()
+        // The active reservation has just moved to this buffer. Admission
+        // accounts for both, so no post-admission drop is necessary.
+        pages.push(completion);
     }
 
     fn poll_inner(&self) {
         for mut completion in self.inner.poll() {
             let was_active = self.active_inner_ids.borrow_mut().remove(&completion.id);
+            if !was_active {
+                continue;
+            }
             if !is_reporting_fetch_id(completion.id) {
-                if was_active {
-                    self.push_page_completion(completion);
-                }
+                self.push_page_completion(completion);
                 continue;
             }
 
@@ -502,11 +526,14 @@ impl ReportingAwareNetwork {
                     self.reporting_completions.borrow_mut().push(completion);
                 } else {
                     pending.actual_request.url = current_effective;
-                    self.dispatch_reporting_request(
+                    if let Err(error) = self.dispatch_reporting_request(
                         completion.id,
                         pending.actual_request,
                         pending.reevaluations_remaining - 1,
-                    );
+                    ) {
+                        completion.result = Err(error);
+                        self.reporting_completions.borrow_mut().push(completion);
+                    }
                 }
                 continue;
             }
@@ -552,48 +579,53 @@ impl ReportingAwareNetwork {
             self.expected_reporting_targets
                 .borrow_mut()
                 .insert(completion.id, pending.authorized_url);
-            self.start_inner(completion.id, pending.actual_request);
+            if let Err(error) = self.start_inner(completion.id, pending.actual_request) {
+                completion.result = Err(error);
+                self.reporting_completions.borrow_mut().push(completion);
+            }
         }
     }
 }
 
 impl NetworkBackend for ReportingAwareNetwork {
-    fn start(&self, id: FetchId, request: FetchRequest) {
-        if !is_reporting_fetch_id(id) {
-            let reserved = self.live_page_inner_count() + self.page_completions.borrow().len();
-            if reserved >= MAX_BUFFERED_PAGE_COMPLETIONS {
-                if let Some(registry) = self.cookie_policy_registry.as_ref() {
-                    registry.remove(id);
-                }
-                if let Some(registry) = self.cors_redirect_policy_registry.as_ref() {
-                    registry.remove(id);
-                }
-                if let Some(registry) = self.redirect_policy_registry.as_ref() {
-                    registry.remove(id);
-                }
-                let mut rejected = self.rejected_page_completions.borrow_mut();
-                if rejected.len() < MAX_IN_FLIGHT_FETCHES {
-                    rejected.push(FetchCompletion {
-                        id,
-                        result: Err(FetchError::TooManyRequests),
-                    });
-                }
-                return;
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
+        let reporting = is_reporting_fetch_id(id);
+        let active = self.active_inner_ids.borrow();
+        let pages = self.page_completions.borrow();
+        let reports = self.reporting_completions.borrow();
+        let duplicate = active.contains(&id)
+            || pages.iter().any(|c| c.id == id)
+            || reports.iter().any(|c| c.id == id);
+        let live = active
+            .iter()
+            .filter(|i| is_reporting_fetch_id(**i) == reporting)
+            .count();
+        let (reserved, limit) = if reporting {
+            (live + reports.len(), MAX_BUFFERED_REPORTING_COMPLETIONS)
+        } else {
+            (live + pages.len(), MAX_BUFFERED_PAGE_COMPLETIONS)
+        };
+        let admission = crate::net::check_backend_admission(id, duplicate, reserved, limit);
+        drop(active);
+        drop(pages);
+        drop(reports);
+        if let Err(error) = admission {
+            // A duplicate owns its existing policy state; do not erase it.
+            if !duplicate {
+                self.clear_owned_policies(id);
             }
-            self.start_inner(id, request);
-            return;
+            return Err(error);
         }
-
-        self.dispatch_reporting_request(id, request, MAX_REPORTING_PREFLIGHT_REEVALUATIONS);
+        if reporting {
+            self.dispatch_reporting_request(id, request, MAX_REPORTING_PREFLIGHT_REEVALUATIONS)
+        } else {
+            self.start_inner(id, request)
+        }
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
         self.poll_inner();
-        let mut completions = std::mem::take(&mut *self.page_completions.borrow_mut());
-        completions.extend(std::mem::take(
-            &mut *self.rejected_page_completions.borrow_mut(),
-        ));
-        completions
+        std::mem::take(&mut *self.page_completions.borrow_mut())
     }
 
     fn cancel(&self, id: FetchId) {
@@ -604,9 +636,6 @@ impl NetworkBackend for ReportingAwareNetwork {
             .borrow_mut()
             .retain(|completion| completion.id != id);
         self.page_completions
-            .borrow_mut()
-            .retain(|completion| completion.id != id);
-        self.rejected_page_completions
             .borrow_mut()
             .retain(|completion| completion.id != id);
         if let Some(registry) = self.cookie_policy_registry.as_ref() {
@@ -625,16 +654,15 @@ impl NetworkBackend for ReportingAwareNetwork {
 
     fn is_busy(&self) -> bool {
         self.inner.is_busy()
+            || !self.active_inner_ids.borrow().is_empty()
             || !self.pending_preflights.borrow().is_empty()
             || !self.reporting_completions.borrow().is_empty()
             || !self.page_completions.borrow().is_empty()
-            || !self.rejected_page_completions.borrow().is_empty()
     }
 
     fn wait(&self, timeout: Duration) -> bool {
         if !self.reporting_completions.borrow().is_empty()
             || !self.page_completions.borrow().is_empty()
-            || !self.rejected_page_completions.borrow().is_empty()
         {
             return true;
         }
@@ -1007,11 +1035,9 @@ impl Browser {
                 .process_completions(unhandled, now_ms);
             unhandled = remaining;
         }
-        for completion in unhandled {
-            if !is_reporting_fetch_id(completion.id) {
-                self.reporting_network.push_page_completion(completion);
-            }
-        }
+        // Only the reporting namespace enters this path; unowned retired
+        // reporting completions are not page reservations.
+        debug_assert!(unhandled.iter().all(|c| is_reporting_fetch_id(c.id)));
 
         for coordinator in self
             .retired_reporting_coordinators
@@ -1772,9 +1798,14 @@ impl Browser {
                 .any(|coordinator| !coordinator.borrow().is_idle())
     }
 
-    /// The browser-policy network this session fetches through.
-    pub fn network(&self) -> &Rc<dyn NetworkBackend> {
-        &self.network
+    /// Cancel a document-owned Fetch request. The shared policy backend is
+    /// intentionally not exposed: arbitrary IDs or polling would bypass
+    /// page/reporting ownership and could steal another owner's completion.
+    pub fn cancel_page_fetch(&mut self, id: FetchId) -> bool {
+        if is_reporting_fetch_id(id) {
+            return false;
+        }
+        self.document.cancel_page_fetch(id)
     }
 
     /// Drain page Fetch work and currently-dispatchable Reporting API deliveries.
@@ -2214,5 +2245,251 @@ fn load_error_from_fetch(url: &Url, error: FetchError) -> LoadError {
             url: url.to_string(),
             message: other.to_string(),
         },
+    }
+}
+
+#[cfg(test)]
+mod r3_1_contract_tests {
+    use super::*;
+    use crate::cookie::CookieJar;
+    use crate::eventloop::ManualClock;
+    use crate::hsts::HstsCache;
+    use crate::net::ManualNetwork;
+    use std::collections::BTreeSet;
+
+    fn request() -> FetchRequest {
+        FetchRequest::get(Url::parse("https://contract.test/item").unwrap())
+    }
+
+    fn policy(inner: Rc<dyn NetworkBackend>) -> ReportingAwareNetwork {
+        ReportingAwareNetwork::new(
+            inner,
+            Rc::new(RefCell::new(CookieJar::new())),
+            Rc::new(RefCell::new(HstsCache::new())),
+            Rc::new(ManualClock::new()),
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn c3_31_requests_are_admitted_or_synchronously_refused() {
+        let inner = Rc::new(ManualNetwork::new());
+        let net = policy(inner.clone());
+        for id in 1..=23 {
+            assert_eq!(net.start(id, request()), Ok(()));
+        }
+        assert_eq!(net.active_inner_ids.borrow().len(), 23);
+        assert_eq!(net.start(24, request()), Ok(()));
+        for id in 25..=31 {
+            assert_eq!(
+                net.start(id, request()),
+                Err(FetchError::TooManyRequests),
+                "id {id}"
+            );
+        }
+        assert_eq!(net.active_inner_ids.borrow().len(), 24);
+        assert!(matches!(
+            net.start(1, request()),
+            Err(FetchError::DuplicateRequestId(_))
+        ));
+        for id in 32..=10_031 {
+            assert_eq!(net.start(id, request()), Err(FetchError::TooManyRequests));
+        }
+        assert_eq!(inner.pending_count(), 24);
+        assert_eq!(inner.requests().len(), 24);
+        assert!(net.page_completions.borrow().is_empty());
+        assert_eq!(inner.complete_all(), 24);
+        net.poll_inner();
+        assert_eq!(net.active_inner_ids.borrow().len(), 0);
+        assert_eq!(net.page_completions.borrow().len(), 24);
+        assert_eq!(
+            net.start(10_032, request()),
+            Err(FetchError::TooManyRequests)
+        );
+        assert!(matches!(
+            net.start(1, request()),
+            Err(FetchError::DuplicateRequestId(_))
+        ));
+        let ids: Vec<_> = net.poll().into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, (1..=24).collect::<Vec<_>>());
+        assert!(net.poll().is_empty());
+        assert_eq!(net.start(10_033, request()), Ok(()));
+        net.cancel(10_033);
+        net.cancel(10_033);
+        assert!(!inner.complete(10_033));
+        assert!(net.poll().is_empty());
+        assert_eq!(net.start(10_034, request()), Ok(()));
+        assert!(inner.complete(10_034));
+        assert_eq!(
+            net.poll().into_iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![10_034]
+        );
+        assert!(!net.is_busy());
+    }
+
+    #[test]
+    fn c3_reporting_reservations_are_separate_and_bounded() {
+        let inner = Rc::new(ManualNetwork::new());
+        let net = policy(inner.clone());
+        // No committed source origin: accepted policy denial is terminal,
+        // not dispatched, and occupies its own reporting reservation.
+        for i in 0..MAX_BUFFERED_REPORTING_COMPLETIONS as u64 {
+            assert_eq!(net.start(REPORTING_FETCH_ID_BASE + i, request()), Ok(()));
+        }
+        assert_eq!(
+            net.start(
+                REPORTING_FETCH_ID_BASE + MAX_BUFFERED_REPORTING_COMPLETIONS as u64,
+                request()
+            ),
+            Err(FetchError::TooManyRequests)
+        );
+        assert!(matches!(
+            net.start(REPORTING_FETCH_ID_BASE, request()),
+            Err(FetchError::DuplicateRequestId(_))
+        ));
+        assert_eq!(net.start(1, request()), Ok(()));
+        assert!(inner.complete(1));
+        assert_eq!(
+            net.poll().into_iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        let reports = net.take_reporting_completions();
+        assert_eq!(reports.len(), MAX_BUFFERED_REPORTING_COMPLETIONS);
+        assert!(reports
+            .iter()
+            .all(|c| is_reporting_fetch_id(c.id) && c.result.is_err()));
+        assert!(net.take_reporting_completions().is_empty());
+    }
+
+    // Deliberately adversarial transport emits cancelled/duplicate/foreign
+    // completions, to exercise the outer ownership filter.
+    #[derive(Default)]
+    struct LateBackend {
+        ready: RefCell<Vec<FetchCompletion>>,
+    }
+    impl NetworkBackend for LateBackend {
+        // Deliberately emit a late result despite cancellation in this test.
+        fn cancel(&self, _id: FetchId) {}
+        fn start(&self, _id: FetchId, _request: FetchRequest) -> Result<(), FetchError> {
+            Ok(())
+        }
+        fn poll(&self) -> Vec<FetchCompletion> {
+            std::mem::take(&mut *self.ready.borrow_mut())
+        }
+    }
+    #[test]
+    fn c3_late_and_duplicate_completions_do_not_consume_reservations() {
+        let inner = Rc::new(LateBackend::default());
+        let net = policy(inner.clone());
+        net.start(1, request()).unwrap();
+        net.cancel(1);
+        net.start(2, request()).unwrap();
+        for id in [1, 2, 2, 999, REPORTING_FETCH_ID_BASE + 99] {
+            inner.ready.borrow_mut().push(FetchCompletion {
+                id,
+                result: Err(FetchError::Aborted),
+            });
+        }
+        assert_eq!(
+            net.poll().into_iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert!(net.take_reporting_completions().is_empty());
+        assert!(net.poll().is_empty());
+        assert!(net.active_inner_ids.borrow().is_empty());
+    }
+
+    #[test]
+    fn c3_deterministic_admission_state_machine() {
+        let inner = Rc::new(ManualNetwork::new());
+        let net = policy(inner.clone());
+        let mut active = BTreeSet::new();
+        let mut buffered = BTreeSet::new();
+        let mut next = 1u64;
+        let mut seed = 0x7263_331u64;
+        for _ in 0..4900 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            match (seed >> 32) % 8 {
+                0..=3 => {
+                    let id = next;
+                    next += 1;
+                    let result = net.start(id, request());
+                    if active.len() + buffered.len() == MAX_BUFFERED_PAGE_COMPLETIONS {
+                        assert_eq!(result, Err(FetchError::TooManyRequests));
+                    } else {
+                        assert_eq!(result, Ok(()));
+                        active.insert(id);
+                    }
+                }
+                4 => {
+                    if let Some(id) = active.iter().next().copied() {
+                        assert!(inner.complete(id));
+                        net.poll_inner();
+                        active.remove(&id);
+                        buffered.insert(id);
+                    }
+                }
+                5 => {
+                    if let Some(id) = active
+                        .iter()
+                        .next()
+                        .or_else(|| buffered.iter().next())
+                        .copied()
+                    {
+                        net.cancel(id);
+                        active.remove(&id);
+                        buffered.remove(&id);
+                    }
+                }
+                6 => {
+                    let got: Vec<_> = net.poll().into_iter().map(|c| c.id).collect();
+                    assert_eq!(got.len(), buffered.len());
+                    assert_eq!(got.into_iter().collect::<BTreeSet<_>>(), buffered);
+                    buffered.clear();
+                }
+                _ => {
+                    if let Some(id) = active
+                        .iter()
+                        .next()
+                        .or_else(|| buffered.iter().next())
+                        .copied()
+                    {
+                        assert!(matches!(
+                            net.start(id, request()),
+                            Err(FetchError::DuplicateRequestId(_))
+                        ));
+                    }
+                }
+            }
+            assert_eq!(
+                net.active_inner_ids
+                    .borrow()
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>(),
+                active
+            );
+            assert_eq!(
+                net.page_completions
+                    .borrow()
+                    .iter()
+                    .map(|c| c.id)
+                    .collect::<BTreeSet<_>>(),
+                buffered
+            );
+            assert!(active.len() + buffered.len() <= MAX_BUFFERED_PAGE_COMPLETIONS);
+            assert_eq!(inner.pending_count(), active.len());
+        }
+        for id in active {
+            assert!(inner.complete(id));
+            buffered.insert(id);
+        }
+        let got: Vec<_> = net.poll().into_iter().map(|c| c.id).collect();
+        assert_eq!(got.len(), buffered.len());
+        assert_eq!(got.into_iter().collect::<BTreeSet<_>>(), buffered);
+        assert!(net.poll().is_empty());
+        assert!(!net.is_busy());
     }
 }

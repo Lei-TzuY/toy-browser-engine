@@ -330,7 +330,9 @@ fn https_is_not_downgraded_to_plaintext() {
         listener.local_addr().unwrap().port()
     };
     let error = HttpLoader::default()
-        .fetch(&FetchRequest::get(Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap()))
+        .fetch(&FetchRequest::get(
+            Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap(),
+        ))
         .expect_err("no HTTPS server is listening");
     assert!(error.to_string().starts_with("TypeError"), "{error}");
     assert!(!error.to_string().contains("unsupported scheme"), "{error}");
@@ -344,7 +346,9 @@ fn the_threaded_backend_answers_off_the_browser_thread() {
     let url = server.url("/api");
 
     let network = ThreadedNetwork::new(std::sync::Arc::new(DefaultLoader::new()));
-    network.start(7, FetchRequest::get(url));
+    network
+        .start(7, FetchRequest::get(url))
+        .expect("test request admitted");
 
     // `start` returned immediately; the answer arrives on a later poll. Waiting
     // for the server thread is what synchronises us, not a sleep.
@@ -365,7 +369,9 @@ fn the_threaded_backend_answers_off_the_browser_thread() {
 fn a_cancelled_request_never_reaches_the_page() {
     let server = TestServer::serving(vec![ok_json("{}")]);
     let network = ThreadedNetwork::new(std::sync::Arc::new(DefaultLoader::new()));
-    network.start(1, FetchRequest::get(server.url("/api")));
+    network
+        .start(1, FetchRequest::get(server.url("/api")))
+        .expect("test request admitted");
     network.cancel(1);
     server.finish();
 

@@ -1,9 +1,7 @@
 use browser_engine::integrity_policy_reporting::{
     IntegrityViolationReport, IntegrityViolationReportBody,
 };
-use browser_engine::net::{
-    FetchRequest, HeaderMap, ManualNetwork, Method, NetworkBackend, Url,
-};
+use browser_engine::net::{FetchRequest, HeaderMap, ManualNetwork, Method, NetworkBackend, Url};
 use browser_engine::{
     ReportingDeliveryBatch, ReportingDeliveryFailure, ReportingDeliveryOutcome,
     ReportingDeliveryRuntime, ReportingRetryDecision, ReportingRetryPolicy,
@@ -42,8 +40,7 @@ fn retryable_http_failure_is_redelivered_after_backoff() {
     );
     network.set_auto_complete(true);
 
-    let mut runtime =
-        ReportingDeliveryRuntime::new(ReportingRetryPolicy::new(50, 1_000, 3));
+    let mut runtime = ReportingDeliveryRuntime::new(ReportingRetryPolicy::new(50, 1_000, 3));
     runtime
         .queue_initial(
             batch("https://reports.test/collect", "https://cdn.test/a.js"),
@@ -100,8 +97,8 @@ fn scheduler_capacity_does_not_drop_ready_retries() {
     network.respond_with("https://reports.test/b", 503, "text/plain", Vec::new());
     network.set_auto_complete(true);
 
-    let mut runtime = ReportingDeliveryRuntime::new(ReportingRetryPolicy::new(10, 10, 4))
-        .with_in_flight_limit(1);
+    let mut runtime =
+        ReportingDeliveryRuntime::new(ReportingRetryPolicy::new(10, 10, 4)).with_in_flight_limit(1);
 
     runtime
         .queue_initial(
@@ -148,15 +145,17 @@ fn unrelated_page_fetch_completion_is_returned_untouched() {
         b"page".to_vec(),
     );
     network.set_auto_complete(true);
-    network.start(
-        7,
-        FetchRequest::new(
-            Url::parse("https://example.test/data").unwrap(),
-            Method::Get,
-            HeaderMap::new(),
-            None,
-        ),
-    );
+    network
+        .start(
+            7,
+            FetchRequest::new(
+                Url::parse("https://example.test/data").unwrap(),
+                Method::Get,
+                HeaderMap::new(),
+                None,
+            ),
+        )
+        .expect("test request admitted");
 
     let mut runtime = ReportingDeliveryRuntime::new(ReportingRetryPolicy::default());
     let (completed, page) = runtime.process_completions(network.poll(), 0);
@@ -168,16 +167,10 @@ fn unrelated_page_fetch_completion_is_returned_untouched() {
 #[test]
 fn exhausted_attempt_is_dropped_instead_of_requeued() {
     let network = ManualNetwork::new();
-    network.respond_with(
-        "https://reports.test/drop",
-        500,
-        "text/plain",
-        Vec::new(),
-    );
+    network.respond_with("https://reports.test/drop", 500, "text/plain", Vec::new());
     network.set_auto_complete(true);
 
-    let mut runtime =
-        ReportingDeliveryRuntime::new(ReportingRetryPolicy::new(1, 1, 1));
+    let mut runtime = ReportingDeliveryRuntime::new(ReportingRetryPolicy::new(1, 1, 1));
     runtime
         .queue_initial(
             batch("https://reports.test/drop", "https://cdn.test/drop.js"),
@@ -191,6 +184,78 @@ fn exhausted_attempt_is_dropped_instead_of_requeued() {
     assert!(matches!(
         completed[0].retry,
         Some(ReportingRetryDecision::Dropped { attempts: 1, .. })
+    ));
+    assert!(runtime.is_idle());
+}
+
+#[test]
+fn c3_reporting_admission_refusal_is_retried_without_backend_completion() {
+    use browser_engine::net::{FetchCompletion, FetchError, FetchId};
+    use std::cell::Cell;
+    struct RefuseOnce {
+        calls: Cell<usize>,
+        inner: ManualNetwork,
+    }
+    impl NetworkBackend for RefuseOnce {
+        fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
+            let n = self.calls.get();
+            self.calls.set(n + 1);
+            if n == 0 {
+                return Err(FetchError::TooManyRequests);
+            }
+            self.inner.start(id, request)
+        }
+        fn poll(&self) -> Vec<FetchCompletion> {
+            self.inner.poll()
+        }
+        fn cancel(&self, id: FetchId) {
+            self.inner.cancel(id);
+        }
+    }
+    let network = RefuseOnce {
+        calls: Cell::new(0),
+        inner: ManualNetwork::new(),
+    };
+    network.inner.respond_with(
+        "https://reports.test/collect",
+        204,
+        "text/plain",
+        Vec::new(),
+    );
+    network.inner.set_auto_complete(true);
+    let mut runtime = ReportingDeliveryRuntime::new(ReportingRetryPolicy::new(50, 1000, 3));
+    runtime
+        .queue_initial(
+            batch("https://reports.test/collect", "https://cdn.test/a.js"),
+            0,
+            "toy/1",
+        )
+        .unwrap();
+    assert_eq!(runtime.dispatch(&network), 1);
+    assert!(network.poll().is_empty());
+    let (first, page) = runtime.process_completions(Vec::new(), 1000);
+    assert!(page.is_empty());
+    assert_eq!(first.len(), 1);
+    assert!(matches!(
+        &first[0].outcome,
+        ReportingDeliveryOutcome::Retryable {
+            failure: ReportingDeliveryFailure::Network(FetchError::TooManyRequests),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &first[0].retry,
+        Some(ReportingRetryDecision::Scheduled(_))
+    ));
+    assert!(runtime.process_completions(Vec::new(), 1001).0.is_empty());
+    assert_eq!(runtime.queue_ready_retries(1050, 50, "toy/1").len(), 1);
+    assert_eq!(runtime.dispatch(&network), 1);
+    let (second, page) = runtime.process_completions(network.poll(), 1050);
+    assert!(page.is_empty());
+    assert_eq!(second.len(), 1);
+    assert!(matches!(
+        &second[0].outcome,
+        ReportingDeliveryOutcome::Delivered { .. }
     ));
     assert!(runtime.is_idle());
 }

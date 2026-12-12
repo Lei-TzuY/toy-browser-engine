@@ -1356,7 +1356,7 @@ fn p3_pump_reporting_with_poll_respects_page_fetch_cancel_before_tick() {
 
     browser.pump_reporting_with_poll();
     assert!(browser.reporting_coordinator_handle().borrow().is_idle());
-    browser.network().cancel(page_fetch_id);
+    assert!(browser.cancel_page_fetch(page_fetch_id));
     let report = browser.tick();
     assert_eq!(report.network_completions, 0);
     assert!(browser.document().runtime.console.is_empty());

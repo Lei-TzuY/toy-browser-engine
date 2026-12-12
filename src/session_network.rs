@@ -154,36 +154,46 @@ impl SameOriginRedirectNetwork {
 }
 
 impl NetworkBackend for SameOriginRedirectNetwork {
-    fn start(&self, id: FetchId, request: FetchRequest) {
-        self.request_origins
-            .borrow_mut()
-            .insert(id, Origin::of(&request.url));
-        self.inner.start(id, request);
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
+        let origin = Origin::of(&request.url);
+        {
+            let owned = self.request_origins.borrow();
+            crate::net::check_backend_admission(
+                id,
+                owned.contains_key(&id),
+                owned.len(),
+                crate::net::fetch::MAX_BACKEND_ADMISSIONS,
+            )?;
+        }
+        self.inner.start(id, request)?;
+        self.request_origins.borrow_mut().insert(id, origin);
+        Ok(())
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
         let mut completions = self.inner.poll();
-        for completion in &mut completions {
+        completions.retain_mut(|completion| {
             let Some(origin) = self.request_origins.borrow_mut().remove(&completion.id) else {
-                continue;
+                return false;
             };
-            let Ok(response) = &completion.result else {
-                continue;
-            };
-            if response.redirected && origin != Origin::of(&response.url) {
-                completion.result = Err(FetchError::Blocked(format!(
-                    "redirect from {} to {} crossed origin",
-                    origin.header_value(),
-                    response.url
-                )));
+            if let Ok(response) = &completion.result {
+                if response.redirected && origin != Origin::of(&response.url) {
+                    completion.result = Err(FetchError::Blocked(format!(
+                        "redirect from {} to {} crossed origin",
+                        origin.header_value(),
+                        response.url
+                    )));
+                }
             }
-        }
+            true
+        });
         completions
     }
 
     fn cancel(&self, id: FetchId) {
-        self.request_origins.borrow_mut().remove(&id);
-        self.inner.cancel(id);
+        if self.request_origins.borrow_mut().remove(&id).is_some() {
+            self.inner.cancel(id);
+        }
     }
 
     fn is_busy(&self) -> bool {
@@ -213,8 +223,8 @@ impl SingleHopTransportGuard {
 }
 
 impl NetworkBackend for SingleHopTransportGuard {
-    fn start(&self, id: FetchId, request: FetchRequest) {
-        self.inner.start(id, request);
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
+        self.inner.start(id, request)
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
@@ -412,8 +422,8 @@ impl SessionNetwork {
 }
 
 impl NetworkBackend for SessionNetwork {
-    fn start(&self, id: FetchId, request: FetchRequest) {
-        self.network.start(id, request);
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
+        self.network.start(id, request)
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {

@@ -22,10 +22,12 @@ fn expired_hsts_policy_is_evicted_on_the_next_network_request() {
     assert_eq!(network.cache().borrow().len(), 1);
 
     clock.set(1_000.0);
-    network.start(
-        1,
-        FetchRequest::get(url("http://api.expired.test/resource")),
-    );
+    network
+        .start(
+            1,
+            FetchRequest::get(url("http://api.expired.test/resource")),
+        )
+        .expect("test request admitted");
 
     let seen = transport.requests();
     assert_eq!(seen.len(), 1);
@@ -49,7 +51,9 @@ fn request_boundary_purges_all_expired_entries_but_keeps_live_policy() {
     assert_eq!(network.cache().borrow().len(), 3);
 
     clock.set(1_500.0);
-    network.start(1, FetchRequest::get(url("http://live.test/data")));
+    network
+        .start(1, FetchRequest::get(url("http://live.test/data")))
+        .expect("test request admitted");
 
     let seen = transport.requests();
     assert_eq!(seen.len(), 1);

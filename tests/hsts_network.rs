@@ -29,12 +29,16 @@ fn secure_response_learns_hsts_and_later_http_request_is_upgraded() {
     transport.respond_text("https://api.example.test/data", "upgraded");
 
     let network = HstsNetwork::with_new_cache(transport.clone(), clock);
-    network.start(1, FetchRequest::get(url("https://example.test/bootstrap")));
+    network
+        .start(1, FetchRequest::get(url("https://example.test/bootstrap")))
+        .expect("test request admitted");
     let first = network.poll();
     assert_eq!(first.len(), 1);
     assert!(network.cache().borrow().is_known_host("example.test", 0));
 
-    network.start(2, FetchRequest::get(url("http://api.example.test/data")));
+    network
+        .start(2, FetchRequest::get(url("http://api.example.test/data")))
+        .expect("test request admitted");
     let seen = transport.requests();
     assert_eq!(
         seen.last().unwrap().url.to_string(),
@@ -69,13 +73,17 @@ fn oversized_max_age_is_learned_instead_of_treated_as_malformed() {
     transport.respond_text("https://api.overflow.test/data", "upgraded");
 
     let network = HstsNetwork::with_new_cache(transport.clone(), clock.clone());
-    network.start(1, FetchRequest::get(url("https://overflow.test/bootstrap")));
+    network
+        .start(1, FetchRequest::get(url("https://overflow.test/bootstrap")))
+        .expect("test request admitted");
     let first = network.poll();
     assert_eq!(first.len(), 1);
     assert!(network.cache().borrow().is_known_host("overflow.test", 0));
 
     clock.set(9_000_000_000_000.0);
-    network.start(2, FetchRequest::get(url("http://api.overflow.test/data")));
+    network
+        .start(2, FetchRequest::get(url("http://api.overflow.test/data")))
+        .expect("test request admitted");
     assert_eq!(
         transport.requests().last().unwrap().url.to_string(),
         "https://api.overflow.test/data"
@@ -94,11 +102,15 @@ fn upgrade_applies_port_mapping_before_transport_sees_request() {
         .borrow_mut()
         .observe_response(&url("https://example.test/"), "max-age=60", 0);
 
-    network.start(
-        1,
-        FetchRequest::get(url("http://example.test:80/a?q=1#frag")),
-    );
-    network.start(2, FetchRequest::get(url("http://example.test:8080/b")));
+    network
+        .start(
+            1,
+            FetchRequest::get(url("http://example.test:80/a?q=1#frag")),
+        )
+        .expect("test request admitted");
+    network
+        .start(2, FetchRequest::get(url("http://example.test:8080/b")))
+        .expect("test request admitted");
 
     let seen = transport.requests();
     assert_eq!(
@@ -120,7 +132,9 @@ fn expired_policy_stops_upgrading_without_a_separate_purge_step() {
         .observe_response(&url("https://example.test/"), "max-age=1", 0);
     clock.set(1_000.0);
 
-    network.start(1, FetchRequest::get(url("http://example.test/plain")));
+    network
+        .start(1, FetchRequest::get(url("http://example.test/plain")))
+        .expect("test request admitted");
     assert_eq!(
         transport.requests()[0].url.to_string(),
         "http://example.test/plain"
@@ -163,9 +177,15 @@ fn insecure_duplicate_and_failed_responses_cannot_establish_policy() {
     );
 
     let network = HstsNetwork::with_new_cache(transport, clock);
-    network.start(1, FetchRequest::get(url("http://example.test/insecure")));
-    network.start(2, FetchRequest::get(url("https://duplicate.test/")));
-    network.start(3, FetchRequest::get(url("https://failed.test/")));
+    network
+        .start(1, FetchRequest::get(url("http://example.test/insecure")))
+        .expect("test request admitted");
+    network
+        .start(2, FetchRequest::get(url("https://duplicate.test/")))
+        .expect("test request admitted");
+    network
+        .start(3, FetchRequest::get(url("https://failed.test/")))
+        .expect("test request admitted");
     let completions = network.poll();
     assert_eq!(completions.len(), 3);
 
@@ -182,7 +202,9 @@ fn cancellation_is_delegated_to_the_wrapped_backend() {
     let transport = Rc::new(ManualNetwork::new());
     let network = HstsNetwork::with_new_cache(transport.clone(), clock);
 
-    network.start(7, FetchRequest::get(url("http://example.test/slow")));
+    network
+        .start(7, FetchRequest::get(url("http://example.test/slow")))
+        .expect("test request admitted");
     assert_eq!(transport.pending_count(), 1);
     network.cancel(7);
     assert_eq!(transport.pending_count(), 0);

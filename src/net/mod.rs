@@ -23,7 +23,8 @@ pub mod fetch {
     pub use super::fetch_core::{
         file_target_stays_in_directory, reason_phrase, FetchCompletion, FetchError, FetchId,
         FetchRegistry, FetchRequest, FetchResponse, HeaderError, HeaderMap, LocalNetwork,
-        ManualNetwork, Method, NetworkBackend, OfflineNetwork, Origin, MAX_IN_FLIGHT_FETCHES,
+        ManualNetwork, Method, NetworkBackend, OfflineNetwork, Origin, MAX_BACKEND_ADMISSIONS,
+        MAX_IN_FLIGHT_FETCHES,
     };
     pub use super::readiness::{DefaultNetwork, ThreadedNetwork};
 }
@@ -43,7 +44,7 @@ pub use fetch::{
     FetchResponse, HeaderMap, LocalNetwork, ManualNetwork, Method, NetworkBackend, OfflineNetwork,
     Origin, ThreadedNetwork,
 };
-pub(crate) use fetch_core::PageFetchIdCounter;
+pub(crate) use fetch_core::{check_backend_admission, PageFetchIdCounter};
 pub use http::HttpConfig;
 pub use scope::{Requester, SubresourceLoader};
 pub use url::{Url, UrlError};

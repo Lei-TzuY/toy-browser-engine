@@ -54,10 +54,9 @@ fn one_completion(network: &DefaultNetwork) -> FetchCompletion {
 #[test]
 fn single_hop_default_routes_http_through_fetch_once() {
     let network = DefaultNetwork::new_single_hop(Arc::new(DistinctLoader));
-    network.start(
-        1,
-        FetchRequest::get(url("http://example.test/resource")),
-    );
+    network
+        .start(1, FetchRequest::get(url("http://example.test/resource")))
+        .expect("test request admitted");
 
     let completion = one_completion(&network);
     let response = completion.result.expect("response");
@@ -68,7 +67,9 @@ fn single_hop_default_routes_http_through_fetch_once() {
 #[test]
 fn single_hop_default_keeps_non_http_on_the_local_fetch_path() {
     let network = DefaultNetwork::new_single_hop(Arc::new(DistinctLoader));
-    network.start(2, FetchRequest::get(url("demo:///resource")));
+    network
+        .start(2, FetchRequest::get(url("demo:///resource")))
+        .expect("test request admitted");
 
     let completions = network.poll();
     assert_eq!(completions.len(), 1);
@@ -80,10 +81,9 @@ fn single_hop_default_keeps_non_http_on_the_local_fetch_path() {
 #[test]
 fn legacy_default_constructor_keeps_existing_http_fetch_semantics() {
     let network = DefaultNetwork::new(Arc::new(DistinctLoader));
-    network.start(
-        3,
-        FetchRequest::get(url("http://example.test/resource")),
-    );
+    network
+        .start(3, FetchRequest::get(url("http://example.test/resource")))
+        .expect("test request admitted");
 
     let completion = one_completion(&network);
     let response = completion.result.expect("response");
@@ -108,7 +108,9 @@ fn single_hop_default_exposes_a_real_http_redirect() {
 
     let network = DefaultNetwork::new_single_hop(Arc::new(HttpLoader::default()));
     let request_url = url(&format!("http://127.0.0.1:{port}/start"));
-    network.start(4, FetchRequest::get(request_url.clone()));
+    network
+        .start(4, FetchRequest::get(request_url.clone()))
+        .expect("test request admitted");
 
     let completion = one_completion(&network);
     let response = completion.result.expect("wire response");

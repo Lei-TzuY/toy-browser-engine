@@ -705,10 +705,33 @@ impl Document {
         }
         let outbox = self.runtime.fetches.take_outbox();
         let count = outbox.len();
+        let mut rejected = Vec::new();
         for (id, request) in outbox {
-            network.start(id, request);
+            if let Err(error) = network.start(id, request) {
+                rejected.push((id, error));
+            }
+        }
+        // Do not run promise reactions while dispatching the drained outbox:
+        // a reaction may abort another request or queue the next Fetch stage.
+        for (id, error) in rejected {
+            if let Some(pending) = self.runtime.fetches.take(id) {
+                self.runtime.settle_fetch(pending, Err(error));
+                self.run_microtask_checkpoint();
+            }
         }
         count
+    }
+
+    /// Cancel a document-owned request, including a buffered or unsent result.
+    pub(crate) fn cancel_page_fetch(&mut self, id: crate::net::FetchId) -> bool {
+        let Some(pending) = self.runtime.fetches.cancel_id(id) else {
+            return false;
+        };
+        self.network.cancel(id);
+        self.runtime
+            .settle_fetch(pending, Err(crate::net::FetchError::Aborted));
+        self.run_microtask_checkpoint();
+        true
     }
 
     /// Settle the promises of requests that have finished.

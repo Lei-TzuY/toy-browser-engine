@@ -27,11 +27,15 @@ fn malformed_extension_directive_prevents_hsts_learning() {
     transport.respond_text("http://example.test/plain", "plain");
 
     let network = HstsNetwork::with_new_cache(transport.clone(), clock);
-    network.start(1, FetchRequest::get(url("https://example.test/bootstrap")));
+    network
+        .start(1, FetchRequest::get(url("https://example.test/bootstrap")))
+        .expect("test request admitted");
     assert_eq!(network.poll().len(), 1);
     assert!(!network.cache().borrow().is_known_host("example.test", 0));
 
-    network.start(2, FetchRequest::get(url("http://example.test/plain")));
+    network
+        .start(2, FetchRequest::get(url("http://example.test/plain")))
+        .expect("test request admitted");
     assert_eq!(
         transport.requests().last().unwrap().url.to_string(),
         "http://example.test/plain"
@@ -58,14 +62,18 @@ fn valid_unknown_extension_still_allows_hsts_learning() {
     transport.respond_text("https://api.example.test/data", "upgraded");
 
     let network = HstsNetwork::with_new_cache(transport.clone(), clock);
-    network.start(1, FetchRequest::get(url("https://example.test/bootstrap")));
+    network
+        .start(1, FetchRequest::get(url("https://example.test/bootstrap")))
+        .expect("test request admitted");
     assert_eq!(network.poll().len(), 1);
     assert!(network
         .cache()
         .borrow()
         .is_known_host("api.example.test", 0));
 
-    network.start(2, FetchRequest::get(url("http://api.example.test/data")));
+    network
+        .start(2, FetchRequest::get(url("http://api.example.test/data")))
+        .expect("test request admitted");
     assert_eq!(
         transport.requests().last().unwrap().url.to_string(),
         "https://api.example.test/data"

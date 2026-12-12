@@ -240,8 +240,45 @@ impl SessionRedirectNetwork {
     }
 }
 
+impl SessionRedirectNetwork {
+    fn start_owned_hop(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
+        if let Err(error) = self.inner.start(id, request) {
+            if let Some(chain) = self.chains.borrow_mut().remove(&id) {
+                if let Some(preflight) = chain.pending_preflight.as_ref() {
+                    self.clear_redirect_preflight_permissions(&chain, preflight);
+                } else {
+                    self.clear_current_preflight_tuple(&chain);
+                }
+            }
+            self.cookie_policies.remove(id);
+            self.redirect_policies.remove(id);
+            self.cors_redirect_policies.remove(id);
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
 impl NetworkBackend for SessionRedirectNetwork {
-    fn start(&self, id: FetchId, mut request: FetchRequest) {
+    fn start(&self, id: FetchId, mut request: FetchRequest) -> Result<(), FetchError> {
+        let admission = {
+            let chains = self.chains.borrow();
+            let blocked = self.blocked.borrow();
+            crate::net::check_backend_admission(
+                id,
+                chains.contains_key(&id) || blocked.iter().any(|c| c.id == id),
+                chains.len() + blocked.len(),
+                crate::net::fetch::MAX_BACKEND_ADMISSIONS,
+            )
+        };
+        if let Err(error) = admission {
+            if !matches!(error, FetchError::DuplicateRequestId(_)) {
+                self.cookie_policies.remove(id);
+                self.redirect_policies.remove(id);
+                self.cors_redirect_policies.remove(id);
+            }
+            return Err(error);
+        }
         let cookie_policy = self.request_policy(id, &request);
         let redirect_mode = self.redirect_policies.remove(id).unwrap_or_default();
         let request_policy = self.cors_redirect_policies.remove(id);
@@ -270,7 +307,7 @@ impl NetworkBackend for SessionRedirectNetwork {
                     effective_url
                 ))),
             });
-            return;
+            return Ok(());
         }
         Self::prepare_referrer_for_effective_target(&referrer, &mut request, &effective_url);
         request.url = effective_url;
@@ -303,18 +340,16 @@ impl NetworkBackend for SessionRedirectNetwork {
                 planner: RedirectPlanner::default(),
             },
         );
-        self.inner.start(id, request);
+        self.start_owned_hop(id, request)
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
-        let mut completions = std::mem::take(&mut *self.blocked.borrow_mut());
-        completions.extend(self.inner.poll());
-        let mut visible = Vec::new();
+        let mut visible = std::mem::take(&mut *self.blocked.borrow_mut());
+        let completions = self.inner.poll();
 
         for mut completion in completions {
             let id = completion.id;
             let Some(mut chain) = self.chains.borrow_mut().remove(&id) else {
-                visible.push(completion);
                 continue;
             };
 
@@ -393,7 +428,10 @@ impl NetworkBackend for SessionRedirectNetwork {
                     chain.current_request = preflight_request.clone();
                     chain.pending_preflight = Some(preflight);
                     self.chains.borrow_mut().insert(id, chain);
-                    self.inner.start(id, preflight_request);
+                    if let Err(error) = self.start_owned_hop(id, preflight_request) {
+                        completion.result = Err(error);
+                        visible.push(completion);
+                    }
                     continue;
                 }
 
@@ -413,7 +451,10 @@ impl NetworkBackend for SessionRedirectNetwork {
                 chain.current_request = preflight.actual_request.clone();
                 chain.current_preflight_target = Some(preflight.effective_url);
                 self.chains.borrow_mut().insert(id, chain);
-                self.inner.start(id, preflight.actual_request);
+                if let Err(error) = self.start_owned_hop(id, preflight.actual_request) {
+                    completion.result = Err(error);
+                    visible.push(completion);
+                }
                 continue;
             }
 
@@ -720,7 +761,10 @@ impl NetworkBackend for SessionRedirectNetwork {
                             });
                             chain.current_request = preflight_request.clone();
                             self.chains.borrow_mut().insert(id, chain);
-                            self.inner.start(id, preflight_request);
+                            if let Err(error) = self.start_owned_hop(id, preflight_request) {
+                                completion.result = Err(error);
+                                visible.push(completion);
+                            }
                             continue;
                         }
                     }
@@ -732,7 +776,10 @@ impl NetworkBackend for SessionRedirectNetwork {
 
                     chain.current_request = next_request.clone();
                     self.chains.borrow_mut().insert(id, chain);
-                    self.inner.start(id, next_request);
+                    if let Err(error) = self.start_owned_hop(id, next_request) {
+                        completion.result = Err(error);
+                        visible.push(completion);
+                    }
                 }
             }
         }
