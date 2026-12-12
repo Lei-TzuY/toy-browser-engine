@@ -451,13 +451,6 @@ mod tests {
             hsts.clone(),
             clock.clone(),
         );
-        let net_b = SessionNetwork::new_redirecting(
-            Rc::new(ManualNetwork::new()),
-            jar.clone(),
-            hsts.clone(),
-            clock,
-        );
-
         let mut reg_a: FetchRegistry<()> = FetchRegistry::new();
         reg_a.bind_id_counter(page_fetch_id_counter_for_jar(&jar).unwrap());
         let id1 = reg_a
@@ -467,6 +460,12 @@ mod tests {
             )
             .unwrap();
 
+        let net_b = SessionNetwork::new_redirecting(
+            Rc::new(ManualNetwork::new()),
+            jar.clone(),
+            hsts.clone(),
+            clock,
+        );
         let mut reg_b: FetchRegistry<()> = FetchRegistry::new();
         reg_b.bind_id_counter(page_fetch_id_counter_for_jar(&jar).unwrap());
         let id2 = reg_b
