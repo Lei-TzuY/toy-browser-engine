@@ -154,6 +154,9 @@ impl SessionNetwork {
         hsts_cache: HstsCacheRef,
         clock: Rc<dyn Clock>,
     ) -> SessionNetwork {
+        if !hsts_cache.borrow().has_bound_clock() {
+            hsts_cache.borrow_mut().bind_clock(clock.clone());
+        }
         let cookie_policies = CookiePolicyRegistry::new();
         let redirect_guard: Rc<dyn NetworkBackend> =
             Rc::new(SameOriginRedirectNetwork::new(transport));
@@ -190,6 +193,9 @@ impl SessionNetwork {
         hsts_cache: HstsCacheRef,
         clock: Rc<dyn Clock>,
     ) -> SessionNetwork {
+        if !hsts_cache.borrow().has_bound_clock() {
+            hsts_cache.borrow_mut().bind_clock(clock.clone());
+        }
         let cookie_policies = CookiePolicyRegistry::new();
         let redirect_policies = FetchRedirectPolicyRegistry::new();
         let redirect_publication =
@@ -235,7 +241,7 @@ impl SessionNetwork {
         clock: Rc<dyn Clock>,
     ) -> SessionNetwork {
         let cookie_jar = Rc::new(RefCell::new(CookieJar::with_clock(clock.clone())));
-        let hsts_cache = Rc::new(RefCell::new(HstsCache::new()));
+        let hsts_cache = Rc::new(RefCell::new(HstsCache::with_clock(clock.clone())));
         SessionNetwork::new(transport, cookie_jar, hsts_cache, clock)
     }
 
@@ -246,7 +252,7 @@ impl SessionNetwork {
         clock: Rc<dyn Clock>,
     ) -> SessionNetwork {
         let cookie_jar = Rc::new(RefCell::new(CookieJar::with_clock(clock.clone())));
-        let hsts_cache = Rc::new(RefCell::new(HstsCache::new()));
+        let hsts_cache = Rc::new(RefCell::new(HstsCache::with_clock(clock.clone())));
         SessionNetwork::new_redirecting(transport, cookie_jar, hsts_cache, clock)
     }
 

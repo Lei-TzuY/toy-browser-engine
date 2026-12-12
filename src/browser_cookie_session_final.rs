@@ -37,7 +37,7 @@ use crate::fetch_redirect_policy::{
     redirect_policy_registry_for_jar, FetchRedirectMode, FetchRedirectPolicyRegistry,
 };
 use crate::forms::{self, encode_form_entries, Submission, SubmissionMethod};
-use crate::hsts_network::{is_whatwg_ipv4_address, HstsCacheRef};
+use crate::hsts_network::HstsCacheRef;
 use crate::input::{Key, KeyEvent};
 use crate::integrity_policy_headers::IntegrityPolicyContainer;
 use crate::navigation_network::NavigationNetwork;
@@ -157,13 +157,9 @@ impl ReportingAwareNetwork {
     }
 
     fn effective_reporting_url(&self, url: &Url, now_ms: u64) -> Url {
-        let mut cache = self.hsts_cache.borrow_mut();
-        cache.purge_expired(now_ms);
-        if is_whatwg_ipv4_address(url.host()) {
-            url.clone()
-        } else {
-            cache.upgrade_url(url, now_ms)
-        }
+        self.hsts_cache
+            .borrow_mut()
+            .upgrade_url_purging(url, now_ms)
     }
 
     fn configure_request_policy(
@@ -727,6 +723,10 @@ impl Browser {
 
     pub fn hsts_cache(&self) -> crate::hsts_network::HstsCacheRef {
         self.navigation.hsts_cache()
+    }
+
+    pub fn clock(&self) -> Rc<dyn Clock> {
+        self.clock.clone()
     }
 
     pub fn renderer_source_html(&self) -> Option<&str> {

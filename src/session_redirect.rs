@@ -27,8 +27,8 @@ use crate::fetch_cors_redirect::{
 };
 use crate::fetch_redirect_policy::{FetchRedirectMode, FetchRedirectPolicyRegistry};
 use crate::hsts_network::HstsCacheRef;
-use crate::net::{FetchCompletion, FetchError, FetchId, FetchRequest, NetworkBackend, Origin, Url};
 use crate::net::scope::{is_mixed_content, is_mixed_content_origin};
+use crate::net::{FetchCompletion, FetchError, FetchId, FetchRequest, NetworkBackend, Origin, Url};
 use crate::redirect_policy::{RedirectError, RedirectPlanner};
 use crate::referrer_policy::RedirectReferrerState;
 
@@ -101,8 +101,8 @@ impl SessionRedirectNetwork {
 
     fn effective_url(&self, request: &FetchRequest) -> Url {
         self.hsts_cache
-            .borrow()
-            .upgrade_url(&request.url, self.now_ms())
+            .borrow_mut()
+            .upgrade_url_purging(&request.url, self.now_ms())
     }
 
     fn request_policy(&self, id: FetchId, request: &FetchRequest) -> CookieRequestPolicy {
@@ -219,11 +219,14 @@ impl NetworkBackend for SessionRedirectNetwork {
         // http: spelling for a Known HSTS Host is allowed only when the
         // actual wire request is upgraded to https:. Reject before any
         // Cookie, preflight or transport dispatch.
-        if request_policy.as_ref().is_some_and(|policy| {
-            is_mixed_content(&policy.source_url, &effective_url)
-        }) || request.initiator.as_ref().is_some_and(|source| {
-            is_mixed_content_origin(source, &effective_url)
-        }) {
+        if request_policy
+            .as_ref()
+            .is_some_and(|policy| is_mixed_content(&policy.source_url, &effective_url))
+            || request
+                .initiator
+                .as_ref()
+                .is_some_and(|source| is_mixed_content_origin(source, &effective_url))
+        {
             self.cookie_policies.remove(id);
             self.blocked.borrow_mut().push(FetchCompletion {
                 id,
@@ -447,9 +450,11 @@ impl NetworkBackend for SessionRedirectNetwork {
                     let effective_next = self.effective_url(&next_request);
                     // HSTS is applied first. An HTTPS page must not fetch
                     // http: on a later redirect, before cookies or preflight.
-                    if chain.request_policy.as_ref().is_some_and(|policy| {
-                        is_mixed_content(&policy.source_url, &effective_next)
-                    }) {
+                    if chain
+                        .request_policy
+                        .as_ref()
+                        .is_some_and(|policy| is_mixed_content(&policy.source_url, &effective_next))
+                    {
                         completion.result = Err(FetchError::Blocked(format!(
                             "mixed content: HTTPS document cannot follow redirect to {}",
                             effective_next
@@ -612,7 +617,9 @@ impl NetworkBackend for SessionRedirectNetwork {
     }
 
     fn cancel(&self, id: FetchId) {
-        self.blocked.borrow_mut().retain(|completion| completion.id != id);
+        self.blocked
+            .borrow_mut()
+            .retain(|completion| completion.id != id);
         self.chains.borrow_mut().remove(&id);
         self.redirect_policies.remove(id);
         self.cors_redirect_policies.remove(id);

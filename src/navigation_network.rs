@@ -14,10 +14,8 @@ use crate::cookie_network::CookieJarRef;
 use crate::cookie_same_site::SameSiteRequestContext;
 use crate::eventloop::Clock;
 use crate::hsts_network::HstsCacheRef;
-use crate::net::{
-    FetchError, FetchRequest, FetchResponse, LoadError, Method, ResourceLoader, Url,
-};
 use crate::net::scope::is_mixed_content_origin;
+use crate::net::{FetchError, FetchRequest, FetchResponse, LoadError, Method, ResourceLoader, Url};
 use crate::redirect_policy::{RedirectError, RedirectPlanner};
 use crate::referrer_policy::RedirectReferrerState;
 
@@ -53,6 +51,9 @@ impl NavigationNetwork {
         hsts_cache: HstsCacheRef,
         clock: Rc<dyn Clock>,
     ) -> NavigationNetwork {
+        if !hsts_cache.borrow().has_bound_clock() {
+            hsts_cache.borrow_mut().bind_clock(clock.clone());
+        }
         NavigationNetwork {
             loader,
             cookie_jar,
@@ -85,7 +86,9 @@ impl NavigationNetwork {
     /// to `http://same-host/...` can be misclassified as cross-site even though
     /// HSTS upgrades the request to HTTPS before cookie selection.
     pub fn effective_url(&self, url: &Url) -> Url {
-        self.hsts_cache.borrow().upgrade_url(url, self.now_ms())
+        self.hsts_cache
+            .borrow_mut()
+            .upgrade_url_purging(url, self.now_ms())
     }
 
     /// Load the first document in a fresh Browser session while retaining
@@ -145,8 +148,8 @@ impl NavigationNetwork {
             };
 
             let next_effective = self.effective_url(&next.url);
-            chain_same_site = chain_same_site
-                && conservative_same_site(&current.url, &next_effective);
+            chain_same_site =
+                chain_same_site && conservative_same_site(&current.url, &next_effective);
             next.url = next_effective;
 
             let context = SameSiteRequestContext::new(chain_same_site, true, next.method);
@@ -213,9 +216,10 @@ impl NavigationNetwork {
 
         loop {
             let mut effective = self.prepare_request(&current, hop_context);
-            if initiator.as_ref().is_some_and(|source| {
-                is_mixed_content_origin(source, &effective.url)
-            }) {
+            if initiator
+                .as_ref()
+                .is_some_and(|source| is_mixed_content_origin(source, &effective.url))
+            {
                 return Err(FetchError::Blocked(format!(
                     "mixed content: secure document cannot fetch insecure {}",
                     effective.url
@@ -252,8 +256,8 @@ impl NavigationNetwork {
             // SameSite is schemeful. Classify the URL after learned HSTS has
             // transformed it, matching Browser's first-hop classification.
             let next_effective = self.effective_url(&next.url);
-            let chain_same_site = hop_context.same_site
-                && conservative_same_site(&effective.url, &next_effective);
+            let chain_same_site =
+                hop_context.same_site && conservative_same_site(&effective.url, &next_effective);
             next.url = next_effective;
             hop_context = SameSiteRequestContext::new(
                 chain_same_site,
@@ -414,11 +418,8 @@ mod tests {
             0,
         );
         let hsts = Rc::new(RefCell::new(HstsCache::new()));
-        hsts.borrow_mut().observe_response(
-            &url("https://example.test/"),
-            "max-age=60",
-            0,
-        );
+        hsts.borrow_mut()
+            .observe_response(&url("https://example.test/"), "max-age=60", 0);
 
         let navigation = NavigationNetwork::new(loader, jar, hsts, clock);
         let response = navigation
@@ -437,11 +438,8 @@ mod tests {
         let clock = Rc::new(ManualClock::new());
         let jar = Rc::new(RefCell::new(CookieJar::with_clock(clock.clone())));
         let hsts = Rc::new(RefCell::new(HstsCache::new()));
-        hsts.borrow_mut().observe_response(
-            &url("https://example.test/"),
-            "max-age=60",
-            0,
-        );
+        hsts.borrow_mut()
+            .observe_response(&url("https://example.test/"), "max-age=60", 0);
         let navigation = NavigationNetwork::new(loader, jar, hsts, clock);
 
         assert_eq!(
@@ -471,10 +469,7 @@ mod tests {
         let mut request = FetchRequest::get(url("file:///tmp/page.html"));
         request.headers = HeaderMap::new();
         assert!(navigation
-            .fetch(
-                &request,
-                SameSiteRequestContext::same_site(Method::Get),
-            )
+            .fetch(&request, SameSiteRequestContext::same_site(Method::Get),)
             .is_ok());
     }
 }

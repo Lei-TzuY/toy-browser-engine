@@ -16,12 +16,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::cookie_network::CookieJarRef;
 use crate::cookie_same_site::SameSiteRequestContext;
 use crate::cross_origin_resource_policy::{CorpOriginRelation, CrossOriginEmbedderPolicy};
 use crate::document_policy_container::DocumentPolicyContainer;
+use crate::eventloop::Clock;
 use crate::fetch_metadata::{
     apply_fetch_metadata_headers, FetchMetadataDestination, FetchMetadataMode, FetchMetadataSite,
 };
@@ -120,10 +121,13 @@ impl TabSecurityContext {
         let requester = Requester::new(&committed_url, site_root);
         let local_root = requester.local_root().cloned();
         let committed_origin = Origin::of(&committed_url);
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = if hsts_cache.borrow().has_bound_clock() {
+            hsts_cache.borrow().effective_now_ms(0)
+        } else if cookie_jar.borrow().has_bound_clock() {
+            cookie_jar.borrow().effective_now_ms(0)
+        } else {
+            0
+        };
         Self {
             tab_id,
             committed_url,
@@ -135,6 +139,24 @@ impl TabSecurityContext {
             integrity_policy: IntegrityPolicyContainer::default(),
             now_ms,
         }
+    }
+
+    /// Override the monotonic fallback timestamp used when caches have no bound session clock.
+    pub fn with_now_ms(mut self, now_ms: u64) -> Self {
+        self.now_ms = now_ms;
+        self
+    }
+
+    /// Bind this context (and any unbound session caches) to a shared monotonic session clock.
+    pub fn with_clock(mut self, clock: Rc<dyn Clock>) -> Self {
+        if !self.hsts_cache.borrow().has_bound_clock() {
+            self.hsts_cache.borrow_mut().bind_clock(clock.clone());
+        }
+        if !self.cookie_jar.borrow().has_bound_clock() {
+            self.cookie_jar.borrow_mut().bind_clock(clock.clone());
+        }
+        self.now_ms = clock.now_ms().max(0.0) as u64;
+        self
     }
 
     /// Bind policy containers parsed from the final response that committed
@@ -319,7 +341,9 @@ impl BrokerResourceMediator {
 
             // Apply Broker-owned HSTS upgrade for HTTP targets BEFORE authorization.
             let effective_url = if hop_url.scheme() == "http" {
-                ctx.hsts_cache.borrow().upgrade_url(&hop_url, ctx.now_ms)
+                ctx.hsts_cache
+                    .borrow_mut()
+                    .upgrade_url_purging(&hop_url, ctx.now_ms)
             } else {
                 hop_url
             };
