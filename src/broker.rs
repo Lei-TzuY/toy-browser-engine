@@ -329,6 +329,15 @@ impl BrokerResourceMediator {
                         reason: format!("unsupported subresource scheme: {}", hop_url.scheme()),
                     };
                 }
+                if hop_url.scheme() == "demo" && ctx.committed_url.scheme() != "demo" {
+                    return BrokerToRenderer::SubresourceDenied {
+                        request_id: *request_id,
+                        reason: format!(
+                            "a {} document cannot load browser-internal demo:// resources",
+                            ctx.committed_url.scheme()
+                        ),
+                    };
+                }
             } else if !matches!(hop_url.scheme(), "http" | "https") {
                 return BrokerToRenderer::SubresourceDenied {
                     request_id: *request_id,
@@ -367,7 +376,9 @@ impl BrokerResourceMediator {
             }
 
             if !integrity_policy_evaluated {
-                sri_is_local = matches!(effective_url.scheme(), "file" | "demo");
+                sri_is_local = (effective_url.scheme() == "file"
+                    && ctx.committed_url.scheme() == "file")
+                    || (effective_url.scheme() == "demo" && ctx.committed_url.scheme() == "demo");
                 let integrity_decision = evaluate_subresource_integrity_policy(
                     &ctx.integrity_policy,
                     sri_dest,
@@ -400,7 +411,8 @@ impl BrokerResourceMediator {
             if is_ineligible_no_cors_sri(
                 !parsed_integrity.is_absent,
                 crossorigin_attr.is_none(),
-                matches!(effective_url.scheme(), "file" | "demo"),
+                (effective_url.scheme() == "file" && ctx.committed_url.scheme() == "file")
+                    || (effective_url.scheme() == "demo" && ctx.committed_url.scheme() == "demo"),
                 tainted_origin || target_origin != ctx.committed_origin,
             ) {
                 return BrokerToRenderer::SubresourceDenied {

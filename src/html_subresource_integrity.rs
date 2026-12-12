@@ -65,6 +65,22 @@ impl std::error::Error for HtmlSubresourceIntegrityError {}
 /// CORS before transport; same-origin resources can use the ordinary path.
 /// Finally, response bytes are checked before the caller can execute or parse
 /// them.
+fn ensure_demo_scheme_authority(
+    effective_target: &Url,
+    referrer: &DocumentReferrerContext,
+) -> Result<(), HtmlSubresourceIntegrityError> {
+    if effective_target.scheme() == "demo"
+        && referrer
+            .source()
+            .is_none_or(|source| source.scheme() != "demo")
+    {
+        return Err(HtmlSubresourceIntegrityError::Network(
+            "non-demo document cannot load browser-internal demo:// resources".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn fetch_html_subresource_with_integrity(
     navigation: &NavigationNetwork,
     referrer: &DocumentReferrerContext,
@@ -76,6 +92,7 @@ pub fn fetch_html_subresource_with_integrity(
     integrity_metadata: &str,
 ) -> Result<HtmlSubresourceIntegrityResult, HtmlSubresourceIntegrityError> {
     let effective_target = navigation.effective_url(url);
+    ensure_demo_scheme_authority(&effective_target, referrer)?;
     let same_origin = referrer
         .source()
         .is_some_and(|source| Origin::of(source) == Origin::of(&effective_target));
@@ -208,6 +225,7 @@ pub fn fetch_html_subresource_with_integrity_reporting(
     integrity_metadata: &str,
 ) -> Result<HtmlSubresourceIntegrityResult, HtmlSubresourceIntegrityError> {
     let effective_target = navigation.effective_url(url);
+    ensure_demo_scheme_authority(&effective_target, referrer)?;
     let same_origin = referrer
         .source()
         .is_some_and(|source| Origin::of(source) == Origin::of(&effective_target));
