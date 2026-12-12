@@ -188,7 +188,10 @@ impl ReportingAwareNetwork {
     }
 
     fn destinations_match(expected: &Url, actual: &Url) -> bool {
-        actual.scheme() == expected.scheme() && Origin::of(actual) == Origin::of(expected)
+        actual.scheme() == expected.scheme()
+            && Origin::of(actual) == Origin::of(expected)
+            && actual.path() == expected.path()
+            && actual.query() == expected.query()
     }
 
     fn dispatch_reporting_request(

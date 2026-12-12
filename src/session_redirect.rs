@@ -18,8 +18,9 @@ use crate::fetch_cors::{
 };
 use crate::fetch_cors_preflight::{
     build_preflight_request, cache_allows as preflight_cache_allows,
-    clear_permissions as clear_preflight_permissions, preflight_cookie_policy,
-    store_permissions as store_preflight_permissions, validate_preflight_response,
+    clear_permissions as clear_preflight_permissions, is_transient_preflight_http_status,
+    preflight_cookie_policy, store_permissions as store_preflight_permissions,
+    validate_preflight_response,
 };
 use crate::fetch_cors_redirect::{
     FetchCorsRedirectPolicy, FetchCorsRedirectPolicyRegistry, FetchCredentialsMode,
@@ -28,7 +29,9 @@ use crate::fetch_cors_redirect::{
 use crate::fetch_redirect_policy::{FetchRedirectMode, FetchRedirectPolicyRegistry};
 use crate::hsts_network::HstsCacheRef;
 use crate::net::scope::{is_mixed_content, is_mixed_content_origin};
-use crate::net::{FetchCompletion, FetchError, FetchId, FetchRequest, NetworkBackend, Origin, Url};
+use crate::net::{
+    FetchCompletion, FetchError, FetchId, FetchRequest, FetchResponse, NetworkBackend, Origin, Url,
+};
 use crate::redirect_policy::{RedirectError, RedirectPlanner};
 use crate::referrer_policy::RedirectReferrerState;
 
@@ -177,6 +180,30 @@ impl SessionRedirectNetwork {
         clear_preflight_permissions(&self.cookie_jar, &partition_key, &chain.cors_origin, target);
     }
 
+    fn clear_redirect_preflight_permissions(
+        &self,
+        chain: &RedirectChain,
+        preflight: &RedirectPreflight,
+    ) {
+        let Some(partition_key) = Self::preflight_partition_key(chain) else {
+            return;
+        };
+        clear_preflight_permissions(
+            &self.cookie_jar,
+            &partition_key,
+            &preflight.serialized_origin,
+            &preflight.actual_request.url,
+        );
+        if preflight.effective_url != preflight.actual_request.url {
+            clear_preflight_permissions(
+                &self.cookie_jar,
+                &partition_key,
+                &preflight.serialized_origin,
+                &preflight.effective_url,
+            );
+        }
+    }
+
     fn current_cors_response_must_pass(chain: &RedirectChain) -> bool {
         let Some(policy) = &chain.request_policy else {
             return false;
@@ -310,14 +337,7 @@ impl NetworkBackend for SessionRedirectNetwork {
                 if response.url.scheme() != preflight.effective_url.scheme()
                     || Origin::of(&response.url) != Origin::of(&preflight.effective_url)
                 {
-                    if let Some(partition_key) = Self::preflight_partition_key(&chain) {
-                        clear_preflight_permissions(
-                            &self.cookie_jar,
-                            &partition_key,
-                            &preflight.serialized_origin,
-                            &preflight.actual_request.url,
-                        );
-                    }
+                    self.clear_redirect_preflight_permissions(&chain, &preflight);
                     completion.result = Err(FetchError::Blocked(
                         "CORS: redirect preflight destination did not match authorized target"
                             .into(),
@@ -332,14 +352,7 @@ impl NetworkBackend for SessionRedirectNetwork {
                     &preflight.requested_headers,
                     response,
                 ) {
-                    if let Some(partition_key) = Self::preflight_partition_key(&chain) {
-                        clear_preflight_permissions(
-                            &self.cookie_jar,
-                            &partition_key,
-                            &preflight.serialized_origin,
-                            &preflight.actual_request.url,
-                        );
-                    }
+                    self.clear_redirect_preflight_permissions(&chain, &preflight);
                     completion.result = Err(error);
                     visible.push(completion);
                     continue;
@@ -347,14 +360,7 @@ impl NetworkBackend for SessionRedirectNetwork {
 
                 let current_effective = self.effective_url(&preflight.actual_request);
                 if current_effective != preflight.effective_url {
-                    if let Some(partition_key) = Self::preflight_partition_key(&chain) {
-                        clear_preflight_permissions(
-                            &self.cookie_jar,
-                            &partition_key,
-                            &preflight.serialized_origin,
-                            &preflight.actual_request.url,
-                        );
-                    }
+                    self.clear_redirect_preflight_permissions(&chain, &preflight);
                     let mixed = chain.request_policy.as_ref().is_some_and(|policy| {
                         is_mixed_content(&policy.source_url, &current_effective)
                     });
@@ -416,6 +422,25 @@ impl NetworkBackend for SessionRedirectNetwork {
             match next {
                 Ok(None) => {
                     if let Ok(response) = &mut completion.result {
+                        let preserve_transient_preflight_status =
+                            Self::is_preflight(&chain.current_request)
+                                && chain.planner.followed() == 0
+                                && is_transient_preflight_http_status(response.status);
+                        if preserve_transient_preflight_status {
+                            self.clear_current_preflight_tuple(&chain);
+                            let mut sanitized = FetchResponse::synthetic(
+                                response.url.clone(),
+                                response.status,
+                                None,
+                                Vec::new(),
+                            );
+                            if let Some(retry_after) = response.headers.get("retry-after") {
+                                sanitized.headers.insert_raw("retry-after", &retry_after);
+                            }
+                            *response = sanitized;
+                            visible.push(completion);
+                            continue;
+                        }
                         if chain.cors_tainted
                             && chain
                                 .request_policy
