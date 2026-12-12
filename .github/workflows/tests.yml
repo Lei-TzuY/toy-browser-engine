@@ -72,15 +72,6 @@ jobs:
             fi
           fi
 
-          if [[ -z "$resolved_base" ]]; then
-            if [[ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" == "true" ]]; then
-              git fetch --no-tags --depth=2 origin "$GITHUB_SHA" 2>/dev/null || true
-            fi
-            if git rev-parse --verify "${GITHUB_SHA}^1^{commit}" >/dev/null 2>&1; then
-              resolved_base="$(git rev-parse "${GITHUB_SHA}^1")"
-            fi
-          fi
-
           rust_files=()
           if [[ -n "$resolved_base" && "$resolved_base" != "$GITHUB_SHA" ]]; then
             echo "Formatting diff base: ${resolved_base}..${GITHUB_SHA}"
@@ -93,7 +84,7 @@ jobs:
               fallback_full=1
             fi
           else
-            echo "::warning::Unable to establish a reliable diff base (BASE_SHA=${base_sha}); falling back to conservative Rust formatting check"
+            echo "::warning::Unable to establish a complete diff base (BASE_SHA=${base_sha}); falling back to conservative full Rust formatting check"
             fallback_full=1
           fi
 
@@ -115,10 +106,8 @@ jobs:
             exit 0
           fi
 
-          printf 'Formatting audit (%d files):
-' "${#existing_files[@]}"
-          printf '  %s
-' "${existing_files[@]}"
+          printf 'Formatting audit (%d files):\n' "${#existing_files[@]}"
+          printf '  %s\n' "${existing_files[@]}"
           rustfmt --edition 2021 --check --config skip_children=true "${existing_files[@]}"
       - name: Run Clippy baseline audit (report warnings without gating legacy debt)
         run: cargo clippy --locked --all-targets --message-format=short
