@@ -683,11 +683,13 @@ impl NetworkBackend for SessionRedirectNetwork {
         self.blocked
             .borrow_mut()
             .retain(|completion| completion.id != id);
-        self.chains.borrow_mut().remove(&id);
+        let in_inner = self.chains.borrow_mut().remove(&id).is_some();
         self.redirect_policies.remove(id);
         self.cors_redirect_policies.remove(id);
         self.cookie_policies.remove(id);
-        self.inner.cancel(id);
+        if in_inner {
+            self.inner.cancel(id);
+        }
     }
 
     fn is_busy(&self) -> bool {

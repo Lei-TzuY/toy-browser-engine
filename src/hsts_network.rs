@@ -7,7 +7,6 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::eventloop::Clock;
-pub(crate) use crate::hsts::is_whatwg_ipv4_address;
 use crate::hsts::HstsCache;
 use crate::net::{FetchCompletion, FetchId, FetchRequest, NetworkBackend};
 

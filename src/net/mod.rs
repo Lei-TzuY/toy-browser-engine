@@ -43,6 +43,7 @@ pub use fetch::{
     FetchResponse, HeaderMap, LocalNetwork, ManualNetwork, Method, NetworkBackend, OfflineNetwork,
     Origin, ThreadedNetwork,
 };
+pub(crate) use fetch_core::PageFetchIdCounter;
 pub use http::HttpConfig;
 pub use scope::{Requester, SubresourceLoader};
 pub use url::{Url, UrlError};

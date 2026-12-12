@@ -32,8 +32,8 @@ use crate::net::fetch::{
     file_target_stays_in_directory, FetchError, FetchRequest, FetchResponse, HeaderMap, Method,
     Origin,
 };
-use crate::net::Url;
 use crate::net::scope::is_mixed_content;
+use crate::net::Url;
 use crate::referrer_policy::{RedirectReferrerState, ReferrerPolicy};
 
 use super::host::{
@@ -121,7 +121,10 @@ impl JsRuntime {
                     self.referrer_policy,
                 );
                 let redirect_context = fetch_redirect_context(&request, environment_url, referrer);
-                if signal.as_ref().is_some_and(|state| state.aborted_at(self.now_ms)) {
+                if signal
+                    .as_ref()
+                    .is_some_and(|state| state.aborted_at(self.now_ms))
+                {
                     self.reject_with(&promise, &FetchError::Aborted);
                 } else if let Err(error) = consume_fetch_input_body(&args) {
                     self.reject_with(&promise, &error);
@@ -195,7 +198,10 @@ impl JsRuntime {
             stage,
         } = pending;
 
-        if signal.as_ref().is_some_and(|state| state.aborted_at(self.now_ms)) {
+        if signal
+            .as_ref()
+            .is_some_and(|state| state.aborted_at(self.now_ms))
+        {
             self.reject_with(&promise, &FetchError::Aborted);
             return;
         }
@@ -394,6 +400,11 @@ impl JsRuntime {
     ) -> Result<(), FetchError> {
         let redirect = pending.redirect;
         let redirect_context = pending.redirect_context.clone();
+        if let Some(counter) =
+            crate::session_network::page_fetch_id_counter_for_jar(&self.cookie_jar)
+        {
+            self.fetches.bind_id_counter(counter);
+        }
         let id = self.fetches.start(request, pending)?;
         if let Some(registry) = policy_registry_for_jar(&self.cookie_jar) {
             registry.set(id, cookie_policy);
@@ -906,9 +917,7 @@ impl JsRuntime {
             Builtin::AbortControllerCtor => {
                 host_value(HostObject::AbortController(AbortState::new()))
             }
-            Builtin::AbortSignalCtor => {
-                host_value(HostObject::AbortSignal(AbortState::new()))
-            }
+            Builtin::AbortSignalCtor => host_value(HostObject::AbortSignal(AbortState::new())),
             Builtin::URLCtor => {
                 let url_str = to_string(args.first().unwrap_or(&JsValue::Undefined));
                 let base_str = args.get(1).map(to_string);
@@ -1265,13 +1274,25 @@ impl JsRuntime {
             HostObject::MutationRecord(record) => match prop {
                 "type" => JsValue::Str(record.type_name.clone()),
                 "target" => JsValue::Str(record.target_id.clone()),
-                "attributeName" => record.attribute_name.as_ref().map(|s| JsValue::Str(s.clone())).unwrap_or(JsValue::Null),
+                "attributeName" => record
+                    .attribute_name
+                    .as_ref()
+                    .map(|s| JsValue::Str(s.clone()))
+                    .unwrap_or(JsValue::Null),
                 "addedNodes" => {
-                    let arr: Vec<JsValue> = record.added_nodes.iter().map(|n| JsValue::Str(n.clone())).collect();
+                    let arr: Vec<JsValue> = record
+                        .added_nodes
+                        .iter()
+                        .map(|n| JsValue::Str(n.clone()))
+                        .collect();
                     JsValue::Array(Rc::new(RefCell::new(arr)))
                 }
                 "removedNodes" => {
-                    let arr: Vec<JsValue> = record.removed_nodes.iter().map(|n| JsValue::Str(n.clone())).collect();
+                    let arr: Vec<JsValue> = record
+                        .removed_nodes
+                        .iter()
+                        .map(|n| JsValue::Str(n.clone()))
+                        .collect();
                     JsValue::Array(Rc::new(RefCell::new(arr)))
                 }
                 _ => JsValue::Undefined,
@@ -1587,15 +1608,24 @@ impl JsRuntime {
             HostObject::MutationObserver(data) => match prop {
                 "observe" => {
                     let target_id = args.first().map(to_string).unwrap_or_default();
-                    let (child_list, attributes, character_data, subtree) = if let Some(JsValue::Object(opts)) = args.get(1) {
-                        let cl = object_get(opts, "childList").map(|v| truthy(&v)).unwrap_or(false);
-                        let attr = object_get(opts, "attributes").map(|v| truthy(&v)).unwrap_or(false);
-                        let cd = object_get(opts, "characterData").map(|v| truthy(&v)).unwrap_or(false);
-                        let st = object_get(opts, "subtree").map(|v| truthy(&v)).unwrap_or(false);
-                        (cl, attr, cd, st)
-                    } else {
-                        (true, false, false, false)
-                    };
+                    let (child_list, attributes, character_data, subtree) =
+                        if let Some(JsValue::Object(opts)) = args.get(1) {
+                            let cl = object_get(opts, "childList")
+                                .map(|v| truthy(&v))
+                                .unwrap_or(false);
+                            let attr = object_get(opts, "attributes")
+                                .map(|v| truthy(&v))
+                                .unwrap_or(false);
+                            let cd = object_get(opts, "characterData")
+                                .map(|v| truthy(&v))
+                                .unwrap_or(false);
+                            let st = object_get(opts, "subtree")
+                                .map(|v| truthy(&v))
+                                .unwrap_or(false);
+                            (cl, attr, cd, st)
+                        } else {
+                            (true, false, false, false)
+                        };
                     let mut d = data.borrow_mut();
                     d.targets.retain(|t| t.target_id != target_id);
                     d.targets.push(MutationObserverTarget {
@@ -1606,11 +1636,21 @@ impl JsRuntime {
                         subtree,
                     });
                     d.records.push(MutationRecordData {
-                        type_name: if child_list { "childList".to_string() } else if attributes { "attributes".to_string() } else { "characterData".to_string() },
+                        type_name: if child_list {
+                            "childList".to_string()
+                        } else if attributes {
+                            "attributes".to_string()
+                        } else {
+                            "characterData".to_string()
+                        },
                         target_id,
                         added_nodes: Vec::new(),
                         removed_nodes: Vec::new(),
-                        attribute_name: if attributes { Some("class".to_string()) } else { None },
+                        attribute_name: if attributes {
+                            Some("class".to_string())
+                        } else {
+                            None
+                        },
                     });
                     JsValue::Undefined
                 }
@@ -1623,9 +1663,10 @@ impl JsRuntime {
                 "takeRecords" => {
                     let mut d = data.borrow_mut();
                     let records = std::mem::take(&mut d.records);
-                    let items: Vec<JsValue> = records.into_iter().map(|rec| {
-                        host_value(HostObject::MutationRecord(rec))
-                    }).collect();
+                    let items: Vec<JsValue> = records
+                        .into_iter()
+                        .map(|rec| host_value(HostObject::MutationRecord(rec)))
+                        .collect();
                     JsValue::Array(Rc::new(RefCell::new(items)))
                 }
                 _ => JsValue::Undefined,

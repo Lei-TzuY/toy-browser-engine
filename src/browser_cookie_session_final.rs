@@ -7,7 +7,7 @@
 //  part of session state, just like history, localStorage and the network.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,6 +41,7 @@ use crate::hsts_network::HstsCacheRef;
 use crate::input::{Key, KeyEvent};
 use crate::integrity_policy_headers::IntegrityPolicyContainer;
 use crate::navigation_network::NavigationNetwork;
+use crate::net::fetch::MAX_IN_FLIGHT_FETCHES;
 use crate::net::{
     DefaultNetwork, FetchCompletion, FetchError, FetchId, FetchRequest, FetchResponse, HeaderMap,
     LoadError, Method, NetworkBackend, Origin, ResourceLoader, Url,
@@ -54,7 +55,7 @@ use crate::reporting_scheduler::{
 };
 use crate::script::interp::{EventInit, JsValue, StorageRef};
 use crate::script::NodePath;
-use crate::session_network::SessionNetwork;
+use crate::session_network::{page_fetch_id_counter_for_jar, SessionNetwork};
 use crate::validation;
 
 /// How long one idle turn of [`Browser::settle_network`] waits on the network
@@ -62,6 +63,8 @@ use crate::validation;
 const NETWORK_WAIT: Duration = Duration::from_millis(250);
 const REPORTING_USER_AGENT: &str = "toy-browser/1.0";
 const MAX_REPORTING_PREFLIGHT_REEVALUATIONS: u8 = 2;
+/// Defensive bound on un-drained page completions buffered during `pump_reporting_with_poll()`.
+const MAX_BUFFERED_PAGE_COMPLETIONS: usize = MAX_IN_FLIGHT_FETCHES * 4;
 /// Keep report delivery from previous documents bounded across the whole session.
 pub const MAX_RETIRED_REPORTING_COORDINATORS: usize = 4;
 
@@ -140,6 +143,7 @@ struct ReportingAwareNetwork {
     pending_preflights: RefCell<HashMap<FetchId, ReportingPreflight>>,
     approved_preflights: RefCell<HashMap<FetchId, (String, Url)>>,
     expected_reporting_targets: RefCell<HashMap<FetchId, Url>>,
+    active_inner_ids: RefCell<HashSet<FetchId>>,
     reporting_completions: RefCell<Vec<FetchCompletion>>,
     page_completions: RefCell<Vec<FetchCompletion>>,
 }
@@ -165,9 +169,15 @@ impl ReportingAwareNetwork {
             pending_preflights: RefCell::new(HashMap::new()),
             approved_preflights: RefCell::new(HashMap::new()),
             expected_reporting_targets: RefCell::new(HashMap::new()),
+            active_inner_ids: RefCell::new(HashSet::new()),
             reporting_completions: RefCell::new(Vec::new()),
             page_completions: RefCell::new(Vec::new()),
         }
+    }
+
+    fn start_inner(&self, id: FetchId, request: FetchRequest) {
+        self.active_inner_ids.borrow_mut().insert(id);
+        self.inner.start(id, request);
     }
 
     fn effective_reporting_url(&self, url: &Url, now_ms: u64) -> Url {
@@ -257,7 +267,7 @@ impl ReportingAwareNetwork {
                         reevaluations_remaining,
                     },
                 );
-                self.inner.start(id, preflight_request);
+                self.start_inner(id, preflight_request);
                 return;
             }
         }
@@ -285,7 +295,7 @@ impl ReportingAwareNetwork {
         self.expected_reporting_targets
             .borrow_mut()
             .insert(id, effective_url);
-        self.inner.start(id, request);
+        self.start_inner(id, request);
     }
 
     fn configure_request_policy(
@@ -336,13 +346,18 @@ impl ReportingAwareNetwork {
     }
 
     fn push_page_completion(&self, completion: FetchCompletion) {
-        self.page_completions.borrow_mut().push(completion);
+        let mut pages = self.page_completions.borrow_mut();
+        while pages.len() >= MAX_BUFFERED_PAGE_COMPLETIONS {
+            pages.remove(0);
+        }
+        pages.push(completion);
     }
 
     fn poll_inner(&self) {
         for mut completion in self.inner.poll() {
+            self.active_inner_ids.borrow_mut().remove(&completion.id);
             if !is_reporting_fetch_id(completion.id) {
-                self.page_completions.borrow_mut().push(completion);
+                self.push_page_completion(completion);
                 continue;
             }
 
@@ -493,7 +508,7 @@ impl ReportingAwareNetwork {
             self.expected_reporting_targets
                 .borrow_mut()
                 .insert(completion.id, pending.authorized_url);
-            self.inner.start(completion.id, pending.actual_request);
+            self.start_inner(completion.id, pending.actual_request);
         }
     }
 }
@@ -501,7 +516,7 @@ impl ReportingAwareNetwork {
 impl NetworkBackend for ReportingAwareNetwork {
     fn start(&self, id: FetchId, request: FetchRequest) {
         if !is_reporting_fetch_id(id) {
-            self.inner.start(id, request);
+            self.start_inner(id, request);
             return;
         }
 
@@ -523,7 +538,18 @@ impl NetworkBackend for ReportingAwareNetwork {
         self.page_completions
             .borrow_mut()
             .retain(|completion| completion.id != id);
-        self.inner.cancel(id);
+        if let Some(registry) = self.cookie_policy_registry.as_ref() {
+            registry.remove(id);
+        }
+        if let Some(registry) = self.cors_redirect_policy_registry.as_ref() {
+            registry.remove(id);
+        }
+        if let Some(registry) = self.redirect_policy_registry.as_ref() {
+            registry.remove(id);
+        }
+        if self.active_inner_ids.borrow_mut().remove(&id) {
+            self.inner.cancel(id);
+        }
     }
 
     fn is_busy(&self) -> bool {
@@ -774,6 +800,9 @@ impl Browser {
                 Some(url),
             )
         };
+        if let Some(counter) = page_fetch_id_counter_for_jar(&cookie_jar) {
+            document.runtime.fetches.bind_id_counter(counter);
+        }
         document.set_network(network.clone());
         let epoch = clock.now_ms();
         Ok(Browser {
@@ -1420,6 +1449,9 @@ impl Browser {
         // Reassert the invariant here as well for any future replacement path
         // that hands Browser an already-built Document.
         document.runtime.cookie_jar = self.cookie_jar.clone();
+        if let Some(counter) = page_fetch_id_counter_for_jar(&self.cookie_jar) {
+            document.runtime.fetches.bind_id_counter(counter);
+        }
         document.set_network(self.network.clone());
         self.document = document;
         self.document_referrer = document_referrer;

@@ -2,9 +2,9 @@
 //  session_network.rs — canonical browser-session network stack
 // ============================================================
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use crate::cookie::CookieJar;
@@ -16,8 +16,70 @@ use crate::fetch_cors_redirect::{
 use crate::fetch_redirect_policy::{FetchRedirectPolicyPublication, FetchRedirectPolicyRegistry};
 use crate::hsts::HstsCache;
 use crate::hsts_network::{HstsCacheRef, HstsNetwork};
-use crate::net::{FetchCompletion, FetchError, FetchId, FetchRequest, NetworkBackend, Origin};
+use crate::net::{
+    FetchCompletion, FetchError, FetchId, FetchRequest, NetworkBackend, Origin, PageFetchIdCounter,
+};
 use crate::session_redirect::SessionRedirectNetwork;
+
+thread_local! {
+    static PAGE_FETCH_IDS_BY_JAR: RefCell<HashMap<usize, Vec<Weak<Cell<FetchId>>>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn jar_identity(jar: &CookieJarRef) -> usize {
+    Rc::as_ptr(jar) as usize
+}
+
+struct PageFetchIdPublication {
+    jar: CookieJarRef,
+    counter: PageFetchIdCounter,
+}
+
+impl PageFetchIdPublication {
+    fn new(jar: CookieJarRef, counter: PageFetchIdCounter) -> Self {
+        let key = jar_identity(&jar);
+        PAGE_FETCH_IDS_BY_JAR.with(|all| {
+            let mut all = all.borrow_mut();
+            let stack = all.entry(key).or_default();
+            stack.retain(|weak| weak.strong_count() > 0);
+            stack.push(Rc::downgrade(&counter));
+        });
+        Self { jar, counter }
+    }
+}
+
+impl Drop for PageFetchIdPublication {
+    fn drop(&mut self) {
+        let key = jar_identity(&self.jar);
+        PAGE_FETCH_IDS_BY_JAR.with(|all| {
+            let mut all = all.borrow_mut();
+            let remove_key = if let Some(stack) = all.get_mut(&key) {
+                stack.retain(|weak| {
+                    let Some(candidate) = weak.upgrade() else {
+                        return false;
+                    };
+                    !Rc::ptr_eq(&self.counter, &candidate)
+                });
+                stack.is_empty()
+            } else {
+                false
+            };
+            if remove_key {
+                all.remove(&key);
+            }
+        });
+    }
+}
+
+pub(crate) fn page_fetch_id_counter_for_jar(jar: &CookieJarRef) -> Option<PageFetchIdCounter> {
+    let key = jar_identity(jar);
+    PAGE_FETCH_IDS_BY_JAR.with(|all| {
+        let mut all = all.borrow_mut();
+        let stack = all.get_mut(&key)?;
+        stack.retain(|weak| weak.strong_count() > 0);
+        stack.last()?.upgrade()
+    })
+}
 
 /// Async Fetch currently implements same-origin mode only. The legacy session
 /// constructor keeps its existing final-response redirect guard so embedders
@@ -141,6 +203,7 @@ pub struct SessionNetwork {
     cookie_jar: CookieJarRef,
     hsts_cache: HstsCacheRef,
     cookie_policies: CookiePolicyRegistry,
+    _page_fetch_ids: PageFetchIdPublication,
     _redirect_policy_publication: Option<FetchRedirectPolicyPublication>,
     _cors_redirect_policy_publication: Option<FetchCorsRedirectPolicyPublication>,
 }
@@ -158,6 +221,8 @@ impl SessionNetwork {
             hsts_cache.borrow_mut().bind_clock(clock.clone());
         }
         let cookie_policies = CookiePolicyRegistry::new();
+        let page_fetch_id_publication =
+            PageFetchIdPublication::new(cookie_jar.clone(), Rc::new(Cell::new(1)));
         let redirect_guard: Rc<dyn NetworkBackend> =
             Rc::new(SameOriginRedirectNetwork::new(transport));
         let cookie: Rc<dyn NetworkBackend> = Rc::new(CookieNetwork::with_policy_registry(
@@ -173,6 +238,7 @@ impl SessionNetwork {
             cookie_jar,
             hsts_cache,
             cookie_policies,
+            _page_fetch_ids: page_fetch_id_publication,
             _redirect_policy_publication: None,
             _cors_redirect_policy_publication: None,
         }
@@ -197,6 +263,8 @@ impl SessionNetwork {
             hsts_cache.borrow_mut().bind_clock(clock.clone());
         }
         let cookie_policies = CookiePolicyRegistry::new();
+        let page_fetch_id_publication =
+            PageFetchIdPublication::new(cookie_jar.clone(), Rc::new(Cell::new(1)));
         let redirect_policies = FetchRedirectPolicyRegistry::new();
         let redirect_publication =
             FetchRedirectPolicyPublication::new(cookie_jar.clone(), redirect_policies.clone());
@@ -229,6 +297,7 @@ impl SessionNetwork {
             cookie_jar,
             hsts_cache,
             cookie_policies,
+            _page_fetch_ids: page_fetch_id_publication,
             _redirect_policy_publication: Some(redirect_publication),
             _cors_redirect_policy_publication: Some(cors_redirect_publication),
         }
