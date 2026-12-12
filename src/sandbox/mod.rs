@@ -385,7 +385,10 @@ impl ConfinedChild {
     }
 
     /// Receive one raw frame without role decode (used in negative tests).
-    pub fn recv_raw_timeout(&mut self, timeout: Duration) -> Result<crate::ipc::RawFrame, IpcError> {
+    pub fn recv_raw_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<crate::ipc::RawFrame, IpcError> {
         self.inner.reader().recv_raw_timeout(timeout)
     }
 
@@ -409,11 +412,12 @@ impl ConfinedChild {
                         "ping nonce mismatch: expected {nonce}, got {got}"
                     )));
                 }
-                let mut rep = ConfinementReport::from_json_line(&confinement_json).ok_or_else(|| {
-                    IpcError::BrokenPipe(
-                        "renderer returned a malformed confinement report".into(),
-                    )
-                })?;
+                let mut rep =
+                    ConfinementReport::from_json_line(&confinement_json).ok_or_else(|| {
+                        IpcError::BrokenPipe(
+                            "renderer returned a malformed confinement report".into(),
+                        )
+                    })?;
                 if rep.pid == 0 {
                     rep.pid = pid;
                 }
@@ -425,7 +429,8 @@ impl ConfinedChild {
                 if self.launch_report.windows_job_ui_restricted {
                     rep.windows_job_ui_restricted = true;
                 }
-                if self.launch_report.windows_appcontainer_active && !rep.windows_appcontainer_active
+                if self.launch_report.windows_appcontainer_active
+                    && !rep.windows_appcontainer_active
                 {
                     rep.windows_appcontainer_sid =
                         self.launch_report.windows_appcontainer_sid.clone();
@@ -474,7 +479,6 @@ fn _keep_imports(_: &TimedFrameReader, _: &fn(&mut Vec<u8>, u16, &[u8]) -> Resul
     let _ = decode_renderer_message;
 }
 
-
 impl ConfinementReport {
     /// Whether the live worker report satisfies the minimum platform-specific
     /// isolation required before any untrusted document is sent to the worker.
@@ -493,9 +497,7 @@ impl ConfinementReport {
                     && self.windows_child_process_restricted
                     && self.windows_job_ui_restricted
             }
-            "linux" => {
-                self.confined && self.linux_no_new_privs && self.linux_seccomp_active
-            }
+            "linux" => self.confined && self.linux_no_new_privs && self.linux_seccomp_active,
             _ => false,
         }
     }
