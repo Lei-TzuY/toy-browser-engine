@@ -1650,4 +1650,34 @@ mod tests {
         let completions = network.poll();
         assert!(matches!(completions[0].result, Err(FetchError::Io(_))));
     }
+
+    #[test]
+    fn bind_id_counter_clamps_above_local_pending_and_cancelled_ids() {
+        let mut registry: FetchRegistry<u32> = FetchRegistry::new().with_limit(20);
+        assert_eq!(registry.limit(), MAX_IN_FLIGHT_FETCHES);
+
+        let id1 = registry
+            .start(FetchRequest::get(url("http://x/1")), 1)
+            .unwrap();
+        let id2 = registry
+            .start(FetchRequest::get(url("http://x/2")), 2)
+            .unwrap();
+        assert_eq!((id1, id2), (1, 2));
+        let _ = registry.take_where(|h| *h == 2);
+
+        let low_counter = Rc::new(Cell::new(1));
+        registry.bind_id_counter(low_counter.clone());
+        assert_eq!(low_counter.get(), 3);
+        let id3 = registry
+            .start(FetchRequest::get(url("http://x/3")), 3)
+            .unwrap();
+        assert_eq!(id3, 3);
+
+        let boundary_counter = Rc::new(Cell::new(PAGE_FETCH_ID_END_EXCLUSIVE));
+        registry.bind_id_counter(boundary_counter);
+        assert!(matches!(
+            registry.start(FetchRequest::get(url("http://x/4")), 4),
+            Err(FetchError::TooManyRequests)
+        ));
+    }
 }

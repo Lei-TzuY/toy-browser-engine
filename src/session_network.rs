@@ -432,3 +432,73 @@ impl NetworkBackend for SessionNetwork {
         self.network.wait(timeout)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eventloop::ManualClock;
+    use crate::net::{FetchRegistry, ManualNetwork, Url};
+
+    #[test]
+    fn shared_cookie_jar_reuses_monotonic_counter_and_survives_sibling_drop() {
+        let clock: Rc<dyn Clock> = Rc::new(ManualClock::new());
+        let jar: CookieJarRef = Rc::new(RefCell::new(CookieJar::with_clock(clock.clone())));
+        let hsts: HstsCacheRef = Rc::new(RefCell::new(HstsCache::with_clock(clock.clone())));
+
+        let net_a = SessionNetwork::new_redirecting(
+            Rc::new(ManualNetwork::new()),
+            jar.clone(),
+            hsts.clone(),
+            clock.clone(),
+        );
+        let net_b = SessionNetwork::new_redirecting(
+            Rc::new(ManualNetwork::new()),
+            jar.clone(),
+            hsts.clone(),
+            clock,
+        );
+
+        let mut reg_a: FetchRegistry<()> = FetchRegistry::new();
+        reg_a.bind_id_counter(page_fetch_id_counter_for_jar(&jar).unwrap());
+        let id1 = reg_a
+            .start(FetchRequest::get(Url::parse("https://a.test/1").unwrap()), ())
+            .unwrap();
+
+        let mut reg_b: FetchRegistry<()> = FetchRegistry::new();
+        reg_b.bind_id_counter(page_fetch_id_counter_for_jar(&jar).unwrap());
+        let id2 = reg_b
+            .start(FetchRequest::get(Url::parse("https://b.test/2").unwrap()), ())
+            .unwrap();
+        assert_eq!((id1, id2), (1, 2));
+
+        // Dropping one sibling must keep the shared counter published for the live sibling.
+        drop(net_a);
+        let counter_after_drop = page_fetch_id_counter_for_jar(&jar).expect("sibling still active");
+        reg_b.bind_id_counter(counter_after_drop.clone());
+        let id3 = reg_b
+            .start(FetchRequest::get(Url::parse("https://b.test/3").unwrap()), ())
+            .unwrap();
+        assert_eq!(id3, 3);
+
+        // Reaching PAGE_FETCH_ID_END_EXCLUSIVE in one session fails closed across both.
+        const PAGE_END: FetchId = 1u64 << 63;
+        counter_after_drop.set(PAGE_END - 1);
+        let id_last = reg_b
+            .start(
+                FetchRequest::get(Url::parse("https://b.test/last").unwrap()),
+                (),
+            )
+            .unwrap();
+        assert_eq!(id_last, PAGE_END - 1);
+        assert!(matches!(
+            reg_b.start(
+                FetchRequest::get(Url::parse("https://b.test/overflow").unwrap()),
+                ()
+            ),
+            Err(FetchError::TooManyRequests)
+        ));
+
+        drop(net_b);
+        assert!(page_fetch_id_counter_for_jar(&jar).is_none());
+    }
+}
