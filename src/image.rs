@@ -517,12 +517,7 @@ mod tests {
 
         let no_cors = SubresourceRequest::new(url.clone(), "image", "no-cors", None);
         let cors = SubresourceRequest::new(url.clone(), "image", "cors", None);
-        let sri = SubresourceRequest::new(
-            url,
-            "image",
-            "no-cors",
-            Some("sha256-different".into()),
-        );
+        let sri = SubresourceRequest::new(url, "image", "no-cors", Some("sha256-different".into()));
 
         assert!(cache.get_subresource(&no_cors).is_some());
         assert!(

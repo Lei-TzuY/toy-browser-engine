@@ -70,9 +70,9 @@ impl AsyncNavigationState {
         match self.rx.try_recv() {
             Ok(res) => Some(res),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                Some(Err(FetchError::Io("navigation worker channel disconnected".into())))
-            }
+            Err(TryRecvError::Disconnected) => Some(Err(FetchError::Io(
+                "navigation worker channel disconnected".into(),
+            ))),
         }
     }
 }

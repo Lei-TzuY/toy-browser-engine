@@ -36,7 +36,9 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use super::fetch::Origin;
-use super::{FetchRequest, FetchResponse, LoadError, Resource, ResourceLoader, SubresourceRequest, Url};
+use super::{
+    FetchRequest, FetchResponse, LoadError, Resource, ResourceLoader, SubresourceRequest, Url,
+};
 
 /// Conservative active/passive mixed-content boundary. The committed page URL,
 /// never <base href> or a Referrer header, owns the security context.
@@ -51,7 +53,6 @@ pub fn is_mixed_content_origin(document: &Origin, target: &Url) -> bool {
     matches!(document, Origin::Tuple { scheme, .. } if scheme == "https")
         && target.scheme() == "http"
 }
-
 
 /// The page a subresource is loaded for.
 #[derive(Debug, Clone, PartialEq)]
@@ -101,7 +102,8 @@ impl Requester {
     pub fn authorize(&self, target: &Url) -> Result<(), LoadError> {
         if is_mixed_content(&self.document, target) {
             return Err(LoadError::Blocked(format!(
-                "mixed content: HTTPS document {} cannot load insecure {}", self.document, target
+                "mixed content: HTTPS document {} cannot load insecure {}",
+                self.document, target
             )));
         }
         if target.scheme() == "demo" && self.document.scheme() != "demo" {
@@ -398,13 +400,16 @@ mod tests {
 
     #[test]
     fn a_page_that_is_not_local_never_reads_the_disk_and_blocks_cross_scheme_demo() {
-        let demo_requester = Requester::new(&url("demo:///index.html"), Some(&url("demo:///index.html")));
+        let demo_requester =
+            Requester::new(&url("demo:///index.html"), Some(&url("demo:///index.html")));
         assert_eq!(demo_requester.local_root(), None);
         assert!(matches!(
             demo_requester.authorize(&url("file:///etc/hosts")),
             Err(LoadError::Blocked(_))
         ));
-        assert!(demo_requester.authorize(&url("http://cdn.test/a.js")).is_ok());
+        assert!(demo_requester
+            .authorize(&url("http://cdn.test/a.js"))
+            .is_ok());
         assert!(demo_requester.authorize(&url("demo:///a.css")).is_ok());
 
         for document in ["http://a.test/x.html", "https://a.test/x.html"] {

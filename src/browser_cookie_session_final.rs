@@ -590,7 +590,9 @@ impl NetworkBackend for ReportingAwareNetwork {
     fn poll(&self) -> Vec<FetchCompletion> {
         self.poll_inner();
         let mut completions = std::mem::take(&mut *self.page_completions.borrow_mut());
-        completions.extend(std::mem::take(&mut *self.rejected_page_completions.borrow_mut()));
+        completions.extend(std::mem::take(
+            &mut *self.rejected_page_completions.borrow_mut(),
+        ));
         completions
     }
 

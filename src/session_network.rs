@@ -461,13 +461,19 @@ mod tests {
         let mut reg_a: FetchRegistry<()> = FetchRegistry::new();
         reg_a.bind_id_counter(page_fetch_id_counter_for_jar(&jar).unwrap());
         let id1 = reg_a
-            .start(FetchRequest::get(Url::parse("https://a.test/1").unwrap()), ())
+            .start(
+                FetchRequest::get(Url::parse("https://a.test/1").unwrap()),
+                (),
+            )
             .unwrap();
 
         let mut reg_b: FetchRegistry<()> = FetchRegistry::new();
         reg_b.bind_id_counter(page_fetch_id_counter_for_jar(&jar).unwrap());
         let id2 = reg_b
-            .start(FetchRequest::get(Url::parse("https://b.test/2").unwrap()), ())
+            .start(
+                FetchRequest::get(Url::parse("https://b.test/2").unwrap()),
+                (),
+            )
             .unwrap();
         assert_eq!((id1, id2), (1, 2));
 
@@ -476,7 +482,10 @@ mod tests {
         let counter_after_drop = page_fetch_id_counter_for_jar(&jar).expect("sibling still active");
         reg_b.bind_id_counter(counter_after_drop.clone());
         let id3 = reg_b
-            .start(FetchRequest::get(Url::parse("https://b.test/3").unwrap()), ())
+            .start(
+                FetchRequest::get(Url::parse("https://b.test/3").unwrap()),
+                (),
+            )
             .unwrap();
         assert_eq!(id3, 3);
 

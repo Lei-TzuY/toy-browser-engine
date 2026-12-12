@@ -430,10 +430,11 @@ fn c1_direct_fetch_same_origin_http_becomes_cross_origin_cors_under_hsts() {
             .expect("browser opens");
 
     // Seed HSTS for api.example.
-    browser
-        .hsts_cache()
-        .borrow_mut()
-        .observe_response(&url("https://api.example/"), "max-age=3600", 0);
+    browser.hsts_cache().borrow_mut().observe_response(
+        &url("https://api.example/"),
+        "max-age=3600",
+        0,
+    );
 
     // mode: 'same-origin' targeting http://api.example upgrades to https://api.example
     // which is cross-origin relative to http://api.example -> blocked before dispatch!
@@ -680,8 +681,14 @@ fn c1_direct_fetch_preserves_reporting_preflight_partition_isolation() {
             }).then(function(r) { console.log('page:' + r.status); });
         </script>"#,
         &[
-            ("reporting-endpoints", "ep=\"https://collector.test/collect\""),
-            ("cross-origin-embedder-policy", "require-corp; report-to=\"ep\""),
+            (
+                "reporting-endpoints",
+                "ep=\"https://collector.test/collect\"",
+            ),
+            (
+                "cross-origin-embedder-policy",
+                "require-corp; report-to=\"ep\"",
+            ),
         ],
     ));
 
@@ -758,11 +765,17 @@ fn c2_shared_cookie_jar_cancellation_and_late_completion_preserve_sibling_sessio
 
     let transport_a = Rc::new(ManualNetwork::new());
     transport_a.set_auto_complete(false);
-    let net_a = SessionNetwork::new_redirecting(transport_a.clone(), shared_jar.clone(), hsts_a, clock.clone());
+    let net_a = SessionNetwork::new_redirecting(
+        transport_a.clone(),
+        shared_jar.clone(),
+        hsts_a,
+        clock.clone(),
+    );
 
     let transport_b = Rc::new(ManualNetwork::new());
     transport_b.set_auto_complete(false);
-    let net_b = SessionNetwork::new_redirecting(transport_b.clone(), shared_jar.clone(), hsts_b, clock);
+    let net_b =
+        SessionNetwork::new_redirecting(transport_b.clone(), shared_jar.clone(), hsts_b, clock);
 
     let mut reg_a: FetchRegistry<&'static str> = FetchRegistry::new();
     let mut reg_b: FetchRegistry<&'static str> = FetchRegistry::new();
@@ -808,12 +821,18 @@ fn c2_shared_cookie_jar_cancellation_and_late_completion_preserve_sibling_sessio
     // Cancel doc_a (simulating navigation/close) and deliver a late completion on transport_a.
     doc_a.cancel_all_tasks();
     doc_a.dispatch_network_requests();
-    transport_a.respond("https://a.test/one", make_response("https://a.test/one", 200, "text/plain", b"stale", &[]));
+    transport_a.respond(
+        "https://a.test/one",
+        make_response("https://a.test/one", 200, "text/plain", b"stale", &[]),
+    );
     let _ = transport_a.complete_all();
     assert_eq!(doc_a.deliver_network_completions(), 0);
 
     // Complete doc_b cleanly; its request was never affected by doc_a cancellation.
-    transport_b.respond("https://b.test/two", make_response("https://b.test/two", 200, "text/plain", b"fresh", &[]));
+    transport_b.respond(
+        "https://b.test/two",
+        make_response("https://b.test/two", 200, "text/plain", b"fresh", &[]),
+    );
     assert_eq!(transport_b.complete_all(), 1);
     assert_eq!(doc_b.deliver_network_completions(), 1);
     assert!(doc_b.runtime.console.iter().any(|l| l == "b:200"));
@@ -822,7 +841,8 @@ fn c2_shared_cookie_jar_cancellation_and_late_completion_preserve_sibling_sessio
 #[test]
 fn c2_distinct_cookie_jar_sessions_remain_isolated() {
     let clock: Rc<dyn Clock> = Rc::new(ManualClock::new());
-    let net_a = SessionNetwork::with_new_state_redirecting(Rc::new(ManualNetwork::new()), clock.clone());
+    let net_a =
+        SessionNetwork::with_new_state_redirecting(Rc::new(ManualNetwork::new()), clock.clone());
     let net_b = SessionNetwork::with_new_state_redirecting(Rc::new(ManualNetwork::new()), clock);
     assert!(!Rc::ptr_eq(&net_a.cookie_jar(), &net_b.cookie_jar()));
     assert!(!Rc::ptr_eq(&net_a.hsts_cache(), &net_b.hsts_cache()));
@@ -852,7 +872,13 @@ fn c3_reporting_pump_interleaving_and_cancelled_late_completions_never_drop_page
         script1.push_str(&format!("fetch('https://site.test/p1_{i}');"));
     }
     script1.push_str("</script>");
-    loader.insert(make_response(page1, 200, "text/html", script1.as_bytes(), &[]));
+    loader.insert(make_response(
+        page1,
+        200,
+        "text/html",
+        script1.as_bytes(),
+        &[],
+    ));
 
     let mut script2 = String::from("<script>");
     for i in 0..MAX_IN_FLIGHT_FETCHES {
@@ -861,14 +887,24 @@ fn c3_reporting_pump_interleaving_and_cancelled_late_completions_never_drop_page
         ));
     }
     script2.push_str("</script>");
-    loader.insert(make_response(page2, 200, "text/html", script2.as_bytes(), &[]));
+    loader.insert(make_response(
+        page2,
+        200,
+        "text/html",
+        script2.as_bytes(),
+        &[],
+    ));
 
     let network = Rc::new(ManualNetwork::new());
     network.set_auto_complete(false);
     let clock = Rc::new(ManualClock::new());
-    let mut browser =
-        Browser::open_with_single_hop_network(Box::new(loader), network.clone(), &url(page1), clock)
-            .expect("browser opens");
+    let mut browser = Browser::open_with_single_hop_network(
+        Box::new(loader),
+        network.clone(),
+        &url(page1),
+        clock,
+    )
+    .expect("browser opens");
 
     // Dispatch 6 page1 fetches, then navigate to page2 without completing them.
     browser.tick();
@@ -893,7 +929,12 @@ fn c3_reporting_pump_interleaving_and_cancelled_late_completions_never_drop_page
     for i in 0..MAX_IN_FLIGHT_FETCHES {
         let expected = format!("p2_{i}:200");
         assert!(
-            browser.document().runtime.console.iter().any(|l| l == &expected),
+            browser
+                .document()
+                .runtime
+                .console
+                .iter()
+                .any(|l| l == &expected),
             "legitimate completion {expected} must never be dropped: {:?}",
             browser.document().runtime.console
         );
@@ -906,14 +947,20 @@ fn c3_reporting_pump_interleaving_and_cancelled_late_completions_never_drop_page
 
 #[test]
 fn c4_http_and_https_documents_cannot_load_demo_subresources_via_broker_or_scope() {
-    for doc_url in ["http://untrusted.test/index.html", "https://untrusted.test/index.html"] {
+    for doc_url in [
+        "http://untrusted.test/index.html",
+        "https://untrusted.test/index.html",
+    ] {
         let loader = FixtureLoader::default();
         loader.insert(make_response(
             doc_url,
             200,
             "text/html",
             b"<p>untrusted</p>",
-            &[("integrity-policy", "blocked-destinations=(script), endpoints=(ep)")],
+            &[(
+                "integrity-policy",
+                "blocked-destinations=(script), endpoints=(ep)",
+            )],
         ));
         loader.insert(make_response(
             "demo:///secret.js",
@@ -1024,7 +1071,10 @@ fn c4_demo_document_retains_legitimate_demo_subresource_access_and_enforces_sri(
         "",
     )
     .expect_err("Integrity-Policy must remain enforced for remote scripts on demo://");
-    assert!(matches!(sri_err, HtmlSubresourceIntegrityError::PolicyBlocked));
+    assert!(matches!(
+        sri_err,
+        HtmlSubresourceIntegrityError::PolicyBlocked
+    ));
 }
 
 // =========================================================================
@@ -1032,7 +1082,8 @@ fn c4_demo_document_retains_legitimate_demo_subresource_access_and_enforces_sri(
 // =========================================================================
 
 #[test]
-fn c5_fullstack_unified_monotonic_clock_across_browser_broker_direct_fetch_redirect_and_reporting() {
+fn c5_fullstack_unified_monotonic_clock_across_browser_broker_direct_fetch_redirect_and_reporting()
+{
     let page = "http://app.localhost:8080/index.html";
     let api_http = "http://api.localhost:8080/data";
     let api_https = "https://api.localhost:8080/data";
@@ -1067,8 +1118,14 @@ fn c5_fullstack_unified_monotonic_clock_across_browser_broker_direct_fetch_redir
             }
         </script>"#,
         &[
-            ("reporting-endpoints", "ep=\"http://rep.localhost:8080/collect\""),
-            ("cross-origin-embedder-policy", "require-corp; report-to=\"ep\""),
+            (
+                "reporting-endpoints",
+                "ep=\"http://rep.localhost:8080/collect\"",
+            ),
+            (
+                "cross-origin-embedder-policy",
+                "require-corp; report-to=\"ep\"",
+            ),
         ],
     ));
 
@@ -1099,12 +1156,21 @@ fn c5_fullstack_unified_monotonic_clock_across_browser_broker_direct_fetch_redir
         matches!(broker_res, BrokerToRenderer::SubresourceResponse { .. }),
         "expected broker subresource response, got {broker_res:?}"
     );
-    assert_eq!(loader.fetched_urls().last().map(String::as_str), Some(api_https));
+    assert_eq!(
+        loader.fetched_urls().last().map(String::as_str),
+        Some(api_https)
+    );
 
     //    - Direct JS fetch('http://api.localhost/data') sends HTTPS OPTIONS
     network.respond(
         api_https,
-        cors_preflight_ok(api_https, "http://app.localhost:8080", "POST", "x-csrf", "600"),
+        cors_preflight_ok(
+            api_https,
+            "http://app.localhost:8080",
+            "POST",
+            "x-csrf",
+            "600",
+        ),
     );
     run_js(&mut browser, "callApi();");
     browser.tick();
@@ -1119,7 +1185,10 @@ fn c5_fullstack_unified_monotonic_clock_across_browser_broker_direct_fetch_redir
         "no-cors",
         None,
     );
-    assert!(matches!(blocked, BrokerToRenderer::SubresourceDenied { .. }));
+    assert!(matches!(
+        blocked,
+        BrokerToRenderer::SubresourceDenied { .. }
+    ));
     network.respond(
         rep_https,
         make_response(rep_https, 403, "text/plain", b"deny", &[]),
@@ -1139,9 +1208,15 @@ fn c5_fullstack_unified_monotonic_clock_across_browser_broker_direct_fetch_redir
         matches!(broker_after, BrokerToRenderer::SubresourceResponse { .. }),
         "expected http after HSTS expiry, got {broker_after:?}"
     );
-    assert_eq!(loader.fetched_urls().last().map(String::as_str), Some(api_http));
+    assert_eq!(
+        loader.fetched_urls().last().map(String::as_str),
+        Some(api_http)
+    );
 
-    network.respond(api_http, make_response(api_http, 403, "text/plain", b"deny", &[]));
+    network.respond(
+        api_http,
+        make_response(api_http, 403, "text/plain", b"deny", &[]),
+    );
     run_js(&mut browser, "callApi();");
     browser.tick();
     assert_eq!(count_requests(&network, Method::Options, api_http), 1);
@@ -1154,8 +1229,14 @@ fn c5_fullstack_unified_monotonic_clock_across_browser_broker_direct_fetch_redir
         "no-cors",
         None,
     );
-    assert!(matches!(blocked2, BrokerToRenderer::SubresourceDenied { .. }));
-    network.respond(rep_http, make_response(rep_http, 403, "text/plain", b"deny", &[]));
+    assert!(matches!(
+        blocked2,
+        BrokerToRenderer::SubresourceDenied { .. }
+    ));
+    network.respond(
+        rep_http,
+        make_response(rep_http, 403, "text/plain", b"deny", &[]),
+    );
     browser.pump_reporting_with_poll();
     assert_eq!(count_requests(&network, Method::Options, rep_http), 1);
 }

@@ -183,12 +183,18 @@ fn async_navigation_preserves_http_404_and_unavailable_endpoint_errors() {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(matches!(err_404, Some(LoadError::HttpStatus { status: 404, .. })));
+    assert!(matches!(
+        err_404,
+        Some(LoadError::HttpStatus { status: 404, .. })
+    ));
     assert_eq!(browser.document().title().as_deref(), Some("KeepMe"));
 
     // U23 refused connection async
     let url_closed = Url::parse(&format!("http://127.0.0.1:{closed_port}/down")).unwrap();
-    let mut s2 = browser.begin_async_navigate(&url_closed, 2).unwrap().unwrap();
+    let mut s2 = browser
+        .begin_async_navigate(&url_closed, 2)
+        .unwrap()
+        .unwrap();
     let deadline2 = Instant::now() + Duration::from_secs(5);
     let mut err_closed = None;
     while Instant::now() < deadline2 {

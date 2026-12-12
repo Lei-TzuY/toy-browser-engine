@@ -34,7 +34,9 @@ pub fn validate_subresource_cors_response(
         if parse_cors_settings_attribute(crossorigin).is_none() {
             return Ok(());
         }
-        return Err(cors_blocked("CORS-enabled subresource has no request origin"));
+        return Err(cors_blocked(
+            "CORS-enabled subresource has no request origin",
+        ));
     };
     let source_origin = Origin::of(source);
     validate_subresource_cors_response_with_origin(Some(&source_origin), crossorigin, response)
@@ -64,7 +66,9 @@ pub fn validate_subresource_cors_response_with_origin(
             {
                 Ok(())
             } else {
-                Err(cors_blocked("cross-origin response did not allow the request origin"))
+                Err(cors_blocked(
+                    "cross-origin response did not allow the request origin",
+                ))
             }
         }
         CorsSettingsAttribute::UseCredentials => {
@@ -73,7 +77,12 @@ pub fn validate_subresource_cors_response_with_origin(
                     "credentialed CORS requires an exact Access-Control-Allow-Origin value",
                 ));
             }
-            if response.headers.get("access-control-allow-credentials").as_deref() != Some("true") {
+            if response
+                .headers
+                .get("access-control-allow-credentials")
+                .as_deref()
+                != Some("true")
+            {
                 return Err(cors_blocked(
                     "credentialed CORS requires Access-Control-Allow-Credentials: true",
                 ));
@@ -125,7 +134,9 @@ mod tests {
     #[test]
     fn anonymous_cross_origin_accepts_wildcard() {
         let mut response = response("https://cdn.test/image.png");
-        response.headers.insert_raw("access-control-allow-origin", "*");
+        response
+            .headers
+            .insert_raw("access-control-allow-origin", "*");
 
         assert!(validate_subresource_cors_response(
             Some(&url("https://page.test/index.html")),
@@ -138,7 +149,9 @@ mod tests {
     #[test]
     fn credentialed_cross_origin_rejects_wildcard() {
         let mut response = response("https://cdn.test/image.png");
-        response.headers.insert_raw("access-control-allow-origin", "*");
+        response
+            .headers
+            .insert_raw("access-control-allow-origin", "*");
         response
             .headers
             .insert_raw("access-control-allow-credentials", "true");
@@ -208,29 +221,29 @@ mod tests {
     #[test]
     fn tainted_redirect_origin_requires_null_acao() {
         let mut response = response("https://cdn.test/final.js");
-        response.headers.insert_raw("access-control-allow-origin", "null");
-        assert!(validate_subresource_cors_response_with_origin(
-            None,
-            Some("anonymous"),
-            &response,
-        )
-        .is_ok());
+        response
+            .headers
+            .insert_raw("access-control-allow-origin", "null");
+        assert!(
+            validate_subresource_cors_response_with_origin(None, Some("anonymous"), &response,)
+                .is_ok()
+        );
 
         response
             .headers
             .insert_raw("access-control-allow-origin", "https://page.test");
-        assert!(validate_subresource_cors_response_with_origin(
-            None,
-            Some("anonymous"),
-            &response,
-        )
-        .is_err());
+        assert!(
+            validate_subresource_cors_response_with_origin(None, Some("anonymous"), &response,)
+                .is_err()
+        );
     }
 
     #[test]
     fn tainted_credentialed_redirect_requires_null_and_credentials_true() {
         let mut response = response("https://cdn.test/final.js");
-        response.headers.insert_raw("access-control-allow-origin", "null");
+        response
+            .headers
+            .insert_raw("access-control-allow-origin", "null");
         response
             .headers
             .insert_raw("access-control-allow-credentials", "true");
@@ -256,7 +269,9 @@ mod tests {
     fn local_origin_serializes_null_for_cross_origin_cors() {
         let source = Origin::of(&url("demo:///index.html"));
         let mut response = response("https://cdn.test/image.png");
-        response.headers.insert_raw("access-control-allow-origin", "null");
+        response
+            .headers
+            .insert_raw("access-control-allow-origin", "null");
         assert!(validate_subresource_cors_response_with_origin(
             Some(&source),
             Some("anonymous"),
