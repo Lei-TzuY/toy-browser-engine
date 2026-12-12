@@ -398,6 +398,14 @@ pub(crate) fn is_transient_preflight_http_status(status: u16) -> bool {
     matches!(status, 408 | 429 | 500..=599)
 }
 
+/// Construct an isolated, browser-owned CORS preflight cache partition key
+/// for Reporting API deliveries. Because serialized web origins start with
+/// `"http://"`, `"https://"`, or `"null"`, renderer-initiated fetches can
+/// never select or collide with the `"reporting:"` partition.
+pub(crate) fn reporting_preflight_partition_key(source_origin: &str) -> String {
+    format!("reporting:{source_origin}")
+}
+
 pub(crate) fn validate_preflight_response(
     source_origin: &str,
     credentialed: bool,
@@ -708,5 +716,72 @@ mod tests {
         assert!(cached(&format!(
             "partition-{MAX_CORS_PREFLIGHT_CACHE_ENTRIES_PER_SESSION}"
         )));
+    }
+
+    #[test]
+    fn reporting_partition_key_is_isolated_from_page_fetch_partition() {
+        let jar = jar();
+        let page_partition = "https://page.test";
+        let reporting_partition = reporting_preflight_partition_key(page_partition);
+        store_permissions(
+            &jar,
+            page_partition,
+            0,
+            page_partition,
+            &target(),
+            false,
+            &permissions_response("60", "POST", "content-type"),
+        );
+        assert!(cache_allows(
+            &jar,
+            page_partition,
+            1,
+            page_partition,
+            &target(),
+            false,
+            Method::Post,
+            &["content-type".into()],
+        ));
+        assert!(!cache_allows(
+            &jar,
+            &reporting_partition,
+            1,
+            page_partition,
+            &target(),
+            false,
+            Method::Post,
+            &["content-type".into()],
+        ));
+
+        store_permissions(
+            &jar,
+            &reporting_partition,
+            0,
+            page_partition,
+            &target(),
+            false,
+            &permissions_response("60", "POST", "content-type"),
+        );
+        clear_permissions(&jar, page_partition, page_partition, &target());
+        assert!(!cache_allows(
+            &jar,
+            page_partition,
+            1,
+            page_partition,
+            &target(),
+            false,
+            Method::Post,
+            &["content-type".into()],
+        ));
+        assert!(cache_allows(
+            &jar,
+            &reporting_partition,
+            1,
+            page_partition,
+            &target(),
+            false,
+            Method::Post,
+            &["content-type".into()],
+        ));
     }
 }

@@ -27,8 +27,8 @@ use crate::fetch_cors::{cors_unsafe_request_header_names, is_cors_safelisted_met
 use crate::fetch_cors_preflight::{
     build_preflight_request, cache_allows as preflight_cache_allows,
     clear_permissions as clear_preflight_permissions, is_transient_preflight_http_status,
-    preflight_cookie_policy, store_permissions as store_preflight_permissions,
-    validate_preflight_response,
+    preflight_cookie_policy, reporting_preflight_partition_key,
+    store_permissions as store_preflight_permissions, validate_preflight_response,
 };
 use crate::fetch_cors_redirect::{
     cors_redirect_policy_registry_for_jar, FetchCorsRedirectPolicy,
@@ -115,6 +115,7 @@ impl CommittedDocumentPolicies {
 struct ReportingPreflight {
     actual_request: FetchRequest,
     authorized_url: Url,
+    partition_key: String,
     source_url: Url,
     source_origin: String,
     requested_method: Method,
@@ -142,7 +143,7 @@ struct ReportingAwareNetwork {
     cors_redirect_policy_registry: Option<FetchCorsRedirectPolicyRegistry>,
     redirect_policy_registry: Option<FetchRedirectPolicyRegistry>,
     pending_preflights: RefCell<HashMap<FetchId, ReportingPreflight>>,
-    approved_preflights: RefCell<HashMap<FetchId, (String, Url)>>,
+    approved_preflights: RefCell<HashMap<FetchId, (String, String, Url)>>,
     expected_reporting_targets: RefCell<HashMap<FetchId, Url>>,
     active_inner_ids: RefCell<HashSet<FetchId>>,
     reporting_completions: RefCell<Vec<FetchCompletion>>,
@@ -229,8 +230,8 @@ impl ReportingAwareNetwork {
             && (!is_cors_safelisted_method(request.method) || !requested_headers.is_empty());
         let mut preflight_cache_hit = false;
 
+        let partition_key = reporting_preflight_partition_key(&source_origin_value);
         if needs_preflight {
-            let partition_key = source_origin_value.clone();
             let cached = preflight_cache_allows(
                 &self.cookie_jar,
                 &partition_key,
@@ -264,6 +265,7 @@ impl ReportingAwareNetwork {
                     ReportingPreflight {
                         actual_request: request,
                         authorized_url: effective_url,
+                        partition_key,
                         source_url,
                         source_origin: source_origin_value,
                         requested_method,
@@ -280,7 +282,7 @@ impl ReportingAwareNetwork {
             if preflight_cache_hit {
                 clear_preflight_permissions(
                     &self.cookie_jar,
-                    &source_origin_value,
+                    &partition_key,
                     &source_origin_value,
                     &effective_url,
                 );
@@ -292,9 +294,10 @@ impl ReportingAwareNetwork {
             return;
         }
         if preflight_cache_hit {
-            self.approved_preflights
-                .borrow_mut()
-                .insert(id, (source_origin_value, effective_url.clone()));
+            self.approved_preflights.borrow_mut().insert(
+                id,
+                (partition_key, source_origin_value, effective_url.clone()),
+            );
         }
         self.expected_reporting_targets
             .borrow_mut()
@@ -374,10 +377,10 @@ impl ReportingAwareNetwork {
                     .remove(&completion.id);
                 if let (Some(expected_url), Ok(response)) = (expected_target, &completion.result) {
                     if !Self::destinations_match(&expected_url, &response.url) {
-                        if let Some((source_origin, target_url)) = approved {
+                        if let Some((partition_key, source_origin, target_url)) = approved {
                             clear_preflight_permissions(
                                 &self.cookie_jar,
-                                &source_origin,
+                                &partition_key,
                                 &source_origin,
                                 &target_url,
                             );
@@ -387,11 +390,11 @@ impl ReportingAwareNetwork {
                                 .into(),
                         ));
                     }
-                } else if let Some((source_origin, target_url)) = approved {
+                } else if let Some((partition_key, source_origin, target_url)) = approved {
                     if completion.result.is_err() {
                         clear_preflight_permissions(
                             &self.cookie_jar,
-                            &source_origin,
+                            &partition_key,
                             &source_origin,
                             &target_url,
                         );
@@ -406,7 +409,7 @@ impl ReportingAwareNetwork {
                 Err(error) => {
                     clear_preflight_permissions(
                         &self.cookie_jar,
-                        &pending.source_origin,
+                        &pending.partition_key,
                         &pending.source_origin,
                         &pending.authorized_url,
                     );
@@ -419,7 +422,7 @@ impl ReportingAwareNetwork {
             if !Self::destinations_match(&pending.authorized_url, &response.url) {
                 clear_preflight_permissions(
                     &self.cookie_jar,
-                    &pending.source_origin,
+                    &pending.partition_key,
                     &pending.source_origin,
                     &pending.authorized_url,
                 );
@@ -433,7 +436,7 @@ impl ReportingAwareNetwork {
             if !response.redirected && is_transient_preflight_http_status(response.status) {
                 clear_preflight_permissions(
                     &self.cookie_jar,
-                    &pending.source_origin,
+                    &pending.partition_key,
                     &pending.source_origin,
                     &pending.authorized_url,
                 );
@@ -460,7 +463,7 @@ impl ReportingAwareNetwork {
             ) {
                 clear_preflight_permissions(
                     &self.cookie_jar,
-                    &pending.source_origin,
+                    &pending.partition_key,
                     &pending.source_origin,
                     &pending.authorized_url,
                 );
@@ -475,7 +478,7 @@ impl ReportingAwareNetwork {
             if current_effective != pending.authorized_url {
                 clear_preflight_permissions(
                     &self.cookie_jar,
-                    &pending.source_origin,
+                    &pending.partition_key,
                     &pending.source_origin,
                     &pending.authorized_url,
                 );
@@ -498,7 +501,7 @@ impl ReportingAwareNetwork {
 
             store_preflight_permissions(
                 &self.cookie_jar,
-                &pending.source_origin,
+                &pending.partition_key,
                 now_ms,
                 &pending.source_origin,
                 &pending.authorized_url,
@@ -514,7 +517,7 @@ impl ReportingAwareNetwork {
             ) {
                 clear_preflight_permissions(
                     &self.cookie_jar,
-                    &pending.source_origin,
+                    &pending.partition_key,
                     &pending.source_origin,
                     &pending.authorized_url,
                 );
@@ -528,7 +531,11 @@ impl ReportingAwareNetwork {
             pending.actual_request.url = pending.authorized_url.clone();
             self.approved_preflights.borrow_mut().insert(
                 completion.id,
-                (pending.source_origin, pending.authorized_url.clone()),
+                (
+                    pending.partition_key,
+                    pending.source_origin,
+                    pending.authorized_url.clone(),
+                ),
             );
             self.expected_reporting_targets
                 .borrow_mut()
