@@ -11,21 +11,27 @@
 //!   and any Renderer-forged `Cookie`/`Authorization`/`Origin`/`Referer`/`Sec-*`
 //!   headers are stripped before dispatch.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::cookie_network::CookieJarRef;
 use crate::cookie_same_site::SameSiteRequestContext;
 use crate::cross_origin_resource_policy::{CorpOriginRelation, CrossOriginEmbedderPolicy};
 use crate::document_policy_container::DocumentPolicyContainer;
+use crate::eventloop::Clock;
 use crate::fetch_metadata::{
     apply_fetch_metadata_headers, FetchMetadataDestination, FetchMetadataMode, FetchMetadataSite,
 };
 use crate::hsts_network::HstsCacheRef;
 use crate::integrity_policy::{IntegrityPolicyDestination, IntegrityPolicyRequestMode};
 use crate::integrity_policy_headers::IntegrityPolicyContainer;
+use crate::integrity_policy_reporting::{
+    build_coep_violation_reports, build_integrity_violation_reports, IntegrityViolationReport,
+};
 use crate::ipc::{
     checked_rgba_len, BrokerToRenderer, ClipboardOperation, IpcError, RendererInputEvent,
     RendererToBroker, MAX_IPC_CLIPBOARD_TEXT_BYTES, MAX_IPC_SUBRESOURCE_BYTES,
@@ -33,9 +39,12 @@ use crate::ipc::{
 use crate::net::scope::Requester;
 use crate::net::{FetchRequest, FetchResponse, HeaderMap, Method, Origin, ResourceLoader, Url};
 use crate::redirect_policy::RedirectPlanner;
+use crate::reporting_coordinator::ReportingCoordinator;
 use crate::sandbox::{ConfinedChild, ConfinementConfig, ConfinementReport};
 use crate::subresource_cors::validate_subresource_cors_response_with_origin;
-use crate::subresource_integrity_policy::enforce_subresource_integrity;
+use crate::subresource_integrity_policy::{
+    enforce_subresource_integrity, evaluate_subresource_integrity_policy, is_ineligible_no_cors_sri,
+};
 
 /// Render result validated by the Broker from an isolated Renderer worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,10 +121,13 @@ impl TabSecurityContext {
         let requester = Requester::new(&committed_url, site_root);
         let local_root = requester.local_root().cloned();
         let committed_origin = Origin::of(&committed_url);
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = if hsts_cache.borrow().has_bound_clock() {
+            hsts_cache.borrow().effective_now_ms(0)
+        } else if cookie_jar.borrow().has_bound_clock() {
+            cookie_jar.borrow().effective_now_ms(0)
+        } else {
+            0
+        };
         Self {
             tab_id,
             committed_url,
@@ -127,6 +139,24 @@ impl TabSecurityContext {
             integrity_policy: IntegrityPolicyContainer::default(),
             now_ms,
         }
+    }
+
+    /// Override the monotonic fallback timestamp used when caches have no bound session clock.
+    pub fn with_now_ms(mut self, now_ms: u64) -> Self {
+        self.now_ms = now_ms;
+        self
+    }
+
+    /// Bind this context (and any unbound session caches) to a shared monotonic session clock.
+    pub fn with_clock(mut self, clock: Rc<dyn Clock>) -> Self {
+        if !self.hsts_cache.borrow().has_bound_clock() {
+            self.hsts_cache.borrow_mut().bind_clock(clock.clone());
+        }
+        if !self.cookie_jar.borrow().has_bound_clock() {
+            self.cookie_jar.borrow_mut().bind_clock(clock.clone());
+        }
+        self.now_ms = clock.now_ms().max(0.0) as u64;
+        self
     }
 
     /// Bind policy containers parsed from the final response that committed
@@ -145,11 +175,32 @@ impl TabSecurityContext {
 /// Validates and mediates subresource requests coming over IPC from Renderers.
 pub struct BrokerResourceMediator {
     loader: Arc<dyn ResourceLoader>,
+    reporting: Option<Rc<RefCell<ReportingCoordinator>>>,
 }
 
 impl BrokerResourceMediator {
     pub fn new(loader: Arc<dyn ResourceLoader>) -> Self {
-        Self { loader }
+        Self {
+            loader,
+            reporting: None,
+        }
+    }
+
+    /// Attach the active committed-document Reporting API coordinator.
+    pub fn with_reporting(mut self, reporting: Rc<RefCell<ReportingCoordinator>>) -> Self {
+        self.reporting = Some(reporting);
+        self
+    }
+
+    fn enqueue_reports(&self, reports: Vec<IntegrityViolationReport>) {
+        if reports.is_empty() {
+            return;
+        }
+        let Some(reporting) = &self.reporting else {
+            return;
+        };
+
+        reporting.borrow_mut().enqueue_reports(reports);
     }
 
     /// Evaluate a Renderer's `RequestSubresource` strictly under Broker policy.
@@ -241,14 +292,34 @@ impl BrokerResourceMediator {
             mode.as_str(),
             "same-origin" | "cors-credentials" | "no-cors"
         );
+        let sri_dest = match destination.as_str() {
+            "script" => IntegrityPolicyDestination::Script,
+            "style" => IntegrityPolicyDestination::Style,
+            _ => IntegrityPolicyDestination::Other,
+        };
+        // Integrity-Policy is a request preflight. Its exception is based on
+        // the request's actual Fetch mode, not whether the eventual response URL
+        // happens to be same-origin after redirects.
+        let sri_mode = match mode.as_str() {
+            "cors" | "cors-credentials" => IntegrityPolicyRequestMode::Cors,
+            "same-origin" => IntegrityPolicyRequestMode::SameOrigin,
+            "no-cors" => IntegrityPolicyRequestMode::NoCors,
+            _ => IntegrityPolicyRequestMode::Other,
+        };
+        let integrity_metadata = integrity.as_deref().unwrap_or("");
+        let parsed_integrity = crate::fetch_integrity::parse_integrity_metadata(integrity_metadata);
+        let mut integrity_policy_evaluated = false;
+        let mut sri_is_local = false;
 
         let mut planner = RedirectPlanner::default();
         let mut hop_url = parsed_url;
+        let mut initial_effective_url: Option<Url> = None;
         let mut tainted_origin = false;
         let mut chain_same_site = true;
         // Updated for each redirect hop; COEP credentialless changes the
         // credentials mode only for cross-origin no-CORS requests.
-        let mut final_request_includes_credentials = false;
+        let mut final_request_includes_credentials;
+        let mut final_report_only_request_includes_credentials;
 
         let response: FetchResponse = loop {
             if planner.followed() == 0 {
@@ -270,10 +341,15 @@ impl BrokerResourceMediator {
 
             // Apply Broker-owned HSTS upgrade for HTTP targets BEFORE authorization.
             let effective_url = if hop_url.scheme() == "http" {
-                ctx.hsts_cache.borrow().upgrade_url(&hop_url, ctx.now_ms)
+                ctx.hsts_cache
+                    .borrow_mut()
+                    .upgrade_url_purging(&hop_url, ctx.now_ms)
             } else {
                 hop_url
             };
+            if initial_effective_url.is_none() {
+                initial_effective_url = Some(effective_url.clone());
+            }
 
             if let Err(err) = requester.authorize(&effective_url) {
                 return BrokerToRenderer::SubresourceDenied {
@@ -290,12 +366,63 @@ impl BrokerResourceMediator {
                 };
             }
 
+            if !integrity_policy_evaluated {
+                sri_is_local = matches!(effective_url.scheme(), "file" | "demo");
+                let integrity_decision = evaluate_subresource_integrity_policy(
+                    &ctx.integrity_policy,
+                    sri_dest,
+                    integrity_metadata,
+                    sri_mode,
+                    sri_is_local,
+                );
+                let integrity_reports = build_integrity_violation_reports(
+                    &ctx.committed_url,
+                    &effective_url,
+                    sri_dest,
+                    integrity_decision,
+                    &ctx.integrity_policy.enforced,
+                    &ctx.integrity_policy.report_only,
+                );
+                self.enqueue_reports(integrity_reports);
+                integrity_policy_evaluated = true;
+
+                if integrity_decision.blocked {
+                    return BrokerToRenderer::SubresourceDenied {
+                        request_id: *request_id,
+                        reason: "SRI/Integrity-Policy denied resource: PolicyBlocked".into(),
+                    };
+                }
+            }
+
+            // Reject cross-origin no-CORS requests carrying integrity metadata
+            // before network dispatch (and on every redirect hop) so callers
+            // cannot use SRI as an authenticated opaque-response hash oracle.
+            if is_ineligible_no_cors_sri(
+                !parsed_integrity.is_absent,
+                crossorigin_attr.is_none(),
+                matches!(effective_url.scheme(), "file" | "demo"),
+                tainted_origin || target_origin != ctx.committed_origin,
+            ) {
+                return BrokerToRenderer::SubresourceDenied {
+                    request_id: *request_id,
+                    reason:
+                        "cross-origin no-cors subresource with integrity metadata requires CORS"
+                            .into(),
+                };
+            }
+
             let credentialless_no_cors = mode == "no-cors"
                 && target_origin != ctx.committed_origin
                 && ctx.policy_container.embedder_policy.policy
                     == CrossOriginEmbedderPolicy::Credentialless;
+            let report_only_credentialless_no_cors = mode == "no-cors"
+                && target_origin != ctx.committed_origin
+                && ctx.policy_container.embedder_policy_report_only.policy
+                    == CrossOriginEmbedderPolicy::Credentialless;
             let hop_includes_credentials = include_creds && !credentialless_no_cors;
             final_request_includes_credentials = hop_includes_credentials;
+            final_report_only_request_includes_credentials =
+                hop_includes_credentials && !report_only_credentialless_no_cors;
 
             if effective_url.scheme() == "file" {
                 let Some(root) = ctx.local_root.as_ref() else {
@@ -469,47 +596,68 @@ impl BrokerResourceMediator {
         };
         let init_https = ctx.committed_url.scheme() == "https";
         let resp_https = response.url.scheme() == "https";
+        let mut coep_denied = false;
         if crossorigin_attr.is_none() {
-            let corp_res = ctx.policy_container.check_no_cors_response(
-                &response.headers,
-                relation,
-                init_https,
-                resp_https,
-                final_request_includes_credentials,
-                false,
+            let corp_res = ctx
+                .policy_container
+                .check_no_cors_response_with_report_only_credentials(
+                    &response.headers,
+                    relation,
+                    init_https,
+                    resp_https,
+                    final_request_includes_credentials,
+                    final_report_only_request_includes_credentials,
+                    false,
+                );
+            let blocked_url = initial_effective_url.as_ref().unwrap_or(&response.url);
+            let coep_reports = build_coep_violation_reports(
+                &ctx.committed_url,
+                blocked_url,
+                dest.as_str(),
+                corp_res.enforced_violation,
+                corp_res.report_only_violation,
+                ctx.policy_container.embedder_policy.report_to.as_deref(),
+                ctx.policy_container
+                    .embedder_policy_report_only
+                    .report_to
+                    .as_deref(),
             );
-            if !corp_res.allowed {
-                return BrokerToRenderer::SubresourceDenied {
-                    request_id: *request_id,
-                    reason: "CORP/COEP policy blocked cross-origin subresource".into(),
-                };
-            }
+            self.enqueue_reports(coep_reports);
+            coep_denied = !corp_res.allowed;
         }
 
-        // 6. Enforce Subresource Integrity + document Integrity-Policy.
-        let sri_dest = match destination.as_str() {
-            "script" => IntegrityPolicyDestination::Script,
-            "style" => IntegrityPolicyDestination::Style,
-            _ => IntegrityPolicyDestination::Other,
-        };
-        let sri_mode = if crossorigin_attr.is_some() {
-            IntegrityPolicyRequestMode::Cors
-        } else if ctx.committed_origin == target_origin {
-            IntegrityPolicyRequestMode::SameOrigin
-        } else {
-            IntegrityPolicyRequestMode::NoCors
-        };
+        // 6. Verify SRI bytes after the request-time Integrity-Policy gate.
+        // Defense-in-depth: never hash an opaque cross-origin no-CORS response.
+        if is_ineligible_no_cors_sri(
+            !parsed_integrity.is_absent,
+            crossorigin_attr.is_none(),
+            sri_is_local,
+            tainted_origin || target_origin != ctx.committed_origin,
+        ) {
+            return BrokerToRenderer::SubresourceDenied {
+                request_id: *request_id,
+                reason: "cross-origin no-cors subresource with integrity metadata requires CORS"
+                    .into(),
+            };
+        }
         if let Err(err) = enforce_subresource_integrity(
             &ctx.integrity_policy,
             sri_dest,
-            integrity.as_deref().unwrap_or(""),
+            integrity_metadata,
             sri_mode,
-            response.url.scheme() == "file" || response.url.scheme() == "demo",
+            sri_is_local,
             &response.body,
         ) {
             return BrokerToRenderer::SubresourceDenied {
                 request_id: *request_id,
                 reason: format!("SRI/Integrity-Policy denied resource: {err:?}"),
+            };
+        }
+
+        if coep_denied {
+            return BrokerToRenderer::SubresourceDenied {
+                request_id: *request_id,
+                reason: "CORP/COEP policy blocked cross-origin subresource".into(),
             };
         }
 
@@ -710,9 +858,7 @@ impl TabRendererPool {
         };
 
         if !report.satisfies_required_isolation() {
-            let reason = format!(
-                "required OS isolation policy was not established: {report:?}"
-            );
+            let reason = format!("required OS isolation policy was not established: {report:?}");
             child.terminate_now();
             self.renderers.insert(
                 tab_id,
@@ -996,18 +1142,17 @@ impl TabRendererPool {
         let mut clipboard_request_seen = false;
         // Mint a new unguessable capability for each eligible input dispatch;
         // it is never carried over to the next event.
-        let dispatch_gesture_token =
-            if navigation_allowed
-                || submission_allowed
-                || (allowed_clipboard_operation.is_some() && clipboard.is_some())
-            {
-                let mut token_bytes = [0u8; 16];
-                getrandom::getrandom(&mut token_bytes)
-                    .ok()
-                    .map(|()| u128::from_le_bytes(token_bytes))
-            } else {
-                None
-            };
+        let dispatch_gesture_token = if navigation_allowed
+            || submission_allowed
+            || (allowed_clipboard_operation.is_some() && clipboard.is_some())
+        {
+            let mut token_bytes = [0u8; 16];
+            getrandom::getrandom(&mut token_bytes)
+                .ok()
+                .map(|()| u128::from_le_bytes(token_bytes))
+        } else {
+            None
+        };
         let timeout = self.base_timeout;
         let entry = self.renderers.get_mut(&tab_id).unwrap();
         let pid = entry.child.as_ref().map(ConfinedChild::pid).unwrap_or(0);

@@ -49,10 +49,14 @@ impl<N: NetworkBackend> CompletionAware<N> {
     }
 
     fn cancel(&self, id: FetchId) {
-        self.ready
-            .borrow_mut()
-            .retain(|completion| completion.id != id);
-        self.inner.cancel(id);
+        let mut ready = self.ready.borrow_mut();
+        let before = ready.len();
+        ready.retain(|completion| completion.id != id);
+        let removed_from_ready = ready.len() != before;
+        drop(ready);
+        if !removed_from_ready {
+            self.inner.cancel(id);
+        }
     }
 
     fn is_busy(&self) -> bool {
@@ -92,6 +96,7 @@ struct SingleHopCore {
     sender: Sender<FetchCompletion>,
     receiver: Receiver<FetchCompletion>,
     ready: RefCell<Vec<FetchCompletion>>,
+    in_flight: RefCell<HashSet<FetchId>>,
     cancelled: RefCell<HashSet<FetchId>>,
     workers: RefCell<Vec<JoinHandle<()>>>,
 }
@@ -104,6 +109,7 @@ impl SingleHopCore {
             sender,
             receiver,
             ready: RefCell::new(Vec::new()),
+            in_flight: RefCell::new(HashSet::new()),
             cancelled: RefCell::new(HashSet::new()),
             workers: RefCell::new(Vec::new()),
         }
@@ -118,6 +124,7 @@ impl SingleHopCore {
 
 impl NetworkBackend for SingleHopCore {
     fn start(&self, id: FetchId, request: FetchRequest) {
+        self.in_flight.borrow_mut().insert(id);
         let loader = self.loader.clone();
         let sender = self.sender.clone();
         let worker = std::thread::spawn(move || {
@@ -131,15 +138,30 @@ impl NetworkBackend for SingleHopCore {
         self.reap();
         let mut arrived = std::mem::take(&mut *self.ready.borrow_mut());
         arrived.extend(self.receiver.try_iter());
+        let mut in_flight = self.in_flight.borrow_mut();
         let mut cancelled = self.cancelled.borrow_mut();
         arrived
             .into_iter()
-            .filter(|completion| !cancelled.remove(&completion.id))
+            .filter(|completion| {
+                in_flight.remove(&completion.id);
+                !cancelled.remove(&completion.id)
+            })
             .collect()
     }
 
     fn cancel(&self, id: FetchId) {
-        self.cancelled.borrow_mut().insert(id);
+        let mut ready = self.ready.borrow_mut();
+        let before = ready.len();
+        ready.retain(|completion| completion.id != id);
+        let removed_from_ready = ready.len() != before;
+        drop(ready);
+        if removed_from_ready {
+            self.in_flight.borrow_mut().remove(&id);
+            return;
+        }
+        if self.in_flight.borrow().contains(&id) {
+            self.cancelled.borrow_mut().insert(id);
+        }
     }
 
     fn is_busy(&self) -> bool {
@@ -349,9 +371,9 @@ impl DefaultNetwork {
     /// redirect-following worker implementation.
     pub fn new(loader: Arc<dyn ResourceLoader>) -> Self {
         Self {
-            backend: DefaultBackend::Follow(CompletionAware::new(
-                fetch_core::DefaultNetwork::new(loader),
-            )),
+            backend: DefaultBackend::Follow(CompletionAware::new(fetch_core::DefaultNetwork::new(
+                loader,
+            ))),
         }
     }
 
@@ -362,9 +384,9 @@ impl DefaultNetwork {
     /// orchestration without moving fast local resources onto worker threads.
     pub fn new_single_hop(loader: Arc<dyn ResourceLoader>) -> Self {
         Self {
-            backend: DefaultBackend::SingleHop(CompletionAware::new(
-                SingleHopDefaultCore::new(loader),
-            )),
+            backend: DefaultBackend::SingleHop(CompletionAware::new(SingleHopDefaultCore::new(
+                loader,
+            ))),
         }
     }
 }

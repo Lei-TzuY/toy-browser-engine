@@ -7,13 +7,15 @@
 //  part of session state, just like history, localStorage and the network.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::async_nav::{conservative_same_site_url, AsyncNavOutcome, AsyncNavigationState};
-use crate::cookie_network::CookieJarRef;
+use crate::cookie_network::{
+    policy_registry_for_jar, CookieJarRef, CookiePolicyRegistry, CookieRequestPolicy,
+};
 use crate::cookie_same_site::SameSiteRequestContext;
 use crate::document::{
     committed_referrer_context_from_response, Document, LoopReport, PageAction, PointerState,
@@ -21,22 +23,51 @@ use crate::document::{
 use crate::document_policy_container::DocumentPolicyContainer;
 use crate::document_referrer::DocumentReferrerContext;
 use crate::eventloop::{Clock, RealClock};
+use crate::fetch_cors::{cors_unsafe_request_header_names, is_cors_safelisted_method};
+use crate::fetch_cors_preflight::{
+    build_preflight_request, cache_allows as preflight_cache_allows,
+    clear_permissions as clear_preflight_permissions, is_transient_preflight_http_status,
+    preflight_cookie_policy, reporting_preflight_partition_key,
+    store_permissions as store_preflight_permissions, validate_preflight_response,
+};
+use crate::fetch_cors_redirect::{
+    cors_redirect_policy_registry_for_jar, FetchCorsRedirectPolicy,
+    FetchCorsRedirectPolicyRegistry, FetchCredentialsMode, FetchRequestMode,
+};
+use crate::fetch_redirect_policy::{
+    redirect_policy_registry_for_jar, FetchRedirectMode, FetchRedirectPolicyRegistry,
+};
 use crate::forms::{self, encode_form_entries, Submission, SubmissionMethod};
+use crate::hsts_network::HstsCacheRef;
 use crate::input::{Key, KeyEvent};
 use crate::integrity_policy_headers::IntegrityPolicyContainer;
 use crate::navigation_network::NavigationNetwork;
+use crate::net::fetch::MAX_IN_FLIGHT_FETCHES;
 use crate::net::{
-    DefaultNetwork, FetchError, FetchRequest, FetchResponse, HeaderMap, LoadError, Method,
-    NetworkBackend, ResourceLoader, Url,
+    DefaultNetwork, FetchCompletion, FetchError, FetchId, FetchRequest, FetchResponse, HeaderMap,
+    LoadError, Method, NetworkBackend, Origin, ResourceLoader, Url,
+};
+use crate::referrer_policy::RedirectReferrerState;
+use crate::reporting_coordinator::ReportingCoordinator;
+use crate::reporting_endpoints::ReportingEndpoints;
+use crate::reporting_retry::ReportingRetryPolicy;
+use crate::reporting_scheduler::{
+    is_reporting_fetch_id, REPORTING_FETCH_ID_BASE, REPORTING_FETCH_ID_NAMESPACE_SIZE,
 };
 use crate::script::interp::{EventInit, JsValue, StorageRef};
 use crate::script::NodePath;
-use crate::session_network::SessionNetwork;
+use crate::session_network::{page_fetch_id_counter_for_jar, SessionNetwork};
 use crate::validation;
 
 /// How long one idle turn of [`Browser::settle_network`] waits on the network
 /// before giving the loop another go.
 const NETWORK_WAIT: Duration = Duration::from_millis(250);
+const REPORTING_USER_AGENT: &str = "toy-browser/1.0";
+const MAX_REPORTING_PREFLIGHT_REEVALUATIONS: u8 = 2;
+/// Defensive bound on un-drained page completions buffered during `pump_reporting_with_poll()`.
+const MAX_BUFFERED_PAGE_COMPLETIONS: usize = MAX_IN_FLIGHT_FETCHES * 4;
+/// Keep report delivery from previous documents bounded across the whole session.
+pub const MAX_RETIRED_REPORTING_COORDINATORS: usize = 4;
 
 /// What happened when a click was delivered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +98,7 @@ struct HyperlinkActivation {
 struct CommittedDocumentPolicies {
     coep: DocumentPolicyContainer,
     integrity: IntegrityPolicyContainer,
+    reporting_endpoints: ReportingEndpoints,
 }
 
 impl CommittedDocumentPolicies {
@@ -74,7 +106,498 @@ impl CommittedDocumentPolicies {
         Self {
             coep: DocumentPolicyContainer::from_response_headers(&response.headers),
             integrity: IntegrityPolicyContainer::from_response(response),
+            reporting_endpoints: ReportingEndpoints::from_response(response),
         }
+    }
+}
+
+/// A CORS preflight that must complete before a browser-owned report POST.
+struct ReportingPreflight {
+    actual_request: FetchRequest,
+    authorized_url: Url,
+    partition_key: String,
+    source_url: Url,
+    source_origin: String,
+    requested_method: Method,
+    requested_headers: Vec<String>,
+    reevaluations_remaining: u8,
+}
+
+/// Routes browser-owned Reporting API completions away from the page Fetch
+/// registry, and performs the CORS preflight for direct browser-owned POSTs.
+///
+/// **Effective-Destination Atomicity Invariant:** Every Reporting API request
+/// passes through [`ReportingAwareNetwork::dispatch_reporting_request`] so one
+/// HSTS resolution feeds mixed-content checks, CORS classification, preflight
+/// `OPTIONS`, and the actual `POST` destination. When an `OPTIONS` preflight
+/// completes in [`ReportingAwareNetwork::poll_inner`], HSTS is re-evaluated;
+/// if the effective destination changed while `OPTIONS` was in flight, the
+/// stale preflight grant is cleared and authorization restarts from scratch
+/// before any actual `POST` is dispatched.
+struct ReportingAwareNetwork {
+    inner: Rc<dyn NetworkBackend>,
+    cookie_jar: CookieJarRef,
+    hsts_cache: HstsCacheRef,
+    clock: Rc<dyn Clock>,
+    cookie_policy_registry: Option<CookiePolicyRegistry>,
+    cors_redirect_policy_registry: Option<FetchCorsRedirectPolicyRegistry>,
+    redirect_policy_registry: Option<FetchRedirectPolicyRegistry>,
+    pending_preflights: RefCell<HashMap<FetchId, ReportingPreflight>>,
+    approved_preflights: RefCell<HashMap<FetchId, (String, String, Url)>>,
+    expected_reporting_targets: RefCell<HashMap<FetchId, Url>>,
+    active_inner_ids: RefCell<HashSet<FetchId>>,
+    reporting_completions: RefCell<Vec<FetchCompletion>>,
+    page_completions: RefCell<Vec<FetchCompletion>>,
+}
+
+impl ReportingAwareNetwork {
+    fn new(
+        inner: Rc<dyn NetworkBackend>,
+        cookie_jar: CookieJarRef,
+        hsts_cache: HstsCacheRef,
+        clock: Rc<dyn Clock>,
+        cookie_policy_registry: Option<CookiePolicyRegistry>,
+        cors_redirect_policy_registry: Option<FetchCorsRedirectPolicyRegistry>,
+        redirect_policy_registry: Option<FetchRedirectPolicyRegistry>,
+    ) -> Self {
+        Self {
+            inner,
+            cookie_jar,
+            hsts_cache,
+            clock,
+            cookie_policy_registry,
+            cors_redirect_policy_registry,
+            redirect_policy_registry,
+            pending_preflights: RefCell::new(HashMap::new()),
+            approved_preflights: RefCell::new(HashMap::new()),
+            expected_reporting_targets: RefCell::new(HashMap::new()),
+            active_inner_ids: RefCell::new(HashSet::new()),
+            reporting_completions: RefCell::new(Vec::new()),
+            page_completions: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn start_inner(&self, id: FetchId, request: FetchRequest) {
+        self.active_inner_ids.borrow_mut().insert(id);
+        self.inner.start(id, request);
+    }
+
+    fn effective_reporting_url(&self, url: &Url, now_ms: u64) -> Url {
+        self.hsts_cache
+            .borrow_mut()
+            .upgrade_url_purging(url, now_ms)
+    }
+
+    fn destinations_match(expected: &Url, actual: &Url) -> bool {
+        actual.scheme() == expected.scheme()
+            && Origin::of(actual) == Origin::of(expected)
+            && actual.path() == expected.path()
+            && actual.query() == expected.query()
+    }
+
+    fn dispatch_reporting_request(
+        &self,
+        id: FetchId,
+        mut request: FetchRequest,
+        reevaluations_remaining: u8,
+    ) {
+        let Some(source_origin) = request.initiator.clone() else {
+            self.blocked_completion(id, "Reporting API request has no committed document origin");
+            return;
+        };
+        let source_origin_value = source_origin.header_value();
+        let Ok(source_url) = Url::parse(&source_origin_value) else {
+            self.blocked_completion(id, "Reporting API request has an opaque document origin");
+            return;
+        };
+
+        let now_ms = self.clock.now_ms().max(0.0) as u64;
+        // Apply HSTS before evaluating mixed-content, cross-origin, and CORS
+        // preflight requirements so the authorized destination is atomic.
+        let effective_url = self.effective_reporting_url(&request.url, now_ms);
+        if crate::net::scope::is_mixed_content(&source_url, &effective_url) {
+            self.blocked_completion(
+                id,
+                &format!("mixed content: HTTPS document cannot fetch insecure {effective_url}"),
+            );
+            return;
+        }
+        request.url = effective_url.clone();
+
+        let cross_origin = !source_origin.can_fetch(&request.url);
+        let requested_headers = cors_unsafe_request_header_names(&request.headers);
+        let needs_preflight = cross_origin
+            && (!is_cors_safelisted_method(request.method) || !requested_headers.is_empty());
+        let mut preflight_cache_hit = false;
+
+        let partition_key = reporting_preflight_partition_key(&source_origin_value);
+        if needs_preflight {
+            let cached = preflight_cache_allows(
+                &self.cookie_jar,
+                &partition_key,
+                now_ms,
+                &source_origin_value,
+                &effective_url,
+                false,
+                request.method,
+                &requested_headers,
+            );
+            if cached {
+                preflight_cache_hit = true;
+            } else {
+                if !self.configure_request_policy(id, &source_url, Method::Options, true) {
+                    self.blocked_completion(
+                        id,
+                        "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy",
+                    );
+                    return;
+                }
+                let requested_method = request.method;
+                let mut preflight_request = build_preflight_request(
+                    effective_url.clone(),
+                    &source_origin_value,
+                    requested_method,
+                    &requested_headers,
+                );
+                preflight_request.initiator = Some(source_origin);
+                self.pending_preflights.borrow_mut().insert(
+                    id,
+                    ReportingPreflight {
+                        actual_request: request,
+                        authorized_url: effective_url,
+                        partition_key,
+                        source_url,
+                        source_origin: source_origin_value,
+                        requested_method,
+                        requested_headers,
+                        reevaluations_remaining,
+                    },
+                );
+                self.start_inner(id, preflight_request);
+                return;
+            }
+        }
+
+        if !self.configure_request_policy(id, &source_url, request.method, false) {
+            if preflight_cache_hit {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &partition_key,
+                    &source_origin_value,
+                    &effective_url,
+                );
+            }
+            self.blocked_completion(
+                id,
+                "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy",
+            );
+            return;
+        }
+        if preflight_cache_hit {
+            self.approved_preflights.borrow_mut().insert(
+                id,
+                (partition_key, source_origin_value, effective_url.clone()),
+            );
+        }
+        self.expected_reporting_targets
+            .borrow_mut()
+            .insert(id, effective_url);
+        self.start_inner(id, request);
+    }
+
+    fn configure_request_policy(
+        &self,
+        id: FetchId,
+        source_url: &Url,
+        method: Method,
+        preflight: bool,
+    ) -> bool {
+        let (Some(cookie_registry), Some(cors_registry), Some(redirect_registry)) = (
+            self.cookie_policy_registry.as_ref(),
+            self.cors_redirect_policy_registry.as_ref(),
+            self.redirect_policy_registry.as_ref(),
+        ) else {
+            return false;
+        };
+
+        cors_registry.set(
+            id,
+            FetchCorsRedirectPolicy {
+                mode: FetchRequestMode::Cors,
+                source_url: source_url.clone(),
+                credentials: FetchCredentialsMode::Omit,
+                referrer: RedirectReferrerState::no_referrer(),
+            },
+        );
+        redirect_registry.set(id, FetchRedirectMode::Error);
+        let cookie_policy = if preflight {
+            preflight_cookie_policy()
+        } else {
+            CookieRequestPolicy::omit(SameSiteRequestContext::same_site(method))
+        };
+        cookie_registry.set(id, cookie_policy);
+        true
+    }
+
+    fn blocked_completion(&self, id: FetchId, message: &str) {
+        self.reporting_completions
+            .borrow_mut()
+            .push(FetchCompletion {
+                id,
+                result: Err(FetchError::Blocked(message.to_string())),
+            });
+    }
+
+    fn take_reporting_completions(&self) -> Vec<FetchCompletion> {
+        std::mem::take(&mut *self.reporting_completions.borrow_mut())
+    }
+
+    fn push_page_completion(&self, completion: FetchCompletion) {
+        let mut pages = self.page_completions.borrow_mut();
+        while pages.len() >= MAX_BUFFERED_PAGE_COMPLETIONS {
+            pages.remove(0);
+        }
+        pages.push(completion);
+    }
+
+    fn poll_inner(&self) {
+        for mut completion in self.inner.poll() {
+            self.active_inner_ids.borrow_mut().remove(&completion.id);
+            if !is_reporting_fetch_id(completion.id) {
+                self.push_page_completion(completion);
+                continue;
+            }
+
+            let pending = self.pending_preflights.borrow_mut().remove(&completion.id);
+            let Some(mut pending) = pending else {
+                let approved = self.approved_preflights.borrow_mut().remove(&completion.id);
+                let expected_target = self
+                    .expected_reporting_targets
+                    .borrow_mut()
+                    .remove(&completion.id);
+                if let (Some(expected_url), Ok(response)) = (expected_target, &completion.result) {
+                    if !Self::destinations_match(&expected_url, &response.url) {
+                        if let Some((partition_key, source_origin, target_url)) = approved {
+                            clear_preflight_permissions(
+                                &self.cookie_jar,
+                                &partition_key,
+                                &source_origin,
+                                &target_url,
+                            );
+                        }
+                        completion.result = Err(FetchError::Blocked(
+                            "CORS: reporting response destination changed after authorization"
+                                .into(),
+                        ));
+                    }
+                } else if let Some((partition_key, source_origin, target_url)) = approved {
+                    if completion.result.is_err() {
+                        clear_preflight_permissions(
+                            &self.cookie_jar,
+                            &partition_key,
+                            &source_origin,
+                            &target_url,
+                        );
+                    }
+                }
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            };
+
+            let response = match completion.result.clone() {
+                Ok(response) => response,
+                Err(error) => {
+                    clear_preflight_permissions(
+                        &self.cookie_jar,
+                        &pending.partition_key,
+                        &pending.source_origin,
+                        &pending.authorized_url,
+                    );
+                    completion.result = Err(error);
+                    self.reporting_completions.borrow_mut().push(completion);
+                    continue;
+                }
+            };
+
+            if !Self::destinations_match(&pending.authorized_url, &response.url) {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.partition_key,
+                    &pending.source_origin,
+                    &pending.authorized_url,
+                );
+                completion.result = Err(FetchError::Blocked(
+                    "CORS: preflight response destination did not match authorized endpoint".into(),
+                ));
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            }
+
+            if !response.redirected && is_transient_preflight_http_status(response.status) {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.partition_key,
+                    &pending.source_origin,
+                    &pending.authorized_url,
+                );
+                let mut transient = FetchResponse::synthetic(
+                    response.url.clone(),
+                    response.status,
+                    None,
+                    Vec::new(),
+                );
+                if let Some(retry_after) = response.headers.get("retry-after") {
+                    transient.headers.insert_raw("retry-after", &retry_after);
+                }
+                completion.result = Ok(transient);
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            }
+
+            if let Err(error) = validate_preflight_response(
+                &pending.source_origin,
+                false,
+                pending.requested_method,
+                &pending.requested_headers,
+                &response,
+            ) {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.partition_key,
+                    &pending.source_origin,
+                    &pending.authorized_url,
+                );
+                completion.result = Err(error);
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            }
+
+            let now_ms = self.clock.now_ms().max(0.0) as u64;
+            let current_effective =
+                self.effective_reporting_url(&pending.actual_request.url, now_ms);
+            if current_effective != pending.authorized_url {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.partition_key,
+                    &pending.source_origin,
+                    &pending.authorized_url,
+                );
+                if pending.reevaluations_remaining == 0 {
+                    completion.result = Err(FetchError::Blocked(
+                        "CORS: reporting effective destination changed repeatedly during preflight"
+                            .into(),
+                    ));
+                    self.reporting_completions.borrow_mut().push(completion);
+                } else {
+                    pending.actual_request.url = current_effective;
+                    self.dispatch_reporting_request(
+                        completion.id,
+                        pending.actual_request,
+                        pending.reevaluations_remaining - 1,
+                    );
+                }
+                continue;
+            }
+
+            store_preflight_permissions(
+                &self.cookie_jar,
+                &pending.partition_key,
+                now_ms,
+                &pending.source_origin,
+                &pending.authorized_url,
+                false,
+                &response,
+            );
+
+            if !self.configure_request_policy(
+                completion.id,
+                &pending.source_url,
+                pending.actual_request.method,
+                false,
+            ) {
+                clear_preflight_permissions(
+                    &self.cookie_jar,
+                    &pending.partition_key,
+                    &pending.source_origin,
+                    &pending.authorized_url,
+                );
+                completion.result = Err(FetchError::Blocked(
+                    "Reporting API delivery requires browser-owned cookie, CORS, and redirect policy"
+                        .into(),
+                ));
+                self.reporting_completions.borrow_mut().push(completion);
+                continue;
+            }
+            pending.actual_request.url = pending.authorized_url.clone();
+            self.approved_preflights.borrow_mut().insert(
+                completion.id,
+                (
+                    pending.partition_key,
+                    pending.source_origin,
+                    pending.authorized_url.clone(),
+                ),
+            );
+            self.expected_reporting_targets
+                .borrow_mut()
+                .insert(completion.id, pending.authorized_url);
+            self.start_inner(completion.id, pending.actual_request);
+        }
+    }
+}
+
+impl NetworkBackend for ReportingAwareNetwork {
+    fn start(&self, id: FetchId, request: FetchRequest) {
+        if !is_reporting_fetch_id(id) {
+            self.start_inner(id, request);
+            return;
+        }
+
+        self.dispatch_reporting_request(id, request, MAX_REPORTING_PREFLIGHT_REEVALUATIONS);
+    }
+
+    fn poll(&self) -> Vec<FetchCompletion> {
+        self.poll_inner();
+        std::mem::take(&mut *self.page_completions.borrow_mut())
+    }
+
+    fn cancel(&self, id: FetchId) {
+        self.pending_preflights.borrow_mut().remove(&id);
+        self.approved_preflights.borrow_mut().remove(&id);
+        self.expected_reporting_targets.borrow_mut().remove(&id);
+        self.reporting_completions
+            .borrow_mut()
+            .retain(|completion| completion.id != id);
+        self.page_completions
+            .borrow_mut()
+            .retain(|completion| completion.id != id);
+        if let Some(registry) = self.cookie_policy_registry.as_ref() {
+            registry.remove(id);
+        }
+        if let Some(registry) = self.cors_redirect_policy_registry.as_ref() {
+            registry.remove(id);
+        }
+        if let Some(registry) = self.redirect_policy_registry.as_ref() {
+            registry.remove(id);
+        }
+        if self.active_inner_ids.borrow_mut().remove(&id) {
+            self.inner.cancel(id);
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.inner.is_busy()
+            || !self.pending_preflights.borrow().is_empty()
+            || !self.reporting_completions.borrow().is_empty()
+            || !self.page_completions.borrow().is_empty()
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        if !self.reporting_completions.borrow().is_empty()
+            || !self.page_completions.borrow().is_empty()
+        {
+            return true;
+        }
+        self.inner.wait(timeout)
     }
 }
 
@@ -87,6 +610,16 @@ pub struct Browser {
     /// shows. `SessionNetwork` applies HSTS before cookie selection so Secure
     /// cookies observe the URL that actually reaches transport.
     network: Rc<dyn NetworkBackend>,
+    /// Retains Reporting API completions that the page Fetch registry must not see.
+    reporting_network: Rc<ReportingAwareNetwork>,
+    /// Active document's endpoint mapping and delivery/retry state.
+    reporting_coordinator: Rc<RefCell<ReportingCoordinator>>,
+    /// Previous documents may still own in-flight reports or delayed retries.
+    retired_reporting_coordinators: Vec<Rc<RefCell<ReportingCoordinator>>>,
+    /// Reports intentionally discarded when old-document coordinators hit the session cap.
+    discarded_reporting_reports: usize,
+    /// Namespace counter prevents old-document report IDs colliding after navigation.
+    next_reporting_namespace: u64,
     /// Synchronous top-level navigation policy sharing the exact CookieJar,
     /// HSTS cache and clock used by `network`.
     navigation: NavigationNetwork,
@@ -241,7 +774,7 @@ impl Browser {
         let navigation = NavigationNetwork::new(
             loader.clone(),
             cookie_jar.clone(),
-            hsts_cache,
+            hsts_cache.clone(),
             clock.clone(),
         );
         let initial = navigation.load_initial(url)?;
@@ -255,7 +788,28 @@ impl Browser {
             .or_insert_with(|| Rc::new(RefCell::new(Vec::new())))
             .clone();
 
-        let network: Rc<dyn NetworkBackend> = Rc::new(session_network);
+        let cookie_policy_registry = policy_registry_for_jar(&cookie_jar);
+        let cors_redirect_policy_registry = cors_redirect_policy_registry_for_jar(&cookie_jar);
+        let redirect_policy_registry = redirect_policy_registry_for_jar(&cookie_jar);
+        let session_network: Rc<dyn NetworkBackend> = Rc::new(session_network);
+        let reporting_network = Rc::new(ReportingAwareNetwork::new(
+            session_network,
+            cookie_jar.clone(),
+            hsts_cache,
+            clock.clone(),
+            cookie_policy_registry,
+            cors_redirect_policy_registry,
+            redirect_policy_registry,
+        ));
+        let network: Rc<dyn NetworkBackend> = reporting_network.clone();
+        let reporting_coordinator = Rc::new(RefCell::new(
+            ReportingCoordinator::with_id_base(
+                committed_policies.reporting_endpoints.clone(),
+                ReportingRetryPolicy::default(),
+                REPORTING_FETCH_ID_BASE,
+            )
+            .with_clock(clock.clone()),
+        ));
         let renderer_source_html =
             renderer_only.then(|| String::from_utf8_lossy(&initial.body).into_owned());
         let mut document = if renderer_only {
@@ -278,11 +832,19 @@ impl Browser {
                 Some(url),
             )
         };
+        if let Some(counter) = page_fetch_id_counter_for_jar(&cookie_jar) {
+            document.runtime.fetches.bind_id_counter(counter);
+        }
         document.set_network(network.clone());
         let epoch = clock.now_ms();
         Ok(Browser {
             loader,
             network,
+            reporting_network,
+            reporting_coordinator,
+            retired_reporting_coordinators: Vec::new(),
+            discarded_reporting_reports: 0,
+            next_reporting_namespace: 1,
             navigation,
             cookie_jar,
             history: vec![document.url.clone()],
@@ -319,6 +881,10 @@ impl Browser {
         self.navigation.hsts_cache()
     }
 
+    pub fn clock(&self) -> Rc<dyn Clock> {
+        self.clock.clone()
+    }
+
     pub fn renderer_source_html(&self) -> Option<&str> {
         self.renderer_source_html.as_deref()
     }
@@ -331,6 +897,104 @@ impl Browser {
     /// Integrity-Policy state parsed from the final response that committed this document.
     pub fn integrity_policy_container(&self) -> &IntegrityPolicyContainer {
         &self.committed_policies.integrity
+    }
+
+    /// Shared active-document Reporting API coordinator for Broker-mediated
+    /// subresource violations.
+    pub fn reporting_coordinator_handle(&self) -> Rc<RefCell<ReportingCoordinator>> {
+        self.reporting_coordinator.clone()
+    }
+
+    /// Number of old-document coordinators currently retained for delivery.
+    pub fn retired_reporting_coordinator_count(&self) -> usize {
+        self.retired_reporting_coordinators.len()
+    }
+
+    /// Total report records discarded to enforce the session-wide retention cap.
+    pub fn discarded_reporting_report_count(&self) -> usize {
+        self.discarded_reporting_reports
+    }
+
+    fn allocate_reporting_coordinator(
+        &mut self,
+        endpoints: ReportingEndpoints,
+    ) -> Rc<RefCell<ReportingCoordinator>> {
+        let namespace = self.next_reporting_namespace;
+        self.next_reporting_namespace = self.next_reporting_namespace.saturating_add(1);
+        let id_base =
+            REPORTING_FETCH_ID_BASE | namespace.saturating_mul(REPORTING_FETCH_ID_NAMESPACE_SIZE);
+        Rc::new(RefCell::new(
+            ReportingCoordinator::with_id_base(endpoints, ReportingRetryPolicy::default(), id_base)
+                .with_clock(self.clock.clone()),
+        ))
+    }
+
+    fn rotate_reporting_coordinator(&mut self, endpoints: ReportingEndpoints) {
+        let replacement = self.allocate_reporting_coordinator(endpoints);
+        let previous = std::mem::replace(&mut self.reporting_coordinator, replacement);
+        if previous.borrow().is_idle() {
+            return;
+        }
+
+        // Per-document limits are not enough: rapid navigation can otherwise
+        // retain an unbounded number of old coordinators and their network work.
+        // Evict the oldest coordinator before retaining another one, cancelling
+        // dispatched IDs and dropping pending/retry reports as one bounded unit.
+        if self.retired_reporting_coordinators.len() >= MAX_RETIRED_REPORTING_COORDINATORS {
+            let oldest = self.retired_reporting_coordinators.remove(0);
+            let discarded = oldest.borrow_mut().discard_all(self.network.as_ref());
+            self.discarded_reporting_reports =
+                self.discarded_reporting_reports.saturating_add(discarded);
+        }
+        self.retired_reporting_coordinators.push(previous);
+    }
+
+    /// Process browser-owned report completions, queue due retries and dispatch
+    /// deliveries. Report completions are isolated from page Fetch completions.
+    pub fn pump_reporting(&mut self) {
+        let now_ms = self.clock.now_ms().max(0.0) as u64;
+        let mut unhandled = self.reporting_network.take_reporting_completions();
+
+        for coordinator in self
+            .retired_reporting_coordinators
+            .iter()
+            .chain(std::iter::once(&self.reporting_coordinator))
+        {
+            let (_, remaining, _) = coordinator
+                .borrow_mut()
+                .process_completions(unhandled, now_ms);
+            unhandled = remaining;
+        }
+        for completion in unhandled {
+            if !is_reporting_fetch_id(completion.id) {
+                self.reporting_network.push_page_completion(completion);
+            }
+        }
+
+        for coordinator in self
+            .retired_reporting_coordinators
+            .iter()
+            .chain(std::iter::once(&self.reporting_coordinator))
+        {
+            let mut coordinator = coordinator.borrow_mut();
+            coordinator.flush_pending_reports_at(now_ms, REPORTING_USER_AGENT);
+            coordinator.queue_ready_retries(now_ms, 0, REPORTING_USER_AGENT);
+            coordinator.dispatch(self.network.as_ref());
+        }
+
+        // Completed old-document coordinators can now be released. A
+        // coordinator with an in-flight attempt or delayed retry stays alive.
+        self.retired_reporting_coordinators
+            .retain(|coordinator| !coordinator.borrow().is_idle());
+    }
+
+    /// Renderer-only tabs do not run the shadow Document event loop, so they
+    /// explicitly poll the shared backend before driving Reporting API work.
+    /// Page Fetch completions arriving during that poll remain buffered for the
+    /// next page `poll()` / `tick()` rather than being discarded.
+    pub fn pump_reporting_with_poll(&mut self) {
+        self.reporting_network.poll_inner();
+        self.pump_reporting();
     }
 
     /// Whether page content is owned by a confined Renderer rather than the
@@ -817,9 +1481,13 @@ impl Browser {
         // Reassert the invariant here as well for any future replacement path
         // that hands Browser an already-built Document.
         document.runtime.cookie_jar = self.cookie_jar.clone();
+        if let Some(counter) = page_fetch_id_counter_for_jar(&self.cookie_jar) {
+            document.runtime.fetches.bind_id_counter(counter);
+        }
         document.set_network(self.network.clone());
         self.document = document;
         self.document_referrer = document_referrer;
+        self.rotate_reporting_coordinator(committed_policies.reporting_endpoints.clone());
         self.committed_policies = committed_policies;
         self.renderer_source_html = renderer_source_html;
         if self.renderer_source_html.is_some() {
@@ -983,6 +1651,7 @@ impl Browser {
             self.document
                 .refresh_images_with_committed_referrer(&self.navigation, &referrer);
         }
+        self.pump_reporting();
         report
     }
 
@@ -1020,14 +1689,44 @@ impl Browser {
     /// driver can block on input instead of spinning.
     pub fn next_wakeup_in_ms(&self) -> Option<f64> {
         let now = self.now_ms();
-        self.document
+        let page_wakeup = self
+            .document
             .next_wakeup_ms()
-            .map(|deadline| (deadline - now).max(0.0))
+            .map(|deadline| (deadline - now).max(0.0));
+
+        let coordinators = self
+            .retired_reporting_coordinators
+            .iter()
+            .chain(std::iter::once(&self.reporting_coordinator));
+        let pending_reports = coordinators
+            .clone()
+            .any(|coordinator| coordinator.borrow().has_pending_reports());
+        let session_now = self.clock.now_ms().max(0.0) as u64;
+        let reporting_wakeup = if pending_reports {
+            Some(0.0)
+        } else {
+            coordinators
+                .filter_map(|coordinator| coordinator.borrow().next_retry_at_ms())
+                .min()
+                .map(|deadline| deadline.saturating_sub(session_now) as f64)
+        };
+
+        match (page_wakeup, reporting_wakeup) {
+            (Some(page), Some(reporting)) => Some(page.min(reporting)),
+            (Some(page), None) => Some(page),
+            (None, Some(reporting)) => Some(reporting),
+            (None, None) => None,
+        }
     }
 
     /// True while the page has timers, frame callbacks or requests outstanding.
     pub fn has_pending_tasks(&self) -> bool {
         self.document.has_pending_tasks()
+            || !self.reporting_coordinator.borrow().is_idle()
+            || self
+                .retired_reporting_coordinators
+                .iter()
+                .any(|coordinator| !coordinator.borrow().is_idle())
     }
 
     /// The browser-policy network this session fetches through.
@@ -1035,11 +1734,12 @@ impl Browser {
         &self.network
     }
 
-    /// Turn the loop until nothing is outstanding, at the current time.
+    /// Drain page Fetch work and currently-dispatchable Reporting API deliveries.
     ///
     /// A request needs one turn to be sent and another to be collected, and
     /// its reactions may start more work, so a caller that just wants the
     /// network to settle would otherwise have to guess how many ticks to run.
+    /// Future backoff retries remain scheduled for the normal event loop.
     ///
     /// When a turn finds nothing to do but something is still in flight, this
     /// blocks on the network rather than spinning — the same thing an idle
@@ -1047,9 +1747,10 @@ impl Browser {
     /// sleep to be waited for. `limit` bounds the number of turns, so a page
     /// that fetches in a loop cannot hang a driver.
     pub fn settle_network(&mut self, limit: usize) -> LoopReport {
+        self.pump_reporting();
         let mut combined = LoopReport::default();
         for _ in 0..limit {
-            if !self.document.has_pending_network() {
+            if !self.document.has_pending_network() && !self.has_pending_reporting_transport() {
                 break;
             }
             let report = self.tick();
@@ -1059,7 +1760,9 @@ impl Browser {
             combined.network_completions += report.network_completions;
             combined.requests_sent += report.requests_sent;
 
-            if idle && self.document.has_pending_network() {
+            if idle
+                && (self.document.has_pending_network() || self.has_pending_reporting_transport())
+            {
                 // Nothing to run and an answer still owed: wait for it. A wait
                 // that times out only means "not yet" — a slow connection can
                 // take several. It is a backend with no work in progress that
@@ -1071,6 +1774,16 @@ impl Browser {
             }
         }
         combined
+    }
+
+    fn has_pending_reporting_transport(&self) -> bool {
+        self.retired_reporting_coordinators
+            .iter()
+            .chain(std::iter::once(&self.reporting_coordinator))
+            .any(|coordinator| {
+                let coordinator = coordinator.borrow();
+                coordinator.has_pending_reports() || coordinator.in_flight_len() > 0
+            })
     }
 
     // ── Keyboard ──────────────────────────────────────────────────────────

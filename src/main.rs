@@ -318,7 +318,7 @@ fn run_benchmark(
         let cold_ms = cold_start.elapsed();
         let html = browser_engine::script::dom_api::outer_html(&browser.document().dom);
         let hsts = std::rc::Rc::new(std::cell::RefCell::new(
-            browser_engine::hsts::HstsCache::new(),
+            browser_engine::hsts::HstsCache::with_clock(browser.clock()),
         ));
         let ctx = TabSecurityContext::from_document_url(
             BENCH_TAB_ID,
@@ -327,6 +327,7 @@ fn run_benchmark(
             browser.cookie_jar(),
             hsts,
         )
+        .with_clock(browser.clock())
         .with_committed_policies(
             browser.document_policy_container(),
             browser.integrity_policy_container(),
@@ -814,11 +815,13 @@ fn sandboxed_tab_context(tab: &tabs::Tab) -> (TabSecurityContext, BrokerResource
         tab.browser.cookie_jar(),
         tab.browser.hsts_cache(),
     )
+    .with_clock(tab.browser.clock())
     .with_committed_policies(
         tab.browser.document_policy_container(),
         tab.browser.integrity_policy_container(),
     );
-    let mediator = BrokerResourceMediator::new(tab.browser.loader_arc());
+    let mediator = BrokerResourceMediator::new(tab.browser.loader_arc())
+        .with_reporting(tab.browser.reporting_coordinator_handle());
     (ctx, mediator)
 }
 
@@ -908,11 +911,13 @@ fn render_browser_sandboxed(
         browser.cookie_jar(),
         browser.hsts_cache(),
     )
+    .with_clock(browser.clock())
     .with_committed_policies(
         browser.document_policy_container(),
         browser.integrity_policy_container(),
     );
-    let mediator = BrokerResourceMediator::new(browser.loader_arc());
+    let mediator = BrokerResourceMediator::new(browser.loader_arc())
+        .with_reporting(browser.reporting_coordinator_handle());
     let outcome = pool.render_tab(
         tab_id,
         &ctx,
@@ -1357,6 +1362,8 @@ fn run_window(
             tab.poll_async_navigation();
             if !tab.browser.is_renderer_only() {
                 tab.browser.tick();
+            } else {
+                tab.browser.pump_reporting_with_poll();
             }
         }
 

@@ -76,7 +76,12 @@ impl IntegrityPolicy {
         }
 
         if let Some((_, values)) = dictionary.iter().find(|(name, _)| name == "endpoints") {
-            policy.endpoints = values.clone();
+            let mut seen = HashSet::new();
+            policy.endpoints = values
+                .iter()
+                .filter(|endpoint| seen.insert((*endpoint).clone()))
+                .cloned()
+                .collect();
         }
 
         policy
@@ -223,10 +228,7 @@ fn is_token(value: &str) -> bool {
     if !(first.is_ascii_alphabetic() || first == '*') {
         return false;
     }
-    chars.all(|ch| {
-        ch.is_ascii_alphanumeric()
-            || matches!(ch, '_' | '-' | '.' | '*' | '/' | ':' )
-    })
+    chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '*' | '/' | ':'))
 }
 
 #[cfg(test)]
