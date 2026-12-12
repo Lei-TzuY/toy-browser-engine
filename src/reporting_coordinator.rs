@@ -40,6 +40,7 @@ pub struct ReportingCoordinator {
     runtime: ReportingDeliveryRuntime,
     pending_reports: Vec<PendingPolicyReport>,
     clock: Option<Rc<dyn Clock>>,
+    dropped_exhausted_reports: usize,
 }
 
 impl fmt::Debug for ReportingCoordinator {
@@ -49,6 +50,7 @@ impl fmt::Debug for ReportingCoordinator {
             .field("runtime", &self.runtime)
             .field("pending_reports", &self.pending_reports)
             .field("has_clock", &self.clock.is_some())
+            .field("dropped_exhausted_reports", &self.dropped_exhausted_reports)
             .finish()
     }
 }
@@ -76,6 +78,7 @@ impl ReportingCoordinator {
             runtime: ReportingDeliveryRuntime::with_id_base(retry_policy, id_base),
             pending_reports: Vec::new(),
             clock: None,
+            dropped_exhausted_reports: 0,
         }
     }
 
@@ -236,8 +239,15 @@ impl ReportingCoordinator {
             };
             match self.queue_initial_batch(batch, batch_age_ms, user_agent) {
                 Ok(_) => queued += 1,
-                Err(FetchError::TooManyRequests) if self.in_flight_len() > 0 => {
+                Err(FetchError::TooManyRequests)
+                    if self.in_flight_len() > 0 && !self.runtime.is_namespace_exhausted() =>
+                {
                     retry_later.extend(original_items);
+                }
+                Err(FetchError::TooManyRequests) if self.runtime.is_namespace_exhausted() => {
+                    self.dropped_exhausted_reports = self
+                        .dropped_exhausted_reports
+                        .saturating_add(original_items.len());
                 }
                 Err(_) => {}
             }
@@ -303,6 +313,15 @@ impl ReportingCoordinator {
 
     pub fn is_idle(&self) -> bool {
         self.pending_reports.is_empty() && self.runtime.is_idle()
+    }
+
+    pub fn is_namespace_exhausted(&self) -> bool {
+        self.runtime.is_namespace_exhausted()
+    }
+
+    pub fn dropped_namespace_exhausted_report_count(&self) -> usize {
+        self.dropped_exhausted_reports
+            .saturating_add(self.runtime.dropped_namespace_exhausted_report_count())
     }
 
     /// Discard all pending, in-flight, and delayed-retry reports for a document

@@ -125,6 +125,20 @@ impl ReportingDeliveryScheduler {
         self.limit
     }
 
+    pub fn remaining_id_capacity(&self) -> u64 {
+        self.id_end_exclusive.saturating_sub(self.next_id)
+    }
+
+    pub fn is_namespace_exhausted(&self) -> bool {
+        self.next_id >= self.id_end_exclusive
+    }
+
+    pub fn available_queue_slots(&self) -> usize {
+        self.limit
+            .saturating_sub(self.pending.len())
+            .min(usize::try_from(self.remaining_id_capacity()).unwrap_or(usize::MAX))
+    }
+
     /// Queue one already-resolved delivery batch.
     ///
     /// The body is serialized at queue time so the caller-provided age and user

@@ -259,6 +259,7 @@ pub struct ReportingDeliveryRuntime {
     scheduler: ReportingDeliveryScheduler,
     retries: ReportingRetryQueue,
     attempts: HashMap<FetchId, ReportingAttemptState>,
+    dropped_exhausted_reports: usize,
 }
 
 impl ReportingDeliveryRuntime {
@@ -272,6 +273,7 @@ impl ReportingDeliveryRuntime {
             scheduler: ReportingDeliveryScheduler::with_id_base(id_base),
             retries: ReportingRetryQueue::new(policy),
             attempts: HashMap::new(),
+            dropped_exhausted_reports: 0,
         }
     }
 
@@ -294,6 +296,14 @@ impl ReportingDeliveryRuntime {
 
     pub fn is_idle(&self) -> bool {
         self.scheduler.is_empty() && self.retries.is_empty()
+    }
+
+    pub fn is_namespace_exhausted(&self) -> bool {
+        self.scheduler.is_namespace_exhausted()
+    }
+
+    pub fn dropped_namespace_exhausted_report_count(&self) -> usize {
+        self.dropped_exhausted_reports
     }
 
     /// Drop delayed retries for an endpoint that has been removed by a terminal
@@ -339,7 +349,12 @@ impl ReportingDeliveryRuntime {
         age_ms: u64,
         user_agent: &str,
     ) -> Vec<(FetchId, u32)> {
-        let capacity = self.scheduler.limit().saturating_sub(self.scheduler.len());
+        if self.scheduler.is_namespace_exhausted() {
+            let dropped = self.retries.clear_all();
+            self.dropped_exhausted_reports = self.dropped_exhausted_reports.saturating_add(dropped);
+            return Vec::new();
+        }
+        let capacity = self.scheduler.available_queue_slots();
         let ready = self.retries.drain_ready_up_to(now_ms, capacity);
         let mut queued = Vec::with_capacity(ready.len());
 
@@ -349,18 +364,27 @@ impl ReportingDeliveryRuntime {
             // after that deadline so a delayed retry never understates report age.
             let deadline_overrun_ms = now_ms.saturating_sub(entry.ready_at_ms);
             let retry_age_ms = age_ms.max(entry.minimum_age_ms.saturating_add(deadline_overrun_ms));
-            let id = self
-                .scheduler
-                .queue(entry.batch, retry_age_ms, user_agent)
-                .expect("bounded Reporting API retry must fit scheduler capacity");
-            self.attempts.insert(
-                id,
-                ReportingAttemptState {
-                    attempt: entry.attempt,
-                    age_ms: retry_age_ms,
-                },
-            );
-            queued.push((id, entry.attempt));
+            let batch_reports = entry.batch.len();
+            match self.scheduler.queue(entry.batch, retry_age_ms, user_agent) {
+                Ok(id) => {
+                    self.attempts.insert(
+                        id,
+                        ReportingAttemptState {
+                            attempt: entry.attempt,
+                            age_ms: retry_age_ms,
+                        },
+                    );
+                    queued.push((id, entry.attempt));
+                }
+                Err(_) => {
+                    self.dropped_exhausted_reports =
+                        self.dropped_exhausted_reports.saturating_add(batch_reports);
+                }
+            }
+        }
+        if self.scheduler.is_namespace_exhausted() {
+            let dropped = self.retries.clear_all();
+            self.dropped_exhausted_reports = self.dropped_exhausted_reports.saturating_add(dropped);
         }
         queued
     }
@@ -412,13 +436,22 @@ impl ReportingDeliveryRuntime {
                 ReportingDeliveryOutcome::Delivered { .. }
                 | ReportingDeliveryOutcome::PermanentFailure { .. } => None,
                 ReportingDeliveryOutcome::Retryable { batch, .. } => {
-                    Some(self.retries.schedule_failure_with_age_and_minimum_delay(
-                        batch.clone(),
-                        state.attempt,
-                        now_ms,
-                        state.age_ms,
-                        retry_after_by_id.get(&id).copied().unwrap_or(0),
-                    ))
+                    if self.scheduler.is_namespace_exhausted() {
+                        self.dropped_exhausted_reports =
+                            self.dropped_exhausted_reports.saturating_add(batch.len());
+                        Some(ReportingRetryDecision::DroppedByNamespaceExhaustion {
+                            batch: batch.clone(),
+                            attempts: state.attempt,
+                        })
+                    } else {
+                        Some(self.retries.schedule_failure_with_age_and_minimum_delay(
+                            batch.clone(),
+                            state.attempt,
+                            now_ms,
+                            state.age_ms,
+                            retry_after_by_id.get(&id).copied().unwrap_or(0),
+                        ))
+                    }
                 }
             };
             completed.push(ReportingRuntimeCompletion {

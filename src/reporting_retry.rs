@@ -93,6 +93,10 @@ pub enum ReportingRetryDecision {
         queued_reports: usize,
         max_reports: usize,
     },
+    DroppedByNamespaceExhaustion {
+        batch: ReportingDeliveryBatch,
+        attempts: u32,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -129,6 +133,12 @@ impl ReportingRetryQueue {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub fn clear_all(&mut self) -> usize {
+        let dropped = self.queued_report_count();
+        self.entries.clear();
+        dropped
     }
 
     /// Remove delayed retries targeting a concrete endpoint URL.
