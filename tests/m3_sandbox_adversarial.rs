@@ -1570,7 +1570,6 @@ fn adversarial_13_tick_never_authorizes_navigation_submission_or_clipboard() {
     assert_eq!(clipboard.text.as_deref(), Some("sentinel"));
 }
 
-
 // Category 14: One-shot IPC capabilities bind navigation and form actions to one dispatch.
 
 #[test]
@@ -1597,16 +1596,10 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
         pool.render_tab(context.tab_id, &context, None, mode, "", 64, 64, true)
             .unwrap_or_else(|error| panic!("{label} stale-prequeue render failed: {error}"));
         let error = pool
-            .dispatch_input_event_with_action(
-                context.tab_id,
-                &context,
-                None,
-                click(),
-                64,
-                64,
-                true,
-            )
-            .expect_err(&format!("stale same-tab {label} must not borrow a later click"));
+            .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
+            .expect_err(&format!(
+                "stale same-tab {label} must not borrow a later click"
+            ));
         println!("CAT-14 Stale {label} rejected => {error}");
         assert!(matches!(
             pool.state(context.tab_id),
@@ -1614,6 +1607,178 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
         ));
         assert!(pool.worker_pid(context.tab_id).is_none());
     }
+
+    // Reproduce the exact stale-queue sequence with a genuinely issued token:
+    // dispatch A -> RenderResult -> action carrying token A -> dispatch B.
+    for (mode, label) in [
+        ("PROBE_NAVIGATION_RENDER_THEN_STALE", "navigation"),
+        ("PROBE_FORM_RENDER_THEN_STALE", "form submission"),
+    ] {
+        let mut pool = TabRendererPool::new(probe_bin(), 1);
+        pool.render_tab(context.tab_id, &context, None, mode, "", 64, 64, true)
+            .unwrap_or_else(|error| panic!("{label} render-then-stale probe failed: {error}"));
+        let first = pool
+            .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
+            .expect("the first dispatch should return its RenderResult before the queued action");
+        assert!(matches!(
+            first,
+            browser_engine::broker::TabInputOutcome::Rendered(_)
+        ));
+        let error = pool
+            .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
+            .expect_err(&format!(
+                "a stale {label} carrying the previous valid token must not borrow dispatch B"
+            ));
+        println!("CAT-14 Prior-token stale {label} rejected after RenderResult => {error}");
+        assert!(matches!(
+            pool.state(context.tab_id),
+            Some(RendererLifecycleState::Crashed { .. })
+        ));
+        assert!(pool.worker_pid(context.tab_id).is_none());
+    }
+
+    // NavigationRequest uses the same one-shot dispatch binding as FormSubmission.
+    let mut wrong_token_navigation_pool = TabRendererPool::new(probe_bin(), 1);
+    wrong_token_navigation_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_NAVIGATION_WRONG_TOKEN",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect("wrong-token navigation probe should initialize");
+    let wrong_token_navigation_error = wrong_token_navigation_pool
+        .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
+        .expect_err("a wrong navigation capability must be rejected");
+    println!("CAT-14 Wrong navigation token rejected => {wrong_token_navigation_error}");
+    assert!(matches!(
+        wrong_token_navigation_pool.state(context.tab_id),
+        Some(RendererLifecycleState::Crashed { .. })
+    ));
+    assert!(wrong_token_navigation_pool
+        .worker_pid(context.tab_id)
+        .is_none());
+
+    let mut wrong_tab_navigation_pool = TabRendererPool::new(probe_bin(), 1);
+    wrong_tab_navigation_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_NAVIGATION_WRONG_TAB",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect("wrong-tab navigation probe should initialize");
+    let wrong_tab_navigation_error = wrong_tab_navigation_pool
+        .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
+        .expect_err("a navigation response for another tab must be rejected");
+    println!("CAT-14 Wrong navigation tab rejected => {wrong_tab_navigation_error}");
+    assert!(matches!(
+        wrong_tab_navigation_pool.state(context.tab_id),
+        Some(RendererLifecycleState::Crashed { .. })
+    ));
+    assert!(wrong_tab_navigation_pool
+        .worker_pid(context.tab_id)
+        .is_none());
+
+    let mut valid_navigation_pool = TabRendererPool::new(probe_bin(), 1);
+    valid_navigation_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_NAVIGATION_ON_INPUT",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect("valid-current-dispatch navigation probe should initialize");
+    let valid_navigation = valid_navigation_pool
+        .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
+        .expect("the current per-dispatch token and tab should authorize navigation");
+    assert!(matches!(
+        valid_navigation,
+        browser_engine::broker::TabInputOutcome::NavigationRequested(_)
+    ));
+    assert!(valid_navigation_pool.worker_pid(context.tab_id).is_some());
+
+    let mut duplicate_navigation_pool = TabRendererPool::new(probe_bin(), 1);
+    duplicate_navigation_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_NAVIGATION_DUPLICATE",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect("duplicate-navigation probe should initialize");
+    let first_navigation = duplicate_navigation_pool
+        .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
+        .expect("first current-dispatch navigation should be accepted");
+    assert!(matches!(
+        first_navigation,
+        browser_engine::broker::TabInputOutcome::NavigationRequested(_)
+    ));
+    let duplicate_navigation_error = duplicate_navigation_pool
+        .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
+        .expect_err("a duplicate navigation response must not authorize a second dispatch");
+    println!("CAT-14 Duplicate navigation response rejected => {duplicate_navigation_error}");
+    assert!(matches!(
+        duplicate_navigation_pool.state(context.tab_id),
+        Some(RendererLifecycleState::Crashed { .. })
+    ));
+    assert!(duplicate_navigation_pool
+        .worker_pid(context.tab_id)
+        .is_none());
+
+    let mut no_gesture_navigation_pool = TabRendererPool::new(probe_bin(), 1);
+    no_gesture_navigation_pool
+        .render_tab(
+            context.tab_id,
+            &context,
+            None,
+            "PROBE_NAVIGATION_ON_INPUT",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect("non-gesture navigation probe should initialize");
+    let no_gesture_navigation_error = no_gesture_navigation_pool
+        .dispatch_input_event_with_action(
+            context.tab_id,
+            &context,
+            None,
+            RendererInputEvent::KeyDown {
+                key: "a".into(),
+                shift: false,
+                ctrl: false,
+                alt: false,
+            },
+            64,
+            64,
+            true,
+        )
+        .expect_err("an unrelated KeyDown must not authorize navigation");
+    println!("CAT-14 Non-gesture navigation rejected => {no_gesture_navigation_error}");
+    assert!(matches!(
+        no_gesture_navigation_pool.state(context.tab_id),
+        Some(RendererLifecycleState::Crashed { .. })
+    ));
+    assert!(no_gesture_navigation_pool
+        .worker_pid(context.tab_id)
+        .is_none());
 
     let mut wrong_token_pool = TabRendererPool::new(probe_bin(), 1);
     wrong_token_pool
@@ -1629,15 +1794,7 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
         )
         .expect("wrong-token form probe should initialize");
     let wrong_token_error = wrong_token_pool
-        .dispatch_input_event_with_action(
-            context.tab_id,
-            &context,
-            None,
-            click(),
-            64,
-            64,
-            true,
-        )
+        .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
         .expect_err("a wrong per-dispatch token must be rejected");
     println!("CAT-14 Wrong action token rejected => {wrong_token_error}");
     assert!(matches!(
@@ -1661,15 +1818,7 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
         )
         .expect("valid-current-dispatch form probe should initialize");
     let valid = valid_pool
-        .dispatch_input_event_with_action(
-            context.tab_id,
-            &context,
-            None,
-            click(),
-            64,
-            64,
-            true,
-        )
+        .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
         .expect("the current per-dispatch token and tab should authorize the action");
     assert!(matches!(
         valid,
@@ -1692,30 +1841,14 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
         )
         .expect("duplicate-token form probe should initialize");
     let first = duplicate_pool
-        .dispatch_input_event_with_action(
-            context.tab_id,
-            &context,
-            None,
-            click(),
-            64,
-            64,
-            true,
-        )
+        .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
         .expect("first current-dispatch action should be accepted");
     assert!(matches!(
         first,
         browser_engine::broker::TabInputOutcome::FormSubmission(_)
     ));
     let duplicate_error = duplicate_pool
-        .dispatch_input_event_with_action(
-            context.tab_id,
-            &context,
-            None,
-            click(),
-            64,
-            64,
-            true,
-        )
+        .dispatch_input_event_with_action(context.tab_id, &context, None, click(), 64, 64, true)
         .expect_err("a duplicate action response must not authorize a second dispatch");
     println!("CAT-14 Duplicate action response rejected => {duplicate_error}");
     assert!(matches!(
@@ -1770,15 +1903,7 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
             )
             .expect("non-submit-key form probe should initialize");
         let keydown_error = keydown_pool
-            .dispatch_input_event_with_action(
-                context.tab_id,
-                &context,
-                None,
-                event,
-                64,
-                64,
-                true,
-            )
+            .dispatch_input_event_with_action(context.tab_id, &context, None, event, 64, 64, true)
             .expect_err(&format!("{label} must not authorize form submission"));
         println!("CAT-14 {label} rejected => {keydown_error}");
         assert!(matches!(

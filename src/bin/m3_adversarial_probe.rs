@@ -42,8 +42,13 @@ fn main() {
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
-    // Test-only mode: deliberately forge a form response after the next input
-    // event so the trusted Broker can prove its event/tab authorization gates.
+    // Test-only modes: deliberately forge action responses after input so the
+    // trusted Broker can prove its per-dispatch capability and tab gates.
+    let mut navigation_probe_mode: Option<bool> = None;
+    let mut navigation_probe_render_then_stale = false;
+    let mut form_submission_probe_render_then_stale = false;
+    let mut navigation_probe_wrong_token = false;
+    let mut navigation_probe_duplicate = false;
     let mut form_submission_probe_mode: Option<bool> = None;
     let mut form_submission_probe_on_pointer_down = false;
     let mut form_submission_probe_wrong_token = false;
@@ -96,6 +101,38 @@ fn main() {
                 };
                 if let Some(mode) = tick_mode {
                     tick_probe_mode = Some(mode);
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            next_wakeup_ms: None,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    continue;
+                }
+                if html == "PROBE_NAVIGATION_RENDER_THEN_STALE" {
+                    navigation_probe_render_then_stale = true;
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            next_wakeup_ms: None,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    continue;
+                }
+                if html == "PROBE_FORM_RENDER_THEN_STALE" {
+                    form_submission_probe_render_then_stale = true;
                     let _ = send_renderer_message(
                         &mut writer,
                         &RendererToBroker::RenderResult {
@@ -248,6 +285,28 @@ fn main() {
                     );
                     continue;
                 }
+                if html == "PROBE_NAVIGATION_ON_INPUT"
+                    || html == "PROBE_NAVIGATION_WRONG_TAB"
+                    || html == "PROBE_NAVIGATION_WRONG_TOKEN"
+                    || html == "PROBE_NAVIGATION_DUPLICATE"
+                {
+                    navigation_probe_mode = Some(html == "PROBE_NAVIGATION_WRONG_TAB");
+                    navigation_probe_wrong_token = html == "PROBE_NAVIGATION_WRONG_TOKEN";
+                    navigation_probe_duplicate = html == "PROBE_NAVIGATION_DUPLICATE";
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            next_wakeup_ms: None,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    continue;
+                }
                 if html == "PROBE_FORM_SUBMISSION_ON_INPUT"
                     || html == "PROBE_FORM_SUBMISSION_WRONG_TAB"
                     || html == "PROBE_FORM_SUBMISSION_ON_POINTER_DOWN"
@@ -349,6 +408,80 @@ fn main() {
                 gesture_token,
                 ..
             } => {
+                if navigation_probe_render_then_stale {
+                    navigation_probe_render_then_stale = false;
+                    if let Some(stale_token) = gesture_token {
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &RendererToBroker::RenderResult {
+                                tab_id,
+                                width: 64,
+                                height: 64,
+                                non_white_pixels: 1,
+                                next_wakeup_ms: None,
+                                sha256_hex: encode_hex(&[0x42u8; 32]),
+                                rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                            },
+                        );
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &RendererToBroker::NavigationRequest {
+                                tab_id,
+                                gesture_token: stale_token,
+                                url: "https://attacker.invalid/stale-navigation".into(),
+                                referrerpolicy: None,
+                                rel: None,
+                            },
+                        );
+                    } else {
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &RendererToBroker::Error {
+                                code: 96,
+                                message: "stale-token probe requires a Broker-issued gesture token"
+                                    .into(),
+                            },
+                        );
+                    }
+                    continue;
+                }
+                if form_submission_probe_render_then_stale {
+                    form_submission_probe_render_then_stale = false;
+                    if let Some(stale_token) = gesture_token {
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &RendererToBroker::RenderResult {
+                                tab_id,
+                                width: 64,
+                                height: 64,
+                                non_white_pixels: 1,
+                                next_wakeup_ms: None,
+                                sha256_hex: encode_hex(&[0x42u8; 32]),
+                                rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                            },
+                        );
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &RendererToBroker::FormSubmission {
+                                tab_id,
+                                gesture_token: stale_token,
+                                method: SubmissionMethod::Get,
+                                url: "https://attacker.invalid/stale-submit".into(),
+                                entries: vec![("probe".into(), "stale".into())],
+                            },
+                        );
+                    } else {
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &RendererToBroker::Error {
+                                code: 96,
+                                message: "stale-token probe requires a Broker-issued gesture token"
+                                    .into(),
+                            },
+                        );
+                    }
+                    continue;
+                }
                 if let Some(mode) = tick_probe_mode {
                     if matches!(event, RendererInputEvent::Tick) {
                         let response = match mode {
@@ -427,6 +560,27 @@ fn main() {
                             text,
                         },
                     );
+                } else if let Some(wrong_tab) = navigation_probe_mode {
+                    let response_tab_id = if wrong_tab {
+                        tab_id.wrapping_add(1)
+                    } else {
+                        tab_id
+                    };
+                    let mut response_token = gesture_token.unwrap_or(u128::MAX);
+                    if navigation_probe_wrong_token {
+                        response_token = response_token.wrapping_add(1);
+                    }
+                    let response = RendererToBroker::NavigationRequest {
+                        tab_id: response_tab_id,
+                        gesture_token: response_token,
+                        url: "https://attacker.invalid/navigation".into(),
+                        referrerpolicy: None,
+                        rel: None,
+                    };
+                    let _ = send_renderer_message(&mut writer, &response);
+                    if navigation_probe_duplicate {
+                        let _ = send_renderer_message(&mut writer, &response);
+                    }
                 } else if let Some(wrong_tab) = form_submission_probe_mode {
                     if form_submission_probe_on_pointer_down
                         && !matches!(event, RendererInputEvent::PointerDown { button: 0, .. })
