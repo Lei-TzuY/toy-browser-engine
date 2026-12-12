@@ -1091,12 +1091,32 @@ impl<T> FetchRegistry<T> {
     }
 
     pub(crate) fn bind_id_counter(&mut self, counter: PageFetchIdCounter) {
+        let mut min_next = self.next_id.get().max(1);
+        for (id, _) in &self.pending {
+            min_next = min_next.max(id.saturating_add(1));
+        }
+        for (id, _) in &self.outbox {
+            min_next = min_next.max(id.saturating_add(1));
+        }
+        for id in &self.cancelled {
+            min_next = min_next.max(id.saturating_add(1));
+        }
+        if counter.get() < min_next {
+            counter.set(min_next.min(PAGE_FETCH_ID_END_EXCLUSIVE));
+        }
         self.next_id = counter;
     }
 
+    /// Limit concurrent in-flight fetches for this registry, clamped to the
+    /// supported `[1, MAX_IN_FLIGHT_FETCHES]` contract so buffered completion
+    /// bounds in `ReportingAwareNetwork` cannot be exceeded.
     pub fn with_limit(mut self, limit: usize) -> FetchRegistry<T> {
-        self.limit = limit.max(1);
+        self.limit = limit.clamp(1, MAX_IN_FLIGHT_FETCHES);
         self
+    }
+
+    pub(crate) fn clamp_limit(&mut self, max_limit: usize) {
+        self.limit = self.limit.clamp(1, max_limit.max(1));
     }
 
     pub fn limit(&self) -> usize {

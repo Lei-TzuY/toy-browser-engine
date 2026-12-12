@@ -148,6 +148,7 @@ struct ReportingAwareNetwork {
     active_inner_ids: RefCell<HashSet<FetchId>>,
     reporting_completions: RefCell<Vec<FetchCompletion>>,
     page_completions: RefCell<Vec<FetchCompletion>>,
+    rejected_page_completions: RefCell<Vec<FetchCompletion>>,
 }
 
 impl ReportingAwareNetwork {
@@ -174,6 +175,7 @@ impl ReportingAwareNetwork {
             active_inner_ids: RefCell::new(HashSet::new()),
             reporting_completions: RefCell::new(Vec::new()),
             page_completions: RefCell::new(Vec::new()),
+            rejected_page_completions: RefCell::new(Vec::new()),
         }
     }
 
@@ -354,17 +356,27 @@ impl ReportingAwareNetwork {
 
     fn push_page_completion(&self, completion: FetchCompletion) {
         let mut pages = self.page_completions.borrow_mut();
-        while pages.len() >= MAX_BUFFERED_PAGE_COMPLETIONS {
-            pages.remove(0);
+        debug_assert!(pages.len() < MAX_BUFFERED_PAGE_COMPLETIONS);
+        if pages.len() < MAX_BUFFERED_PAGE_COMPLETIONS {
+            pages.push(completion);
         }
-        pages.push(completion);
+    }
+
+    fn live_page_inner_count(&self) -> usize {
+        self.active_inner_ids
+            .borrow()
+            .iter()
+            .filter(|id| !is_reporting_fetch_id(**id))
+            .count()
     }
 
     fn poll_inner(&self) {
         for mut completion in self.inner.poll() {
-            self.active_inner_ids.borrow_mut().remove(&completion.id);
+            let was_active = self.active_inner_ids.borrow_mut().remove(&completion.id);
             if !is_reporting_fetch_id(completion.id) {
-                self.push_page_completion(completion);
+                if was_active {
+                    self.push_page_completion(completion);
+                }
                 continue;
             }
 
@@ -548,6 +560,26 @@ impl ReportingAwareNetwork {
 impl NetworkBackend for ReportingAwareNetwork {
     fn start(&self, id: FetchId, request: FetchRequest) {
         if !is_reporting_fetch_id(id) {
+            let reserved = self.live_page_inner_count() + self.page_completions.borrow().len();
+            if reserved >= MAX_BUFFERED_PAGE_COMPLETIONS {
+                if let Some(registry) = self.cookie_policy_registry.as_ref() {
+                    registry.remove(id);
+                }
+                if let Some(registry) = self.cors_redirect_policy_registry.as_ref() {
+                    registry.remove(id);
+                }
+                if let Some(registry) = self.redirect_policy_registry.as_ref() {
+                    registry.remove(id);
+                }
+                let mut rejected = self.rejected_page_completions.borrow_mut();
+                if rejected.len() < MAX_IN_FLIGHT_FETCHES {
+                    rejected.push(FetchCompletion {
+                        id,
+                        result: Err(FetchError::TooManyRequests),
+                    });
+                }
+                return;
+            }
             self.start_inner(id, request);
             return;
         }
@@ -557,7 +589,9 @@ impl NetworkBackend for ReportingAwareNetwork {
 
     fn poll(&self) -> Vec<FetchCompletion> {
         self.poll_inner();
-        std::mem::take(&mut *self.page_completions.borrow_mut())
+        let mut completions = std::mem::take(&mut *self.page_completions.borrow_mut());
+        completions.extend(std::mem::take(&mut *self.rejected_page_completions.borrow_mut()));
+        completions
     }
 
     fn cancel(&self, id: FetchId) {
@@ -568,6 +602,9 @@ impl NetworkBackend for ReportingAwareNetwork {
             .borrow_mut()
             .retain(|completion| completion.id != id);
         self.page_completions
+            .borrow_mut()
+            .retain(|completion| completion.id != id);
+        self.rejected_page_completions
             .borrow_mut()
             .retain(|completion| completion.id != id);
         if let Some(registry) = self.cookie_policy_registry.as_ref() {
@@ -589,11 +626,13 @@ impl NetworkBackend for ReportingAwareNetwork {
             || !self.pending_preflights.borrow().is_empty()
             || !self.reporting_completions.borrow().is_empty()
             || !self.page_completions.borrow().is_empty()
+            || !self.rejected_page_completions.borrow().is_empty()
     }
 
     fn wait(&self, timeout: Duration) -> bool {
         if !self.reporting_completions.borrow().is_empty()
             || !self.page_completions.borrow().is_empty()
+            || !self.rejected_page_completions.borrow().is_empty()
         {
             return true;
         }
@@ -832,6 +871,7 @@ impl Browser {
                 Some(url),
             )
         };
+        document.runtime.fetches.clamp_limit(MAX_IN_FLIGHT_FETCHES);
         if let Some(counter) = page_fetch_id_counter_for_jar(&cookie_jar) {
             document.runtime.fetches.bind_id_counter(counter);
         }
@@ -1481,6 +1521,7 @@ impl Browser {
         // Reassert the invariant here as well for any future replacement path
         // that hands Browser an already-built Document.
         document.runtime.cookie_jar = self.cookie_jar.clone();
+        document.runtime.fetches.clamp_limit(MAX_IN_FLIGHT_FETCHES);
         if let Some(counter) = page_fetch_id_counter_for_jar(&self.cookie_jar) {
             document.runtime.fetches.bind_id_counter(counter);
         }
