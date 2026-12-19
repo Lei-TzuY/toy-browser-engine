@@ -43,12 +43,16 @@ class WindowsToy:
                     "screenshot_includes_chrome": True, "screenshot_region": "owned client",
                     "navigation_method": "actual Win32 keyboard and pointer input"}
 
-    def __init__(self, binary, url, output):
+    def __init__(self, binary, url, output, sandboxed=False):
         if sys.platform != "win32":
             raise RuntimeError("Native Windows only; WSL does not qualify")
         self.binary, self.output = Path(binary).resolve(), Path(output).resolve()
         self.output.mkdir(parents=True, exist_ok=True)
-        self.capabilities = {**self.capabilities, "os_version": str(sys.getwindowsversion())}
+        self.capabilities = {
+            **self.capabilities,
+            "os_version": str(sys.getwindowsversion()),
+            "sandboxed_renderer": bool(sandboxed),
+        }
         self.actions, self.held = [], set()
         self.user, self.gdi = c.WinDLL("user32", use_last_error=True), c.WinDLL("gdi32", use_last_error=True)
         u = self.user
@@ -96,8 +100,11 @@ class WindowsToy:
         self.Mouse, self.Keyboard, self.Input = Mouse, Keyboard, Input
         u.SendInput.argtypes, u.SendInput.restype = [w.UINT, c.POINTER(Input), c.c_int], w.UINT
         self.log = (self.output / "browser.log").open("wb")
-        self.proc = subprocess.Popen([str(self.binary), "--window", "--quiet", "--size", "800x600", str(url)],
-                                     cwd=self.output, stdout=self.log, stderr=subprocess.STDOUT)
+        command = [str(self.binary)]
+        if sandboxed:
+            command.append("--sandboxed-renderer")
+        command.extend(["--window", "--quiet", "--size", "800x600", str(url)])
+        self.proc = subprocess.Popen(command, cwd=self.output, stdout=self.log, stderr=subprocess.STDOUT)
         self.hwnd, self.original_layout, self.original_dpi_context = None, None, None
         try:
             self.hwnd = wait(self._find_window, "owned browser window")
@@ -265,14 +272,32 @@ class WindowsToy:
         if (actual.x, actual.y) != (point.x, point.y):
             raise RuntimeError("Desktop pointer moved before owned-window injection")
 
-    def click(self, x, y):
+    def move(self, x, y):
         self._pointer(x, y + self.page_origin[1])
-        for flags in (2, 4):
-            item = self.Input()
-            item.kind = 0
-            item.event.mouse = self.Mouse(0, 0, 0, flags, 0, 0)
-            self._input(item)
-            time.sleep(0.12)
+        self.record("pointer_move", page=[x, y])
+        time.sleep(0.12)
+
+    def mouse_down(self, x, y):
+        self._pointer(x, y + self.page_origin[1])
+        item = self.Input()
+        item.kind = 0
+        item.event.mouse = self.Mouse(0, 0, 0, 2, 0, 0)
+        self._input(item)
+        self.record("mouse_down", page=[x, y])
+        time.sleep(0.12)
+
+    def mouse_up(self, x, y):
+        self._pointer(x, y + self.page_origin[1])
+        item = self.Input()
+        item.kind = 0
+        item.event.mouse = self.Mouse(0, 0, 0, 4, 0, 0)
+        self._input(item)
+        self.record("mouse_up", page=[x, y])
+        time.sleep(0.12)
+
+    def click(self, x, y):
+        self.mouse_down(x, y)
+        self.mouse_up(x, y)
         self.record("click", page=[x, y])
 
     def scroll(self, notches):

@@ -7,32 +7,84 @@
 //! `RemoveEndpoint` disposition and then forget to apply it before resolving the
 //! next report.
 
+use std::fmt;
+use std::rc::Rc;
+
+use crate::eventloop::Clock;
 use crate::integrity_policy_reporting::IntegrityViolationReport;
 use crate::net::{FetchCompletion, FetchError, FetchId, NetworkBackend};
 use crate::reporting_delivery::{batch_resolved_integrity_reports, ReportingDeliveryBatch};
 use crate::reporting_endpoint_state::ReportingEndpointState;
-use crate::reporting_endpoints::ReportingEndpoints;
+use crate::reporting_endpoints::{canonicalize_reporting_url, ReportingEndpoints};
 use crate::reporting_retry::ReportingRetryPolicy;
 use crate::reporting_runtime::{ReportingDeliveryRuntime, ReportingRuntimeCompletion};
 use crate::reporting_scheduler::ReportingDeliveryOutcome;
+
+/// Bound the pre-dispatch report queue so a hostile page cannot grow it
+/// without limit by triggering policy violations faster than transport drains.
+pub const MAX_PENDING_POLICY_REPORTS: usize = 256;
+
+#[derive(Debug, Clone)]
+struct PendingPolicyReport {
+    report: IntegrityViolationReport,
+    enqueued_at_ms: Option<u64>,
+}
 
 /// End-to-end Reporting API state for one committed endpoint mapping.
 ///
 /// The coordinator keeps endpoint-removal state synchronized with terminal
 /// delivery outcomes while leaving the browser event loop in charge of when
 /// network completions are polled and when ready retries are dispatched.
-#[derive(Debug)]
 pub struct ReportingCoordinator {
     endpoints: ReportingEndpointState,
     runtime: ReportingDeliveryRuntime,
+    pending_reports: Vec<PendingPolicyReport>,
+    clock: Option<Rc<dyn Clock>>,
+    dropped_exhausted_reports: usize,
+}
+
+impl fmt::Debug for ReportingCoordinator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReportingCoordinator")
+            .field("endpoints", &self.endpoints)
+            .field("runtime", &self.runtime)
+            .field("pending_reports", &self.pending_reports)
+            .field("has_clock", &self.clock.is_some())
+            .field("dropped_exhausted_reports", &self.dropped_exhausted_reports)
+            .finish()
+    }
 }
 
 impl ReportingCoordinator {
     pub fn new(endpoints: ReportingEndpoints, retry_policy: ReportingRetryPolicy) -> Self {
+        Self::with_id_base(
+            endpoints,
+            retry_policy,
+            crate::reporting_scheduler::REPORTING_FETCH_ID_BASE,
+        )
+    }
+
+    /// Create a coordinator with a caller-reserved Reporting API id namespace.
+    ///
+    /// A Browser session allocates one namespace per committed document so
+    /// previous-document deliveries and retries can safely outlive navigation.
+    pub fn with_id_base(
+        endpoints: ReportingEndpoints,
+        retry_policy: ReportingRetryPolicy,
+        id_base: FetchId,
+    ) -> Self {
         Self {
             endpoints: ReportingEndpointState::new(endpoints),
-            runtime: ReportingDeliveryRuntime::new(retry_policy),
+            runtime: ReportingDeliveryRuntime::with_id_base(retry_policy, id_base),
+            pending_reports: Vec::new(),
+            clock: None,
+            dropped_exhausted_reports: 0,
         }
+    }
+
+    pub fn with_clock(mut self, clock: Rc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
     }
 
     pub fn with_in_flight_limit(mut self, limit: usize) -> Self {
@@ -57,7 +109,7 @@ impl ReportingCoordinator {
     /// Returns `true` when the mapping was replaced and `false` while delivery
     /// work from the current mapping is still live.
     pub fn replace_endpoints(&mut self, endpoints: ReportingEndpoints) -> bool {
-        if !self.runtime.is_idle() {
+        if !self.is_idle() {
             return false;
         }
         self.endpoints = ReportingEndpointState::new(endpoints);
@@ -73,6 +125,135 @@ impl ReportingCoordinator {
     ) -> Vec<ReportingDeliveryBatch> {
         let resolved = self.endpoints.resolve(reports);
         batch_resolved_integrity_reports(&resolved)
+    }
+
+    /// Append policy reports to the current document's pending batch.
+    ///
+    /// Resolution and dispatch are deferred until the Browser pumps reporting,
+    /// allowing COEP and Integrity-Policy decisions from the same task to be
+    /// coalesced by their concrete Reporting-Endpoints URL.
+    pub fn enqueue_reports(
+        &mut self,
+        reports: impl IntoIterator<Item = IntegrityViolationReport>,
+    ) -> usize {
+        let enqueued_at_ms = self
+            .clock
+            .as_ref()
+            .map(|clock| clock.now_ms().max(0.0) as u64);
+        self.enqueue_reports_with_timestamp(reports, enqueued_at_ms)
+    }
+
+    /// Append policy reports with an explicit enqueue timestamp in milliseconds
+    /// for initial Reporting API `age` calculation.
+    pub fn enqueue_reports_at(
+        &mut self,
+        reports: impl IntoIterator<Item = IntegrityViolationReport>,
+        enqueued_at_ms: u64,
+    ) -> usize {
+        self.enqueue_reports_with_timestamp(reports, Some(enqueued_at_ms))
+    }
+
+    fn enqueue_reports_with_timestamp(
+        &mut self,
+        reports: impl IntoIterator<Item = IntegrityViolationReport>,
+        enqueued_at_ms: Option<u64>,
+    ) -> usize {
+        let mut accepted = 0;
+        for report in reports {
+            if self.pending_reports.len() >= MAX_PENDING_POLICY_REPORTS {
+                break;
+            }
+            self.pending_reports.push(PendingPolicyReport {
+                report,
+                enqueued_at_ms,
+            });
+            accepted += 1;
+        }
+        accepted
+    }
+
+    pub fn has_pending_reports(&self) -> bool {
+        !self.pending_reports.is_empty()
+    }
+
+    /// Resolve and queue all pending reports using `now_ms` to compute each
+    /// batch's initial Reporting API `age` from when its reports were queued.
+    pub fn flush_pending_reports_at(&mut self, now_ms: u64, user_agent: &str) -> usize {
+        self.flush_pending_reports_impl(Some(now_ms), 0, user_agent)
+    }
+
+    /// Resolve and queue all pending reports. Reports rejected by a temporary
+    /// scheduler-capacity limit are retained for the next Browser pump.
+    pub fn flush_pending_reports(&mut self, age_ms: u64, user_agent: &str) -> usize {
+        let clock_now = self
+            .clock
+            .as_ref()
+            .map(|clock| clock.now_ms().max(0.0) as u64);
+        self.flush_pending_reports_impl(clock_now, age_ms, user_agent)
+    }
+
+    fn flush_pending_reports_impl(
+        &mut self,
+        now_ms: Option<u64>,
+        fallback_age_ms: u64,
+        user_agent: &str,
+    ) -> usize {
+        let pending = std::mem::take(&mut self.pending_reports);
+        if pending.is_empty() {
+            return 0;
+        }
+
+        let mut grouped: Vec<(ReportingDeliveryBatch, Vec<PendingPolicyReport>)> = Vec::new();
+        for item in pending {
+            let resolved = self.endpoints.resolve(std::slice::from_ref(&item.report));
+            for entry in resolved {
+                let canonical_url = canonicalize_reporting_url(&entry.endpoint_url);
+                if let Some((batch, items)) = grouped
+                    .iter_mut()
+                    .find(|(batch, _)| batch.endpoint_url == canonical_url)
+                {
+                    batch.reports.push(entry);
+                    items.push(item.clone());
+                } else {
+                    grouped.push((
+                        ReportingDeliveryBatch {
+                            endpoint_url: canonical_url,
+                            reports: vec![entry],
+                        },
+                        vec![item.clone()],
+                    ));
+                }
+            }
+        }
+
+        let mut queued = 0;
+        let mut retry_later = Vec::new();
+        for (batch, original_items) in grouped {
+            let earliest_enqueued = original_items
+                .iter()
+                .filter_map(|item| item.enqueued_at_ms)
+                .min();
+            let batch_age_ms = match (now_ms, earliest_enqueued) {
+                (Some(now), Some(enqueued)) => now.saturating_sub(enqueued).max(fallback_age_ms),
+                _ => fallback_age_ms,
+            };
+            match self.queue_initial_batch(batch, batch_age_ms, user_agent) {
+                Ok(_) => queued += 1,
+                Err(FetchError::TooManyRequests)
+                    if self.in_flight_len() > 0 && !self.runtime.is_namespace_exhausted() =>
+                {
+                    retry_later.extend(original_items);
+                }
+                Err(FetchError::TooManyRequests) if self.runtime.is_namespace_exhausted() => {
+                    self.dropped_exhausted_reports = self
+                        .dropped_exhausted_reports
+                        .saturating_add(original_items.len());
+                }
+                Err(_) => {}
+            }
+        }
+        self.pending_reports.extend(retry_later);
+        queued
     }
 
     /// Queue one already-resolved delivery batch as attempt 1.
@@ -111,8 +292,7 @@ impl ReportingCoordinator {
         age_ms: u64,
         user_agent: &str,
     ) -> Vec<(FetchId, u32)> {
-        self.runtime
-            .queue_ready_retries(now_ms, age_ms, user_agent)
+        self.runtime.queue_ready_retries(now_ms, age_ms, user_agent)
     }
 
     pub fn dispatch(&mut self, network: &dyn NetworkBackend) -> usize {
@@ -127,8 +307,29 @@ impl ReportingCoordinator {
         self.runtime.retry_len()
     }
 
+    pub fn next_retry_at_ms(&self) -> Option<u64> {
+        self.runtime.next_retry_at_ms()
+    }
+
     pub fn is_idle(&self) -> bool {
-        self.runtime.is_idle()
+        self.pending_reports.is_empty() && self.runtime.is_idle()
+    }
+
+    pub fn is_namespace_exhausted(&self) -> bool {
+        self.runtime.is_namespace_exhausted()
+    }
+
+    pub fn dropped_namespace_exhausted_report_count(&self) -> usize {
+        self.dropped_exhausted_reports
+            .saturating_add(self.runtime.dropped_namespace_exhausted_report_count())
+    }
+
+    /// Discard all pending, in-flight, and delayed-retry reports for a document
+    /// that is evicted by the Browser's session-wide retention limit.
+    pub fn discard_all(&mut self, network: &dyn NetworkBackend) -> usize {
+        let pending_reports = self.pending_reports.len();
+        self.pending_reports.clear();
+        pending_reports.saturating_add(self.runtime.discard_all(network))
     }
 
     /// Route completions through the delivery runtime and immediately apply any
@@ -162,12 +363,17 @@ impl ReportingCoordinator {
     }
 
     fn batch_belongs_to_current_mapping(&self, batch: &ReportingDeliveryBatch) -> bool {
+        let canonical_batch_url = canonicalize_reporting_url(&batch.endpoint_url);
         !batch.reports.is_empty()
             && batch.reports.iter().all(|resolved| {
-                resolved.endpoint_url == batch.endpoint_url
+                canonicalize_reporting_url(&resolved.endpoint_url) == canonical_batch_url
                     && resolved.report.endpoint == resolved.endpoint_name
-                    && self.endpoints.endpoints().get(&resolved.endpoint_name)
-                        == Some(&batch.endpoint_url)
+                    && self
+                        .endpoints
+                        .endpoints()
+                        .get(&resolved.endpoint_name)
+                        .map(canonicalize_reporting_url)
+                        == Some(canonical_batch_url.clone())
             })
     }
 
@@ -186,7 +392,8 @@ impl ReportingCoordinator {
         for endpoint_url in completed.iter().filter_map(|completion| {
             let endpoint_url = match &completion.outcome {
                 ReportingDeliveryOutcome::Delivered { batch, .. }
-                | ReportingDeliveryOutcome::Retryable { batch, .. } => &batch.endpoint_url,
+                | ReportingDeliveryOutcome::Retryable { batch, .. }
+                | ReportingDeliveryOutcome::PermanentFailure { batch, .. } => &batch.endpoint_url,
             };
             self.endpoints
                 .is_removed(endpoint_url)

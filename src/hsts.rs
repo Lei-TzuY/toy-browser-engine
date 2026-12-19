@@ -3,8 +3,11 @@
 // ============================================================
 
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
+use std::rc::Rc;
 
+use crate::eventloop::Clock;
 use crate::net::Url;
 
 /// Parsed `Strict-Transport-Security` policy from one valid response header.
@@ -196,14 +199,58 @@ struct HstsEntry {
 /// Persistence and preload lists are intentionally separate concerns. This
 /// cache models policies learned from secure HTTP responses and applies them
 /// before a later HTTP load is dispatched.
-#[derive(Debug, Clone, Default)]
+///
+/// **Time-domain contract:** A browser session binds `HstsCache` to its
+/// monotonic session [`Clock`] via [`HstsCache::with_clock`] or
+/// [`HstsCache::bind_clock`], matching [`crate::cookie::CookieJar`]. Once bound,
+/// all expiry checks and insertions evaluate against that single session clock
+/// (ignoring per-caller fallback timestamps such as `SystemTime::now()`), so
+/// Browser and Broker always agree on expiry and wall-clock jumps cannot
+/// extend or premature-expire session policies. Future persistent storage
+/// must convert persisted wall-clock deadlines into monotonic deadlines on load.
+#[derive(Clone, Default)]
 pub struct HstsCache {
     entries: HashMap<String, HstsEntry>,
+    clock: Option<Rc<dyn Clock>>,
+}
+
+impl fmt::Debug for HstsCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HstsCache")
+            .field("entries", &self.entries)
+            .field("clock_bound", &self.clock.is_some())
+            .finish()
+    }
 }
 
 impl HstsCache {
     pub fn new() -> HstsCache {
         HstsCache::default()
+    }
+
+    /// Create an HSTS cache whose expiry time follows one shared session clock.
+    pub fn with_clock(clock: Rc<dyn Clock>) -> HstsCache {
+        HstsCache {
+            entries: HashMap::new(),
+            clock: Some(clock),
+        }
+    }
+
+    /// Attach or replace the shared session clock without changing cached entries.
+    pub fn bind_clock(&mut self, clock: Rc<dyn Clock>) {
+        self.clock = Some(clock);
+    }
+
+    pub fn has_bound_clock(&self) -> bool {
+        self.clock.is_some()
+    }
+
+    /// Resolve a caller-provided timestamp into the cache's session clock domain.
+    pub fn effective_now_ms(&self, fallback_ms: u64) -> u64 {
+        self.clock
+            .as_ref()
+            .map(|clock| clock.now_ms().max(0.0) as u64)
+            .unwrap_or(fallback_ms)
     }
 
     pub fn len(&self) -> usize {
@@ -219,6 +266,7 @@ impl HstsCache {
     /// RFC 6797 requires insecure responses and IP-literal hosts to be ignored.
     /// A valid zero max-age removes only the congruent host's cached policy.
     pub fn observe_response(&mut self, response_url: &Url, header: &str, now_ms: u64) -> bool {
+        let now_ms = self.effective_now_ms(now_ms);
         if response_url.scheme() != "https" {
             return false;
         }
@@ -248,6 +296,7 @@ impl HstsCache {
 
     /// Remove expired learned state.
     pub fn purge_expired(&mut self, now_ms: u64) {
+        let now_ms = self.effective_now_ms(now_ms);
         self.entries.retain(|_, entry| entry.expires_at_ms > now_ms);
     }
 
@@ -256,6 +305,7 @@ impl HstsCache {
     /// Exact matches apply regardless of `includeSubDomains`; superdomain
     /// matches apply only when that superdomain asserted the directive.
     pub fn is_known_host(&self, host: &str, now_ms: u64) -> bool {
+        let now_ms = self.effective_now_ms(now_ms);
         let Some(host) = canonical_dns_host(host) else {
             return false;
         };
@@ -282,11 +332,19 @@ impl HstsCache {
         false
     }
 
+    /// Purge expired entries against the effective clock and upgrade an HTTP URL.
+    pub fn upgrade_url_purging(&mut self, url: &Url, now_ms: u64) -> Url {
+        let now_ms = self.effective_now_ms(now_ms);
+        self.purge_expired(now_ms);
+        self.upgrade_url(url, now_ms)
+    }
+
     /// Upgrade an HTTP URL according to learned HSTS state.
     ///
     /// Explicit port 80 is rewritten to 443. Any other explicit port is
     /// preserved, and an absent port remains absent.
     pub fn upgrade_url(&self, url: &Url, now_ms: u64) -> Url {
+        let now_ms = self.effective_now_ms(now_ms);
         if url.scheme() != "http" || !self.is_known_host(url.host(), now_ms) {
             return url.clone();
         }
@@ -298,6 +356,73 @@ impl HstsCache {
         }
         upgraded
     }
+}
+
+/// Whether `host` is any IPv4 literal spelling recognized by WHATWG URL parsing.
+pub(crate) fn is_whatwg_ipv4_address(host: &str) -> bool {
+    whatwg_ipv4_address(host).is_some()
+}
+
+/// Parse the legacy IPv4 textual forms accepted by the WHATWG URL host parser.
+///
+/// The engine's shared URL parser intentionally preserves RFC-3986 host
+/// spelling, but web-platform hosts such as `127.1`, `2130706433`,
+/// `0x7f000001`, and octal components denote IPv4 addresses rather than DNS
+/// names. RFC 6797 forbids applying HSTS policy to IP address literals, so the
+/// cache rejects those semantic IPv4 literals centrally across all callers.
+fn whatwg_ipv4_address(host: &str) -> Option<Ipv4Addr> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if let Ok(address) = host.parse::<Ipv4Addr>() {
+        return Some(address);
+    }
+    if host.is_empty() {
+        return None;
+    }
+
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 || parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+
+    fn parse_number(part: &str) -> Option<u64> {
+        let (digits, radix) =
+            if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+                // After a radix prefix, WHATWG's IPv4 number parser treats an
+                // empty remainder as zero. The shared empty-digits case below
+                // handles both hexadecimal and octal spellings.
+                (hex, 16)
+            } else if part.len() >= 2 && part.starts_with('0') {
+                (&part[1..], 8)
+            } else {
+                (part, 10)
+            };
+        if digits.is_empty() {
+            return Some(0);
+        }
+        u64::from_str_radix(digits, radix).ok()
+    }
+
+    let mut numbers = Vec::with_capacity(parts.len());
+    for part in parts {
+        numbers.push(parse_number(part)?);
+    }
+    for number in &numbers[..numbers.len().saturating_sub(1)] {
+        if *number > 255 {
+            return None;
+        }
+    }
+
+    let last_limit = 1u64 << (8 * (5 - numbers.len()));
+    if *numbers.last()? >= last_limit {
+        return None;
+    }
+
+    let mut value = *numbers.last()?;
+    for (index, number) in numbers[..numbers.len() - 1].iter().enumerate() {
+        value += number << (8 * (3 - index));
+    }
+    let value = u32::try_from(value).ok()?;
+    Some(Ipv4Addr::from(value))
 }
 
 /// Canonicalize an ASCII DNS name for HSTS matching.
@@ -319,7 +444,7 @@ fn canonical_dns_host(host: &str) -> Option<String> {
     }
 
     let ip_candidate = host.trim_start_matches('[').trim_end_matches(']');
-    if ip_candidate.parse::<IpAddr>().is_ok() {
+    if ip_candidate.parse::<IpAddr>().is_ok() || is_whatwg_ipv4_address(host) {
         return None;
     }
 
@@ -580,5 +705,32 @@ mod tests {
                 include_subdomains: false,
             })
         );
+    }
+
+    #[test]
+    fn whatwg_ipv4_parser_recognizes_legacy_numeric_spellings() {
+        for host in [
+            "127.0.0.1",
+            "127.1",
+            "127.0.1",
+            "2130706433",
+            "0x7f000001",
+            "0177.0.0.1",
+            "127.1.",
+        ] {
+            assert_eq!(
+                whatwg_ipv4_address(host),
+                Some(Ipv4Addr::new(127, 0, 0, 1)),
+                "host {host:?}"
+            );
+        }
+        assert_eq!(
+            whatwg_ipv4_address("0x0a000001"),
+            Some(Ipv4Addr::new(10, 0, 0, 1))
+        );
+        assert_eq!(whatwg_ipv4_address("0x"), Some(Ipv4Addr::new(0, 0, 0, 0)));
+        assert_eq!(whatwg_ipv4_address("example.test"), None);
+        assert_eq!(whatwg_ipv4_address("1.2.3.4.5"), None);
+        assert_eq!(whatwg_ipv4_address("256.1.1.1"), None);
     }
 }

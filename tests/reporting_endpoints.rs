@@ -28,13 +28,36 @@ fn response_header_maps_named_reporting_endpoints() {
 }
 
 #[test]
+fn secure_reporting_endpoint_requires_a_nonempty_authority() {
+    let endpoints = ReportingEndpoints::parse(
+        r#"missing_authority="https:///report", opaque="https:report", valid="https://reports.test/report""#,
+    );
+
+    assert_eq!(endpoints.len(), 1);
+    assert!(endpoints.get("missing_authority").is_none());
+    assert!(endpoints.get("opaque").is_none());
+    assert!(endpoints.get("valid").is_some());
+}
+
+#[test]
+fn http_loopback_trust_requires_a_literal_loopback_ip() {
+    let endpoints = ReportingEndpoints::parse(
+        r#"v4="http://127.0.0.2/report", v6="http://[::1]/report", localhost="http://dev.localhost/report", spoofed="http://127.attacker.example/report", spoofed_suffix="http://127.0.0.1.attacker.example/report", public="http://192.0.2.1/report""#,
+    );
+
+    assert!(endpoints.get("v4").is_some());
+    assert!(endpoints.get("v6").is_some());
+    assert!(endpoints.get("localhost").is_some());
+    assert!(endpoints.get("spoofed").is_none());
+    assert!(endpoints.get("spoofed_suffix").is_none());
+    assert!(endpoints.get("public").is_none());
+}
+
+#[test]
 fn integrity_reports_resolve_only_declared_secure_endpoint_names() {
-    let enforced = IntegrityPolicy::parse(
-        "blocked-destinations=(script), endpoints=(primary missing)",
-    );
-    let report_only = IntegrityPolicy::parse(
-        "blocked-destinations=(script), endpoints=(observe)",
-    );
+    let enforced =
+        IntegrityPolicy::parse("blocked-destinations=(script), endpoints=(primary missing)");
+    let report_only = IntegrityPolicy::parse("blocked-destinations=(script), endpoints=(observe)");
     let decision = evaluate_integrity_policy(
         &enforced,
         &report_only,
@@ -91,9 +114,7 @@ fn invalid_dictionary_cannot_redirect_integrity_reports() {
     );
     assert!(endpoints.is_empty());
 
-    let policy = IntegrityPolicy::parse(
-        "blocked-destinations=(style), endpoints=(primary)",
-    );
+    let policy = IntegrityPolicy::parse("blocked-destinations=(style), endpoints=(primary)");
     let reports = build_integrity_violation_reports(
         &Url::parse("https://example.test/").unwrap(),
         &Url::parse("https://cdn.test/app.css").unwrap(),

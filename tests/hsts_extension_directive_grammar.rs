@@ -81,10 +81,14 @@ fn malformed_control_cannot_delete_policy_at_network_boundary() {
         .headers
         .append_raw("strict-transport-security", "max-age=0;\u{000b}preload");
     transport.respond("https://example.test/update", response);
-    network.start(1, FetchRequest::get(url("https://example.test/update")));
+    network
+        .start(1, FetchRequest::get(url("https://example.test/update")))
+        .expect("test request admitted");
     assert_eq!(network.poll().len(), 1);
     assert!(network.cache().borrow().is_known_host("example.test", 0));
-    network.start(2, FetchRequest::get(url("http://example.test/data")));
+    network
+        .start(2, FetchRequest::get(url("http://example.test/data")))
+        .expect("test request admitted");
     assert_eq!(
         transport.requests().last().unwrap().url.to_string(),
         "https://example.test/data",

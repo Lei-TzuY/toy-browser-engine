@@ -8,7 +8,9 @@
 //!   → `paint::paint`          → Pixel canvas (`paint::Canvas`) → PPM file
 
 pub mod animation;
+pub mod async_nav;
 pub mod audio;
+pub mod broker;
 #[path = "browser_cookie_session_final.rs"]
 pub mod browser;
 #[allow(dead_code)]
@@ -54,6 +56,7 @@ pub mod integrity_policy;
 pub mod integrity_policy_headers;
 pub mod integrity_policy_reporting;
 pub mod integrity_report_queue;
+pub mod ipc;
 pub mod layout;
 #[path = "navigation_network_with_credentials.rs"]
 pub mod navigation_network;
@@ -62,6 +65,7 @@ pub mod paint;
 pub mod redirect_policy;
 pub mod referrer_meta;
 pub mod referrer_policy;
+pub mod renderer_worker;
 pub mod reporting_coordinator;
 pub mod reporting_delivery;
 pub mod reporting_endpoint_state;
@@ -70,6 +74,7 @@ pub mod reporting_request;
 pub mod reporting_retry;
 pub mod reporting_runtime;
 pub mod reporting_scheduler;
+pub mod sandbox;
 pub mod script;
 pub mod select_state;
 pub mod session_network;
@@ -145,8 +150,8 @@ pub use integrity_policy_headers::{
     IntegrityPolicyContainer, INTEGRITY_POLICY_HEADER, INTEGRITY_POLICY_REPORT_ONLY_HEADER,
 };
 pub use integrity_policy_reporting::{
-    build_integrity_violation_reports, IntegrityViolationReport, IntegrityViolationReportBody,
-    INTEGRITY_VIOLATION_REPORT_TYPE,
+    build_coep_violation_reports, build_integrity_violation_reports, IntegrityViolationReport,
+    IntegrityViolationReportBody, COEP_VIOLATION_REPORT_TYPE, INTEGRITY_VIOLATION_REPORT_TYPE,
 };
 pub use integrity_report_queue::IntegrityReportQueue;
 pub use navigation_network::NavigationNetwork;
@@ -170,7 +175,7 @@ pub use reporting_request::{
 pub use reporting_retry::{
     ReportingRetryDecision, ReportingRetryEntry, ReportingRetryPolicy, ReportingRetryQueue,
     DEFAULT_REPORTING_MAX_ATTEMPTS, DEFAULT_REPORTING_RETRY_INITIAL_DELAY_MS,
-    DEFAULT_REPORTING_RETRY_MAX_DELAY_MS,
+    DEFAULT_REPORTING_RETRY_MAX_DELAY_MS, MAX_REPORTING_RETRY_REPORTS,
 };
 pub use reporting_runtime::{ReportingDeliveryRuntime, ReportingRuntimeCompletion};
 pub use reporting_scheduler::{

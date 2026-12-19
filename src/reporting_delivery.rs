@@ -1,13 +1,13 @@
-//! Reporting API delivery batching for resolved Integrity-Policy violations.
+//! Reporting API delivery batching for resolved browser policy violations.
 //!
 //! The policy/reporting layers intentionally stop short of doing network I/O.
-//! This module provides the next deterministic boundary: reports that have
+//! This module provides the next deterministic boundary: policy reports that have
 //! already been resolved through `Reporting-Endpoints` are grouped by concrete
 //! endpoint and serialized into Reporting API JSON arrays suitable for an HTTP
 //! POST body.
 
 use crate::net::Url;
-use crate::reporting_endpoints::ResolvedIntegrityViolationReport;
+use crate::reporting_endpoints::{canonicalize_reporting_url, ResolvedIntegrityViolationReport};
 
 pub const REPORTING_CONTENT_TYPE: &str = "application/reports+json";
 
@@ -47,14 +47,35 @@ impl ReportingDeliveryBatch {
             out.push_str(",\"user_agent\":");
             push_json_string(&mut out, user_agent);
             out.push_str(",\"body\":{");
-            out.push_str("\"documentURL\":");
-            push_json_string(&mut out, &report.body.document_url);
-            out.push_str(",\"blockedURL\":");
-            push_json_string(&mut out, &report.body.blocked_url);
-            out.push_str(",\"destination\":");
-            push_json_string(&mut out, &report.body.destination);
-            out.push_str(",\"reportOnly\":");
-            out.push_str(if report.body.report_only { "true" } else { "false" });
+            if report.report_type == "coep" {
+                out.push_str("\"blockedURL\":");
+                push_json_string(&mut out, &report.body.blocked_url);
+                out.push_str(",\"destination\":");
+                push_json_string(&mut out, &report.body.destination);
+                out.push_str(",\"disposition\":");
+                push_json_string(
+                    &mut out,
+                    if report.body.report_only {
+                        "reporting"
+                    } else {
+                        "enforce"
+                    },
+                );
+                out.push_str(",\"type\":\"corp\"");
+            } else {
+                out.push_str("\"documentURL\":");
+                push_json_string(&mut out, &report.body.document_url);
+                out.push_str(",\"blockedURL\":");
+                push_json_string(&mut out, &report.body.blocked_url);
+                out.push_str(",\"destination\":");
+                push_json_string(&mut out, &report.body.destination);
+                out.push_str(",\"reportOnly\":");
+                out.push_str(if report.body.report_only {
+                    "true"
+                } else {
+                    "false"
+                });
+            }
             out.push_str("}}");
         }
         out.push(']');
@@ -70,14 +91,15 @@ pub fn batch_resolved_integrity_reports(
     let mut batches: Vec<ReportingDeliveryBatch> = Vec::new();
 
     for report in reports {
+        let canonical_url = canonicalize_reporting_url(&report.endpoint_url);
         if let Some(batch) = batches
             .iter_mut()
-            .find(|batch| batch.endpoint_url == report.endpoint_url)
+            .find(|batch| batch.endpoint_url == canonical_url)
         {
             batch.reports.push(report.clone());
         } else {
             batches.push(ReportingDeliveryBatch {
-                endpoint_url: report.endpoint_url.clone(),
+                endpoint_url: canonical_url,
                 reports: vec![report.clone()],
             });
         }
@@ -110,9 +132,15 @@ fn push_json_string(out: &mut String, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::integrity_policy_reporting::{IntegrityViolationReport, IntegrityViolationReportBody};
+    use crate::integrity_policy_reporting::{
+        IntegrityViolationReport, IntegrityViolationReportBody,
+    };
 
-    fn resolved(endpoint: &str, blocked: &str, report_only: bool) -> ResolvedIntegrityViolationReport {
+    fn resolved(
+        endpoint: &str,
+        blocked: &str,
+        report_only: bool,
+    ) -> ResolvedIntegrityViolationReport {
         let endpoint_url = Url::parse(endpoint).unwrap();
         ResolvedIntegrityViolationReport {
             endpoint_name: "default".to_string(),
@@ -139,11 +167,23 @@ mod tests {
         ];
         let batches = batch_resolved_integrity_reports(&input);
         assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].endpoint_url.to_string(), "https://reports.test/a");
+        assert_eq!(
+            batches[0].endpoint_url.to_string(),
+            "https://reports.test/a"
+        );
         assert_eq!(batches[0].reports.len(), 2);
-        assert_eq!(batches[0].reports[0].report.body.blocked_url, "https://cdn.test/1.js");
-        assert_eq!(batches[0].reports[1].report.body.blocked_url, "https://cdn.test/3.js");
-        assert_eq!(batches[1].endpoint_url.to_string(), "https://reports.test/b");
+        assert_eq!(
+            batches[0].reports[0].report.body.blocked_url,
+            "https://cdn.test/1.js"
+        );
+        assert_eq!(
+            batches[0].reports[1].report.body.blocked_url,
+            "https://cdn.test/3.js"
+        );
+        assert_eq!(
+            batches[1].endpoint_url.to_string(),
+            "https://reports.test/b"
+        );
     }
 
     #[test]
@@ -159,9 +199,42 @@ mod tests {
         assert!(json.starts_with("[{\"age\":125,\"type\":\"integrity-violation\""));
         assert!(json.contains("\"url\":\"https://example.test/page\""));
         assert!(json.contains("\"user_agent\":\"toy-browser/1.0 \\\"test\\\"\""));
-        assert!(json.contains("\"blockedURL\":\"https://cdn.test/app.js?x=\\\"quoted\\\"&line=one\\ntwo\""));
+        assert!(json.contains(
+            "\"blockedURL\":\"https://cdn.test/app.js?x=\\\"quoted\\\"&line=one\\ntwo\""
+        ));
         assert!(json.contains("\"reportOnly\":true"));
         assert!(json.ends_with("]"));
+    }
+
+    #[test]
+    fn serializes_coep_reports_with_the_specified_body_shape() {
+        let endpoint_url = Url::parse("https://reports.test/coep").unwrap();
+        let batch = ReportingDeliveryBatch {
+            endpoint_url: endpoint_url.clone(),
+            reports: vec![ResolvedIntegrityViolationReport {
+                endpoint_name: "coep".into(),
+                endpoint_url,
+                report: IntegrityViolationReport {
+                    report_type: "coep",
+                    endpoint: "coep".into(),
+                    body: IntegrityViolationReportBody {
+                        document_url: "https://page.test/".into(),
+                        blocked_url: "https://cdn.test/app.js".into(),
+                        destination: "script".into(),
+                        report_only: true,
+                    },
+                },
+            }],
+        };
+
+        let json = batch.to_json(42, "toy-browser/1");
+        assert!(json.contains("\"type\":\"coep\""));
+        assert!(json.contains("\"blockedURL\":\"https://cdn.test/app.js\""));
+        assert!(json.contains("\"destination\":\"script\""));
+        assert!(json.contains("\"disposition\":\"reporting\""));
+        assert!(json.contains("\"type\":\"corp\""));
+        assert!(!json.contains("documentURL"));
+        assert!(!json.contains("reportOnly"));
     }
 
     #[test]

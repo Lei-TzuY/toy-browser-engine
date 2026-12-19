@@ -8,7 +8,8 @@
 use crate::integrity_policy_reporting::IntegrityViolationReport;
 use crate::net::Url;
 use crate::reporting_endpoints::{
-    resolve_integrity_violation_reports, ReportingEndpoints, ResolvedIntegrityViolationReport,
+    canonicalize_reporting_url, resolve_integrity_violation_reports, ReportingEndpoints,
+    ResolvedIntegrityViolationReport,
 };
 use crate::reporting_scheduler::{ReportingDeliveryDisposition, ReportingDeliveryOutcome};
 
@@ -35,7 +36,8 @@ impl ReportingEndpointState {
     }
 
     pub fn is_removed(&self, url: &Url) -> bool {
-        self.removed_urls.iter().any(|removed| removed == url)
+        let canonical = canonicalize_reporting_url(url);
+        self.removed_urls.contains(&canonical)
     }
 
     /// Apply terminal delivery outcomes to endpoint state.
@@ -56,8 +58,9 @@ impl ReportingEndpointState {
                 continue;
             };
 
-            if !self.is_removed(&batch.endpoint_url) {
-                self.removed_urls.push(batch.endpoint_url.clone());
+            let canonical = canonicalize_reporting_url(&batch.endpoint_url);
+            if !self.is_removed(&canonical) {
+                self.removed_urls.push(canonical);
                 removed += 1;
             }
         }
@@ -134,9 +137,7 @@ mod tests {
 
     #[test]
     fn ordinary_delivery_does_not_remove_endpoint() {
-        let endpoints = ReportingEndpoints::parse(
-            r#"default="https://reports.test/collect""#,
-        );
+        let endpoints = ReportingEndpoints::parse(r#"default="https://reports.test/collect""#);
         let mut state = ReportingEndpointState::new(endpoints);
         let reports = vec![report("default", "https://cdn.test/a.js")];
         let resolved = state.resolve(&reports);

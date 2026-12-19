@@ -69,7 +69,7 @@ fn formnovalidate_bypasses_required_but_normal_submitter_does_not() {
 }
 
 #[test]
-fn enter_uses_the_first_enabled_submitter() {
+fn enter_does_not_skip_a_disabled_default_submitter() {
     let mut loader = browser_engine::MemoryLoader::new();
     loader.insert(
         "demo:///editor.html",
@@ -91,11 +91,11 @@ fn enter_uses_the_first_enabled_submitter() {
     browser.document_mut().focus_path(&field);
 
     let outcome = browser.press_key(&KeyEvent::new(Key::Enter));
-    assert!(matches!(outcome, ClickOutcome::Navigated(_)), "{outcome:?}");
-    assert_eq!(
-        browser.url().to_string(),
-        "demo:///preview?q=hello&intent=preview"
+    assert!(
+        !matches!(outcome, ClickOutcome::Navigated(_)),
+        "a disabled default submit button must suppress implicit submission: {outcome:?}"
     );
+    assert_eq!(browser.url().to_string(), "demo:///editor.html");
 }
 
 #[test]

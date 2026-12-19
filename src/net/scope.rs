@@ -36,7 +36,9 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use super::fetch::Origin;
-use super::{FetchRequest, FetchResponse, LoadError, Resource, ResourceLoader, Url};
+use super::{
+    FetchRequest, FetchResponse, LoadError, Resource, ResourceLoader, SubresourceRequest, Url,
+};
 
 /// Conservative active/passive mixed-content boundary. The committed page URL,
 /// never <base href> or a Referrer header, owns the security context.
@@ -51,7 +53,6 @@ pub fn is_mixed_content_origin(document: &Origin, target: &Url) -> bool {
     matches!(document, Origin::Tuple { scheme, .. } if scheme == "https")
         && target.scheme() == "http"
 }
-
 
 /// The page a subresource is loaded for.
 #[derive(Debug, Clone, PartialEq)]
@@ -96,12 +97,19 @@ impl Requester {
 
     /// May this page load `target` as a subresource?
     ///
-    /// Only `file:` targets are restricted. This is the check on the URL's
-    /// spelling; [`SubresourceLoader`] checks the opened file as well.
+    /// Restricts `file:` targets to the page's local root, and restricts
+    /// browser-internal `demo:` resources strictly to `demo:` documents.
     pub fn authorize(&self, target: &Url) -> Result<(), LoadError> {
         if is_mixed_content(&self.document, target) {
             return Err(LoadError::Blocked(format!(
-                "mixed content: HTTPS document {} cannot load insecure {}", self.document, target
+                "mixed content: HTTPS document {} cannot load insecure {}",
+                self.document, target
+            )));
+        }
+        if target.scheme() == "demo" && self.document.scheme() != "demo" {
+            return Err(LoadError::Blocked(format!(
+                "a {} page may not load internal demo resource {target}",
+                self.document.scheme()
             )));
         }
         if target.scheme() != "file" {
@@ -138,10 +146,21 @@ impl<'a> SubresourceLoader<'a> {
 
 impl ResourceLoader for SubresourceLoader<'_> {
     fn load(&self, url: &Url) -> Result<Resource, LoadError> {
-        self.requester.authorize(url)?;
+        self.load_subresource(&SubresourceRequest::new(
+            url.clone(),
+            "empty",
+            "no-cors",
+            None,
+        ))
+    }
+
+    fn load_subresource(&self, request: &SubresourceRequest) -> Result<Resource, LoadError> {
+        self.requester.authorize(&request.url)?;
         match self.requester.local_root() {
-            Some(root) if url.scheme() == "file" => self.loader.load_within(url, root),
-            _ => self.loader.load(url),
+            Some(root) if request.url.scheme() == "file" => {
+                self.loader.load_subresource_within(request, root)
+            }
+            _ => self.loader.load_subresource(request),
         }
     }
 
@@ -380,16 +399,35 @@ mod tests {
     }
 
     #[test]
-    fn a_page_that_is_not_local_never_reads_the_disk_but_loads_anything_else() {
-        for document in ["http://a.test/x.html", "demo:///index.html"] {
+    fn a_page_that_is_not_local_never_reads_the_disk_and_blocks_cross_scheme_demo() {
+        let demo_requester =
+            Requester::new(&url("demo:///index.html"), Some(&url("demo:///index.html")));
+        assert_eq!(demo_requester.local_root(), None);
+        assert!(matches!(
+            demo_requester.authorize(&url("file:///etc/hosts")),
+            Err(LoadError::Blocked(_))
+        ));
+        assert!(demo_requester
+            .authorize(&url("http://cdn.test/a.js"))
+            .is_ok());
+        assert!(demo_requester.authorize(&url("demo:///a.css")).is_ok());
+
+        for document in ["http://a.test/x.html", "https://a.test/x.html"] {
             let requester = Requester::new(&url(document), Some(&url(document)));
             assert_eq!(requester.local_root(), None);
             assert!(matches!(
                 requester.authorize(&url("file:///etc/hosts")),
                 Err(LoadError::Blocked(_))
             ));
-            assert!(requester.authorize(&url("http://cdn.test/a.js")).is_ok());
-            assert!(requester.authorize(&url("demo:///a.css")).is_ok());
+            assert!(matches!(
+                requester.authorize(&url("demo:///a.css")),
+                Err(LoadError::Blocked(_))
+            ));
+            if document.starts_with("http:") {
+                assert!(requester.authorize(&url("http://cdn.test/a.js")).is_ok());
+            } else {
+                assert!(requester.authorize(&url("https://cdn.test/a.js")).is_ok());
+            }
         }
     }
 

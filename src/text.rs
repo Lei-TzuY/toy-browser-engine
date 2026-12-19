@@ -42,7 +42,13 @@ impl FontSet {
         // Prefer a fallback whose glyph has non-empty raster metrics so an
         // outline-less cmap entry cannot shadow a covering fallback font.
         let mut empty_match: Option<&Font> = None;
-        for candidate in &self.fallbacks {
+        // Load the most likely script-specific fallback first. On Windows the
+        // symbol and emoji fonts are comparatively expensive; loading both
+        // before the Traditional Chinese font can push a confined worker over
+        // its per-process memory cap during the first CJK/IME composition.
+        let mut candidates: Vec<&LazyFont> = self.fallbacks.iter().collect();
+        candidates.sort_by_key(|candidate| fallback_priority(&candidate.path, character));
+        for candidate in candidates {
             if let Some(font) = candidate.get() {
                 if font.lookup_glyph_index(character) != 0 {
                     if character.is_whitespace() || has_visible_glyph(font, character) {
@@ -100,6 +106,12 @@ pub fn rasterize(character: char, font_size: f32) -> Option<(Metrics, Vec<u8>)> 
     fonts().rasterize(character, font_size)
 }
 
+/// Preload the primary system font into memory before OS syscall lockdown
+/// (e.g. Linux `seccomp-bpf`) restricts further `openat` calls.
+pub fn preload_primary_font() {
+    let _ = fonts();
+}
+
 fn fonts() -> &'static FontSet {
     FONTS.get_or_init(|| FontSet {
         primary: font_candidates().iter().find_map(|path| load_font(path)),
@@ -111,6 +123,63 @@ fn fonts() -> &'static FontSet {
             })
             .collect(),
     })
+}
+
+fn fallback_priority(path: &Path, character: char) -> u8 {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    if is_cjk_character(character) {
+        return match name.as_str() {
+            "msjh.ttc" | "notosanscjk-regular.ttc" | "pingfang.ttc" => 0,
+            "msyh.ttc" | "wqy-microhei.ttc" | "applesdgothicneo.ttc" => 1,
+            "mingliu.ttc" | "hiragino sans gb.ttc" => 2,
+            "mingliub.ttc" | "yugothr.ttc" => 3,
+            "simsunb.ttf" | "malgun.ttf" => 4,
+            "seguisym.ttf" => 8,
+            "seguiemj.ttf" => 9,
+            _ => 10,
+        };
+    }
+
+    let code = character as u32;
+    if (0x1F000..=0x1FAFF).contains(&code) || (0x2600..=0x27BF).contains(&code) {
+        return match name.as_str() {
+            "seguiemj.ttf" => 0,
+            "seguisym.ttf" => 1,
+            _ => 10,
+        };
+    }
+
+    if (0x2000..=0x2BFF).contains(&code) {
+        return match name.as_str() {
+            "seguisym.ttf" | "notosanssymbols2-regular.ttf" => 0,
+            "seguiemj.ttf" => 1,
+            _ => 10,
+        };
+    }
+
+    10
+}
+
+fn is_cjk_character(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x2E80..=0x2EFF
+            | 0x2F00..=0x2FDF
+            | 0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3100..=0x312F
+            | 0x31A0..=0x31BF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xAC00..=0xD7AF
+            | 0x20000..=0x3134F
+    )
 }
 
 fn has_visible_glyph(font: &Font, character: char) -> bool {
@@ -266,11 +335,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn script_specific_fallback_priority_avoids_unneeded_font_loads() {
+        let cjk = '中';
+        let emoji = '😀';
+        assert!(
+            fallback_priority(Path::new("msjh.ttc"), cjk)
+                < fallback_priority(Path::new("seguisym.ttf"), cjk)
+        );
+        assert!(
+            fallback_priority(Path::new("msjh.ttc"), cjk)
+                < fallback_priority(Path::new("seguiemj.ttf"), cjk)
+        );
+        assert!(
+            fallback_priority(Path::new("seguiemj.ttf"), emoji)
+                < fallback_priority(Path::new("msjh.ttc"), emoji)
+        );
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_multiscript_glyphs_rasterize_non_empty() {
         let font_set = fonts();
-        for ch in ['臺', '簡', '简', 'ㄓ', 'あ', 'カ', '한', '𠮷', '𠀀', '😀', 'Ω'] {
+        for ch in [
+            '臺', '簡', '简', 'ㄓ', 'あ', 'カ', '한', '𠮷', '𠀀', '😀', 'Ω',
+        ] {
             let font = font_set
                 .for_character(ch)
                 .unwrap_or_else(|| panic!("missing font for {ch:?}"));

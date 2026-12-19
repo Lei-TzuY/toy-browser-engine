@@ -15,7 +15,10 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use super::fetch_core::{FetchCompletion, FetchId, FetchRequest, NetworkBackend};
+use super::fetch_core::{
+    check_backend_admission, FetchCompletion, FetchError, FetchId, FetchRequest, NetworkBackend,
+    MAX_BACKEND_ADMISSIONS,
+};
 use super::{fetch_core, ResourceLoader};
 
 /// Adds a small ready queue around a backend so a completion remains observable
@@ -28,6 +31,7 @@ use super::{fetch_core, ResourceLoader};
 struct CompletionAware<N> {
     inner: N,
     ready: RefCell<Vec<FetchCompletion>>,
+    active: RefCell<HashSet<FetchId>>,
 }
 
 impl<N: NetworkBackend> CompletionAware<N> {
@@ -35,28 +39,59 @@ impl<N: NetworkBackend> CompletionAware<N> {
         Self {
             inner,
             ready: RefCell::new(Vec::new()),
+            active: RefCell::new(HashSet::new()),
         }
     }
 
-    fn start(&self, id: FetchId, request: FetchRequest) {
-        self.inner.start(id, request);
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
+        {
+            let active = self.active.borrow();
+            check_backend_admission(
+                id,
+                active.contains(&id),
+                active.len(),
+                MAX_BACKEND_ADMISSIONS,
+            )?;
+        }
+        self.inner.start(id, request)?;
+        self.active.borrow_mut().insert(id);
+        Ok(())
+    }
+
+    fn collect_ready(&self) {
+        let arrivals = self.inner.poll();
+        let active = self.active.borrow();
+        let mut ready = self.ready.borrow_mut();
+        for completion in arrivals {
+            if active.contains(&completion.id) && !ready.iter().any(|c| c.id == completion.id) {
+                ready.push(completion);
+            }
+        }
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
-        let mut ready = std::mem::take(&mut *self.ready.borrow_mut());
-        ready.extend(self.inner.poll());
-        ready
+        self.collect_ready();
+        let ready = std::mem::take(&mut *self.ready.borrow_mut());
+        let mut active = self.active.borrow_mut();
+        ready.into_iter().filter(|c| active.remove(&c.id)).collect()
     }
 
     fn cancel(&self, id: FetchId) {
-        self.ready
-            .borrow_mut()
-            .retain(|completion| completion.id != id);
-        self.inner.cancel(id);
+        if !self.active.borrow_mut().remove(&id) {
+            return;
+        }
+        let mut ready = self.ready.borrow_mut();
+        let before = ready.len();
+        ready.retain(|completion| completion.id != id);
+        let removed_from_ready = ready.len() != before;
+        drop(ready);
+        if !removed_from_ready {
+            self.inner.cancel(id);
+        }
     }
 
     fn is_busy(&self) -> bool {
-        self.ready.borrow_mut().extend(self.inner.poll());
+        self.collect_ready();
         if !self.ready.borrow().is_empty() {
             return true;
         }
@@ -67,7 +102,7 @@ impl<N: NetworkBackend> CompletionAware<N> {
         // The inner backend reported idle. If a worker sent and exited after
         // the first poll, worker exit necessarily happened after the send, so
         // one final drain closes that race without sleeps or guessed delays.
-        self.ready.borrow_mut().extend(self.inner.poll());
+        self.collect_ready();
         !self.ready.borrow().is_empty()
     }
 
@@ -92,6 +127,7 @@ struct SingleHopCore {
     sender: Sender<FetchCompletion>,
     receiver: Receiver<FetchCompletion>,
     ready: RefCell<Vec<FetchCompletion>>,
+    in_flight: RefCell<HashSet<FetchId>>,
     cancelled: RefCell<HashSet<FetchId>>,
     workers: RefCell<Vec<JoinHandle<()>>>,
 }
@@ -104,6 +140,7 @@ impl SingleHopCore {
             sender,
             receiver,
             ready: RefCell::new(Vec::new()),
+            in_flight: RefCell::new(HashSet::new()),
             cancelled: RefCell::new(HashSet::new()),
             workers: RefCell::new(Vec::new()),
         }
@@ -117,29 +154,63 @@ impl SingleHopCore {
 }
 
 impl NetworkBackend for SingleHopCore {
-    fn start(&self, id: FetchId, request: FetchRequest) {
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
+        self.reap();
+        {
+            let owned = self.in_flight.borrow();
+            check_backend_admission(
+                id,
+                owned.contains(&id),
+                owned.len().max(self.workers.borrow().len()),
+                MAX_BACKEND_ADMISSIONS,
+            )?;
+        }
         let loader = self.loader.clone();
         let sender = self.sender.clone();
-        let worker = std::thread::spawn(move || {
-            let result = loader.fetch_once(&request);
-            let _ = sender.send(FetchCompletion { id, result });
-        });
+        let worker = std::thread::Builder::new()
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    loader.fetch_once(&request)
+                }))
+                .unwrap_or_else(|_| Err(FetchError::Io("transport worker panicked".into())));
+                let _ = sender.send(FetchCompletion { id, result });
+            })
+            .map_err(|err| FetchError::Io(err.to_string()))?;
+        self.in_flight.borrow_mut().insert(id);
         self.workers.borrow_mut().push(worker);
+        Ok(())
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
         self.reap();
         let mut arrived = std::mem::take(&mut *self.ready.borrow_mut());
         arrived.extend(self.receiver.try_iter());
+        let mut in_flight = self.in_flight.borrow_mut();
         let mut cancelled = self.cancelled.borrow_mut();
         arrived
             .into_iter()
-            .filter(|completion| !cancelled.remove(&completion.id))
+            .filter(|completion| {
+                let owned = in_flight.remove(&completion.id);
+                let was_cancelled = cancelled.remove(&completion.id);
+                owned && !was_cancelled
+            })
             .collect()
     }
 
     fn cancel(&self, id: FetchId) {
-        self.cancelled.borrow_mut().insert(id);
+        let mut ready = self.ready.borrow_mut();
+        let before = ready.len();
+        ready.retain(|completion| completion.id != id);
+        let removed_from_ready = ready.len() != before;
+        drop(ready);
+        if removed_from_ready {
+            self.in_flight.borrow_mut().remove(&id);
+            self.cancelled.borrow_mut().remove(&id);
+            return;
+        }
+        if self.in_flight.borrow().contains(&id) {
+            self.cancelled.borrow_mut().insert(id);
+        }
     }
 
     fn is_busy(&self) -> bool {
@@ -164,7 +235,7 @@ enum ThreadedBackend {
 }
 
 impl ThreadedBackend {
-    fn start(&self, id: FetchId, request: FetchRequest) {
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
         match self {
             ThreadedBackend::Follow(backend) => backend.start(id, request),
             ThreadedBackend::SingleHop(backend) => backend.start(id, request),
@@ -229,8 +300,8 @@ impl ThreadedNetwork {
 }
 
 impl NetworkBackend for ThreadedNetwork {
-    fn start(&self, id: FetchId, request: FetchRequest) {
-        self.backend.start(id, request);
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
+        self.backend.start(id, request)
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
@@ -270,7 +341,7 @@ impl SingleHopDefaultCore {
 }
 
 impl NetworkBackend for SingleHopDefaultCore {
-    fn start(&self, id: FetchId, request: FetchRequest) {
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
         match request.url.scheme() {
             "http" | "https" => self.threaded.start(id, request),
             _ => self.local.start(id, request),
@@ -303,7 +374,7 @@ enum DefaultBackend {
 }
 
 impl DefaultBackend {
-    fn start(&self, id: FetchId, request: FetchRequest) {
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
         match self {
             DefaultBackend::Follow(backend) => backend.start(id, request),
             DefaultBackend::SingleHop(backend) => backend.start(id, request),
@@ -349,9 +420,9 @@ impl DefaultNetwork {
     /// redirect-following worker implementation.
     pub fn new(loader: Arc<dyn ResourceLoader>) -> Self {
         Self {
-            backend: DefaultBackend::Follow(CompletionAware::new(
-                fetch_core::DefaultNetwork::new(loader),
-            )),
+            backend: DefaultBackend::Follow(CompletionAware::new(fetch_core::DefaultNetwork::new(
+                loader,
+            ))),
         }
     }
 
@@ -362,16 +433,16 @@ impl DefaultNetwork {
     /// orchestration without moving fast local resources onto worker threads.
     pub fn new_single_hop(loader: Arc<dyn ResourceLoader>) -> Self {
         Self {
-            backend: DefaultBackend::SingleHop(CompletionAware::new(
-                SingleHopDefaultCore::new(loader),
-            )),
+            backend: DefaultBackend::SingleHop(CompletionAware::new(SingleHopDefaultCore::new(
+                loader,
+            ))),
         }
     }
 }
 
 impl NetworkBackend for DefaultNetwork {
-    fn start(&self, id: FetchId, request: FetchRequest) {
-        self.backend.start(id, request);
+    fn start(&self, id: FetchId, request: FetchRequest) -> Result<(), FetchError> {
+        self.backend.start(id, request)
     }
 
     fn poll(&self) -> Vec<FetchCompletion> {
@@ -403,7 +474,10 @@ mod tests {
     }
 
     impl NetworkBackend for CompletionAfterIdle {
-        fn start(&self, _id: FetchId, _request: FetchRequest) {}
+        fn cancel(&self, _id: FetchId) {}
+        fn start(&self, _id: FetchId, _request: FetchRequest) -> Result<(), FetchError> {
+            Ok(())
+        }
 
         fn poll(&self) -> Vec<FetchCompletion> {
             let poll = self.polls.get();
@@ -428,6 +502,12 @@ mod tests {
         let network = CompletionAware::new(CompletionAfterIdle {
             polls: Cell::new(0),
         });
+        network
+            .start(
+                7,
+                FetchRequest::get(crate::net::Url::parse("https://ready.test/").unwrap()),
+            )
+            .unwrap();
 
         assert!(
             network.is_busy(),
@@ -443,7 +523,12 @@ mod tests {
     }
 
     impl NetworkBackend for ImmediatelyReady {
-        fn start(&self, _id: FetchId, _request: FetchRequest) {}
+        fn cancel(&self, id: FetchId) {
+            self.ready.borrow_mut().retain(|c| c.id != id);
+        }
+        fn start(&self, _id: FetchId, _request: FetchRequest) -> Result<(), FetchError> {
+            Ok(())
+        }
 
         fn poll(&self) -> Vec<FetchCompletion> {
             std::mem::take(&mut *self.ready.borrow_mut())
@@ -458,6 +543,12 @@ mod tests {
                 result: Err(FetchError::Aborted),
             }]),
         });
+        network
+            .start(
+                9,
+                FetchRequest::get(crate::net::Url::parse("https://ready.test/").unwrap()),
+            )
+            .unwrap();
 
         assert!(network.is_busy());
         network.cancel(9);

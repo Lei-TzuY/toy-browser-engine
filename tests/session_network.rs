@@ -25,7 +25,9 @@ fn hsts_upgrade_happens_before_secure_cookie_selection() {
         0,
     );
 
-    session.start(1, FetchRequest::get(url("http://example.test/account")));
+    session
+        .start(1, FetchRequest::get(url("http://example.test/account")))
+        .expect("test request admitted");
 
     let seen = transport.requests();
     assert_eq!(seen.len(), 1);
@@ -54,10 +56,9 @@ fn one_secure_response_updates_hsts_and_cookie_session_state() {
     transport.respond("https://example.test/bootstrap", response);
 
     let session = SessionNetwork::with_new_state(transport.clone(), clock);
-    session.start(
-        1,
-        FetchRequest::get(url("https://example.test/bootstrap")),
-    );
+    session
+        .start(1, FetchRequest::get(url("https://example.test/bootstrap")))
+        .expect("test request admitted");
     let completed = session.poll();
 
     assert_eq!(completed.len(), 1);
@@ -72,9 +73,14 @@ fn one_secure_response_updates_hsts_and_cookie_session_state() {
         .borrow()
         .is_known_host("example.test", 0));
 
-    session.start(2, FetchRequest::get(url("http://example.test/next")));
+    session
+        .start(2, FetchRequest::get(url("http://example.test/next")))
+        .expect("test request admitted");
     let seen = transport.requests();
-    assert_eq!(seen.last().unwrap().url.to_string(), "https://example.test/next");
+    assert_eq!(
+        seen.last().unwrap().url.to_string(),
+        "https://example.test/next"
+    );
     assert_eq!(
         seen.last().unwrap().headers.get("cookie").as_deref(),
         Some("sid=learned")

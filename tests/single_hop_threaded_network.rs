@@ -38,7 +38,10 @@ impl ResourceLoader for DistinctFetchLoader {
 
 fn one_completion(network: &ThreadedNetwork) -> browser_engine::net::FetchCompletion {
     if !network.wait(Duration::from_secs(2)) {
-        assert!(network.is_busy(), "network became idle without exposing a completion");
+        assert!(
+            network.is_busy(),
+            "network became idle without exposing a completion"
+        );
     }
     let completions = network.poll();
     assert_eq!(completions.len(), 1);
@@ -50,7 +53,7 @@ fn single_hop_constructor_calls_fetch_once_off_thread() {
     let network = ThreadedNetwork::new_single_hop(Arc::new(DistinctFetchLoader));
     let request = FetchRequest::get(Url::parse("http://example.test/start").unwrap());
 
-    network.start(41, request);
+    network.start(41, request).expect("test request admitted");
     let completion = one_completion(&network);
     let response = completion.result.expect("single-hop response");
 
@@ -65,7 +68,7 @@ fn existing_threaded_constructor_keeps_redirect_following_fetch_semantics() {
     let network = ThreadedNetwork::new(Arc::new(DistinctFetchLoader));
     let request = FetchRequest::get(Url::parse("http://example.test/start").unwrap());
 
-    network.start(42, request);
+    network.start(42, request).expect("test request admitted");
     let completion = one_completion(&network);
     let response = completion.result.expect("ordinary fetch response");
 
@@ -91,13 +94,18 @@ fn single_hop_threaded_http_exposes_real_redirect_response() {
 
     let url = Url::parse(&format!("http://127.0.0.1:{port}/upload")).unwrap();
     let network = ThreadedNetwork::new_single_hop(Arc::new(HttpLoader::default()));
-    network.start(43, FetchRequest::get(url.clone()));
+    network
+        .start(43, FetchRequest::get(url.clone()))
+        .expect("test request admitted");
 
     let completion = one_completion(&network);
     let response = completion.result.expect("wire response");
     assert_eq!(response.status, 307);
     assert_eq!(response.url, url);
-    assert_eq!(response.headers.get("location").as_deref(), Some("/upload-next"));
+    assert_eq!(
+        response.headers.get("location").as_deref(),
+        Some("/upload-next")
+    );
     assert!(!response.redirected);
 
     server.join().unwrap();
@@ -108,7 +116,7 @@ fn cancelled_single_hop_completion_is_not_delivered() {
     let network = ThreadedNetwork::new_single_hop(Arc::new(DistinctFetchLoader));
     let request = FetchRequest::get(Url::parse("http://example.test/cancel").unwrap());
 
-    network.start(44, request);
+    network.start(44, request).expect("test request admitted");
     network.cancel(44);
     let _ = network.wait(Duration::from_secs(2));
 

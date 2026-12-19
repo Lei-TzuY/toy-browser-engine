@@ -47,11 +47,14 @@ fn resolved_batches_become_post_requests_with_reporting_media_type() {
         Some(REPORTING_CONTENT_TYPE)
     );
 
-    // Reporting transport is browser-generated. It must not accidentally inherit
-    // ambient document request headers at this construction boundary.
+    // Reporting transport is browser-generated. It carries only its own
+    // browser-derived Origin, never ambient credentials or referrer state.
     assert!(!request.headers.has("cookie"));
     assert!(!request.headers.has("authorization"));
-    assert!(!request.headers.has("origin"));
+    assert_eq!(
+        request.headers.get("origin").as_deref(),
+        Some("https://example.test")
+    );
     assert!(!request.headers.has("referer"));
 
     let body = String::from_utf8(request.body.clone().unwrap()).unwrap();
