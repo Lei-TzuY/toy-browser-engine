@@ -297,6 +297,30 @@ impl Document {
         site: Option<&Url>,
         quiet_console: bool,
     ) -> Document {
+        Self::from_html_in_site_inner(html, url, loader, storage, site, quiet_console, false)
+    }
+
+    /// Build a Document for the confined Renderer worker: console output is
+    /// quiet (stdout carries IPC frames) and `fetch()` is routed through the
+    /// Broker bridge from the first script onwards.
+    pub fn from_html_for_confined_renderer(
+        html: &str,
+        url: &Url,
+        loader: &dyn ResourceLoader,
+        site: Option<&Url>,
+    ) -> Document {
+        Self::from_html_in_site_inner(html, url, loader, None, site, true, true)
+    }
+
+    fn from_html_in_site_inner(
+        html: &str,
+        url: &Url,
+        loader: &dyn ResourceLoader,
+        storage: Option<crate::script::interp::StorageRef>,
+        site: Option<&Url>,
+        quiet_console: bool,
+        broker_fetch: bool,
+    ) -> Document {
         let mut dom = crate::html::parse_html(html);
         let base_url = base_url_of(&dom, url);
         let requester = Requester::new(url, site);
@@ -320,6 +344,7 @@ impl Document {
             &mut diagnostics,
             storage,
             quiet_console,
+            broker_fetch,
         );
 
         let mut document = Document {
@@ -882,6 +907,64 @@ impl Document {
         for id in self.runtime.fetches.clear() {
             network.cancel(id);
         }
+        if let Some(bridge) = self.runtime.fetch_bridge.as_mut() {
+            bridge.clear();
+        }
+    }
+
+    // ── Broker-mediated fetch (confined Renderer only) ─────────────────────
+
+    /// Route this document's `fetch()` through the Broker. Used only by the
+    /// confined Renderer worker, which has no network of its own.
+    pub fn enable_broker_fetch_bridge(&mut self) {
+        if self.runtime.fetch_bridge.is_none() {
+            self.runtime.fetch_bridge =
+                Some(crate::script::fetch_bridge::RendererFetchBridge::new());
+        }
+    }
+
+    /// Take the Broker-bound fetch traffic produced since the last call:
+    /// aborts first, then new requests, both oldest first.
+    pub fn take_bridged_fetch_messages(
+        &mut self,
+    ) -> (
+        Vec<crate::net::FetchId>,
+        Vec<crate::script::fetch_bridge::BridgedFetchRequest>,
+    ) {
+        match self.runtime.fetch_bridge.as_mut() {
+            Some(bridge) => (bridge.take_aborts(), bridge.take_outbox()),
+            None => (Vec::new(), Vec::new()),
+        }
+    }
+
+    /// Deliver the Broker's answer to one bridged `fetch()` as a task: settle
+    /// its promise, then run a microtask checkpoint. Unknown ids are ignored.
+    pub fn deliver_bridged_fetch(
+        &mut self,
+        id: crate::net::FetchId,
+        result: Result<crate::script::fetch_bridge::BridgedFetchResponse, String>,
+    ) -> bool {
+        let delivered = self.runtime.settle_bridged_fetch(id, result);
+        if delivered {
+            self.run_microtask_checkpoint();
+        }
+        delivered
+    }
+
+    /// Number of bridged `fetch()` calls still waiting for the Broker.
+    pub fn bridged_fetch_count(&self) -> usize {
+        self.runtime
+            .fetch_bridge
+            .as_ref()
+            .map_or(0, |bridge| bridge.pending_len())
+    }
+
+    /// True while a bridged request is watched by an AbortSignal.
+    pub fn has_bridged_fetch_with_signal(&self) -> bool {
+        self.runtime
+            .fetch_bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.has_signal_watched_request())
     }
 
     /// Run the focus/submit/reset requests scripts queued while executing.
@@ -1550,12 +1633,16 @@ fn run_scripts(
     diagnostics: &mut Vec<Diagnostic>,
     storage: Option<crate::script::interp::StorageRef>,
     quiet_console: bool,
+    broker_fetch: bool,
 ) -> JsRuntime {
     // Sources are collected before execution: a script may restructure the DOM
     // underneath us, and the document-order list is fixed at parse time.
     let sources = script_sources(dom);
     let mut runtime = JsRuntime::for_document(document_url.clone(), base_url.clone());
     runtime.set_quiet(quiet_console);
+    if broker_fetch {
+        runtime.fetch_bridge = Some(crate::script::fetch_bridge::RendererFetchBridge::new());
+    }
     runtime.referrer_source = Some(document_url.clone());
     runtime.referrer_policy = referrer_policy;
     if let Some(s) = storage {

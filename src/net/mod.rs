@@ -21,10 +21,10 @@ mod readiness;
 /// the readiness invariant.
 pub mod fetch {
     pub use super::fetch_core::{
-        file_target_stays_in_directory, reason_phrase, FetchCompletion, FetchError, FetchId,
-        FetchRegistry, FetchRequest, FetchResponse, HeaderError, HeaderMap, LocalNetwork,
-        ManualNetwork, Method, NetworkBackend, OfflineNetwork, Origin, MAX_BACKEND_ADMISSIONS,
-        MAX_IN_FLIGHT_FETCHES,
+        file_target_stays_in_directory, reason_phrase, redact_fetch_error_urls, FetchCompletion,
+        FetchError, FetchId, FetchRegistry, FetchRequest, FetchResponse, HeaderError, HeaderMap,
+        LocalNetwork, ManualNetwork, Method, NetworkBackend, OfflineNetwork, Origin,
+        MAX_BACKEND_ADMISSIONS, MAX_IN_FLIGHT_FETCHES,
     };
     pub use super::readiness::{DefaultNetwork, ThreadedNetwork};
 }
