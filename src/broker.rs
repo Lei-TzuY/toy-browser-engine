@@ -18,6 +18,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::broker_fetch::{RendererFetchHost, RendererFetchOutcome};
 use crate::cookie_network::CookieJarRef;
 use crate::cookie_same_site::SameSiteRequestContext;
 use crate::cross_origin_resource_policy::{CorpOriginRelation, CrossOriginEmbedderPolicy};
@@ -33,8 +34,9 @@ use crate::integrity_policy_reporting::{
     build_coep_violation_reports, build_integrity_violation_reports, IntegrityViolationReport,
 };
 use crate::ipc::{
-    checked_rgba_len, BrokerToRenderer, ClipboardOperation, IpcError, RendererInputEvent,
-    RendererToBroker, MAX_IPC_CLIPBOARD_TEXT_BYTES, MAX_IPC_SUBRESOURCE_BYTES,
+    checked_rgba_len, BrokerToRenderer, ClipboardOperation, IpcError, IpcFetchResponse,
+    RendererInputEvent, RendererToBroker, MAX_IPC_CLIPBOARD_TEXT_BYTES, MAX_IPC_SUBRESOURCE_BYTES,
+    MSG_FETCH_ABORT, MSG_FETCH_REQUEST,
 };
 use crate::net::scope::Requester;
 use crate::net::{FetchRequest, FetchResponse, HeaderMap, Method, Origin, ResourceLoader, Url};
@@ -108,6 +110,9 @@ pub struct TabSecurityContext {
     pub policy_container: DocumentPolicyContainer,
     pub integrity_policy: IntegrityPolicyContainer,
     pub now_ms: u64,
+    /// Broker document generation this context was built for. Renderer
+    /// `fetch()` requests run only while it still names the committed document.
+    pub document_generation: u64,
 }
 
 impl TabSecurityContext {
@@ -138,7 +143,14 @@ impl TabSecurityContext {
             policy_container: DocumentPolicyContainer::default(),
             integrity_policy: IntegrityPolicyContainer::default(),
             now_ms,
+            document_generation: 0,
         }
+    }
+
+    /// Record which committed Broker document this context describes.
+    pub fn with_document_generation(mut self, document_generation: u64) -> Self {
+        self.document_generation = document_generation;
+        self
     }
 
     /// Override the monotonic fallback timestamp used when caches have no bound session clock.
@@ -743,6 +755,63 @@ struct ManagedTabRenderer {
     state: RendererLifecycleState,
     child: Option<ConfinedChild>,
     confinement: Option<ConfinementReport>,
+    /// RenderDocument messages sent to this Worker process; mirrors the
+    /// Worker's own count and names the current Renderer document.
+    document_epoch: u64,
+    /// Broker-mediated `fetch()` state for this Worker.
+    fetch: RendererFetchHost,
+}
+
+impl ManagedTabRenderer {
+    fn new(
+        tab_id: u64,
+        state: RendererLifecycleState,
+        child: Option<ConfinedChild>,
+        confinement: Option<ConfinementReport>,
+    ) -> Self {
+        Self {
+            tab_id,
+            state,
+            child,
+            confinement,
+            document_epoch: 0,
+            fetch: RendererFetchHost::new(),
+        }
+    }
+}
+
+/// Validate and record one Renderer fetch message for the Worker that owns
+/// `fetch`. An error is a protocol violation; the caller fails the Worker
+/// closed.
+fn accept_fetch_message(
+    fetch: &mut RendererFetchHost,
+    document_epoch: u64,
+    tab_id: u64,
+    ctx: &TabSecurityContext,
+    message: RendererToBroker,
+) -> Result<(), IpcError> {
+    match message {
+        RendererToBroker::FetchRequest(request) => {
+            if request.tab_id != tab_id || tab_id != ctx.tab_id {
+                return Err(IpcError::UnauthorizedMessage(MSG_FETCH_REQUEST));
+            }
+            if request.document_epoch != document_epoch {
+                return Err(IpcError::UnauthorizedMessage(MSG_FETCH_REQUEST));
+            }
+            fetch.admit(request, ctx.document_generation)
+        }
+        RendererToBroker::FetchAbort {
+            tab_id: got_tab,
+            document_epoch: got_epoch,
+            fetch_id,
+        } => {
+            if got_tab != tab_id || tab_id != ctx.tab_id || got_epoch != document_epoch {
+                return Err(IpcError::UnauthorizedMessage(MSG_FETCH_ABORT));
+            }
+            fetch.abort(got_epoch, fetch_id)
+        }
+        _ => Err(IpcError::UnknownMessageType(0)),
+    }
 }
 
 /// Broker coordinator managing one isolated OS-confined Renderer per tab.
@@ -856,14 +925,14 @@ impl TabRendererPool {
                 child.terminate_now();
                 self.renderers.insert(
                     tab_id,
-                    ManagedTabRenderer {
+                    ManagedTabRenderer::new(
                         tab_id,
-                        state: RendererLifecycleState::Crashed {
+                        RendererLifecycleState::Crashed {
                             reason: err.to_string(),
                         },
-                        child: None,
-                        confinement: None,
-                    },
+                        None,
+                        None,
+                    ),
                 );
                 return Err(format!("renderer handshake failed for tab {tab_id}: {err}"));
             }
@@ -874,14 +943,14 @@ impl TabRendererPool {
             child.terminate_now();
             self.renderers.insert(
                 tab_id,
-                ManagedTabRenderer {
+                ManagedTabRenderer::new(
                     tab_id,
-                    state: RendererLifecycleState::Crashed {
+                    RendererLifecycleState::Crashed {
                         reason: reason.clone(),
                     },
-                    child: None,
-                    confinement: Some(report),
-                },
+                    None,
+                    Some(report),
+                ),
             );
             return Err(format!(
                 "renderer admission denied for tab {tab_id}; refusing to run untrusted content: {reason}"
@@ -890,12 +959,12 @@ impl TabRendererPool {
 
         self.renderers.insert(
             tab_id,
-            ManagedTabRenderer {
+            ManagedTabRenderer::new(
                 tab_id,
-                state: RendererLifecycleState::Ready,
-                child: Some(child),
-                confinement: Some(report),
-            },
+                RendererLifecycleState::Ready,
+                Some(child),
+                Some(report),
+            ),
         );
         Ok(self.renderers[&tab_id].confinement.as_ref().unwrap())
     }
@@ -919,6 +988,12 @@ impl TabRendererPool {
         let timeout = self.base_timeout;
         let entry = self.renderers.get_mut(&tab_id).unwrap();
         let pid = entry.child.as_ref().map(ConfinedChild::pid).unwrap_or(0);
+        // A new Renderer document: every outstanding fetch of the previous
+        // one is aborted and its undelivered answers are dropped.
+        entry.document_epoch = entry.document_epoch.wrapping_add(1);
+        entry
+            .fetch
+            .begin_document(entry.document_epoch, ctx.document_generation);
         let child = entry.child.as_mut().expect("ready entry must have child");
 
         if let Err(err) = child.send(&BrokerToRenderer::RenderDocument {
@@ -990,6 +1065,20 @@ impl TabRendererPool {
                         entry,
                         IpcError::UnauthorizedMessage(crate::ipc::MSG_CLIPBOARD_REQUEST),
                     ));
+                }
+                Ok(
+                    message @ (RendererToBroker::FetchRequest(_)
+                    | RendererToBroker::FetchAbort { .. }),
+                ) => {
+                    if let Err(err) = accept_fetch_message(
+                        &mut entry.fetch,
+                        entry.document_epoch,
+                        tab_id,
+                        ctx,
+                        message,
+                    ) {
+                        return Err(Self::fail_entry(entry, err));
+                    }
                 }
                 Ok(RendererToBroker::Error { code, message }) => {
                     return Err(format!("renderer error ({code}): {message}"));
@@ -1326,6 +1415,200 @@ impl TabRendererPool {
                     if let Err(err) = child.send(&reply) {
                         return Err(Self::fail_entry(entry, err));
                     }
+                }
+                Ok(
+                    message @ (RendererToBroker::FetchRequest(_)
+                    | RendererToBroker::FetchAbort { .. }),
+                ) => {
+                    if let Err(err) = accept_fetch_message(
+                        &mut entry.fetch,
+                        entry.document_epoch,
+                        tab_id,
+                        ctx,
+                        message,
+                    ) {
+                        return Err(Self::fail_entry(entry, err));
+                    }
+                }
+                Ok(RendererToBroker::Error { code, message }) => {
+                    return Err(format!("renderer error ({code}): {message}"));
+                }
+                Ok(_) => {
+                    return Err(Self::fail_entry(entry, IpcError::UnknownMessageType(0)));
+                }
+                Err(err) => {
+                    let exit_code = child.try_exit_code();
+                    let diagnostic = match exit_code {
+                        Some(code) => IpcError::BrokenPipe(format!(
+                            "{err}; worker exited with code 0x{:08X}",
+                            code as u32
+                        )),
+                        None => err,
+                    };
+                    return Err(Self::fail_entry(entry, diagnostic));
+                }
+            }
+        }
+    }
+
+    /// Broker-mediated `fetch()` state of the tab's current Worker, so the
+    /// Broker session that owns the committed document can run its requests.
+    pub fn renderer_fetch_host_mut(&mut self, tab_id: u64) -> Option<&mut RendererFetchHost> {
+        self.renderers
+            .get_mut(&tab_id)
+            .map(|entry| &mut entry.fetch)
+    }
+
+    pub fn renderer_fetch_host(&self, tab_id: u64) -> Option<&RendererFetchHost> {
+        self.renderers.get(&tab_id).map(|entry| &entry.fetch)
+    }
+
+    /// True when at least one `fetch()` answer is waiting to be delivered.
+    pub fn has_renderer_fetch_results(&self, tab_id: u64) -> bool {
+        self.renderers
+            .get(&tab_id)
+            .is_some_and(|entry| entry.fetch.has_ready())
+    }
+
+    /// Deliver the oldest waiting `fetch()` answer to the tab's Worker as an
+    /// ordinary network task and return the frame it renders afterwards.
+    ///
+    /// Like an event-loop Tick, a fetch answer is not a user gesture: no
+    /// gesture token is minted and any navigation, form submission or
+    /// clipboard request the Worker sends in response fails it closed.
+    /// Returns `Ok(None)` when nothing is waiting.
+    pub fn deliver_renderer_fetch_result(
+        &mut self,
+        tab_id: u64,
+        ctx: &TabSecurityContext,
+        mediator: Option<&BrokerResourceMediator>,
+        width: u32,
+        height: u32,
+        return_pixels: bool,
+    ) -> Result<Option<TabRenderOutcome>, String> {
+        let _ = checked_rgba_len(width, height).map_err(|e| e.to_string())?;
+        let timeout = self.base_timeout;
+        let Some(entry) = self.renderers.get_mut(&tab_id) else {
+            return Ok(None);
+        };
+        if !matches!(entry.state, RendererLifecycleState::Ready) {
+            return Ok(None);
+        }
+        let Some(result) = entry.fetch.take_ready() else {
+            return Ok(None);
+        };
+        let pid = entry.child.as_ref().map(ConfinedChild::pid).unwrap_or(0);
+        let message = match result.outcome {
+            RendererFetchOutcome::Response {
+                url,
+                status,
+                status_text,
+                response_type,
+                redirected,
+                headers,
+                body,
+            } => BrokerToRenderer::FetchResponse(Box::new(IpcFetchResponse {
+                tab_id,
+                document_epoch: result.document_epoch,
+                fetch_id: result.fetch_id,
+                url,
+                status,
+                status_text,
+                response_type,
+                redirected,
+                headers,
+                body,
+                width,
+                height,
+                return_pixels,
+            })),
+            RendererFetchOutcome::Error(message) => BrokerToRenderer::FetchError {
+                tab_id,
+                document_epoch: result.document_epoch,
+                fetch_id: result.fetch_id,
+                message,
+                width,
+                height,
+                return_pixels,
+            },
+        };
+        let Some(child) = entry.child.as_mut() else {
+            return Ok(None);
+        };
+        if let Err(err) = child.send(&message) {
+            return Err(Self::fail_entry(entry, err));
+        }
+        loop {
+            match child.recv_timeout(timeout) {
+                Ok(RendererToBroker::RenderResult {
+                    tab_id: got_tab,
+                    width: rw,
+                    height: rh,
+                    non_white_pixels,
+                    next_wakeup_ms,
+                    sha256_hex,
+                    rgba_pixels,
+                }) => {
+                    if got_tab != tab_id || rw != width || rh != height {
+                        return Err(Self::fail_entry(
+                            entry,
+                            IpcError::UnauthorizedMessage(0x0013),
+                        ));
+                    }
+                    return Ok(Some(TabRenderOutcome {
+                        tab_id,
+                        worker_pid: pid,
+                        width: rw,
+                        height: rh,
+                        non_white_pixels,
+                        next_wakeup_ms,
+                        sha256_hex,
+                        rgba_pixels,
+                    }));
+                }
+                Ok(req @ RendererToBroker::RequestSubresource { .. }) => {
+                    let reply = match mediator {
+                        Some(m) => m.handle_subresource_request(tab_id, ctx, &req),
+                        None => BrokerToRenderer::SubresourceDenied {
+                            request_id: 0,
+                            reason: "no BrokerResourceMediator wired".into(),
+                        },
+                    };
+                    if let Err(err) = child.send(&reply) {
+                        return Err(Self::fail_entry(entry, err));
+                    }
+                }
+                Ok(
+                    message @ (RendererToBroker::FetchRequest(_)
+                    | RendererToBroker::FetchAbort { .. }),
+                ) => {
+                    if let Err(err) = accept_fetch_message(
+                        &mut entry.fetch,
+                        entry.document_epoch,
+                        tab_id,
+                        ctx,
+                        message,
+                    ) {
+                        return Err(Self::fail_entry(entry, err));
+                    }
+                }
+                Ok(RendererToBroker::NavigationRequest { .. }) => {
+                    return Err(Self::fail_entry(
+                        entry,
+                        IpcError::UnauthorizedMessage(crate::ipc::MSG_NAVIGATION_REQUEST),
+                    ));
+                }
+                Ok(RendererToBroker::FormSubmission { .. }) => {
+                    return Err(Self::fail_entry(
+                        entry,
+                        IpcError::UnauthorizedMessage(crate::ipc::MSG_FORM_SUBMISSION),
+                    ));
+                }
+                Ok(RendererToBroker::ClipboardRequest { .. }) => {
+                    return Err(Self::fail_entry(
+                        entry,
+                        IpcError::UnauthorizedMessage(crate::ipc::MSG_CLIPBOARD_REQUEST),
+                    ));
                 }
                 Ok(RendererToBroker::Error { code, message }) => {
                     return Err(format!("renderer error ({code}): {message}"));

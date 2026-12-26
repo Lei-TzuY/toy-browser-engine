@@ -589,10 +589,11 @@ impl NetworkBackend for SessionRedirectNetwork {
 
                     match chain.redirect_mode {
                         FetchRedirectMode::Error => {
-                            completion.result = Err(FetchError::Blocked(format!(
-                                "redirect mode \"error\" rejected redirect from {}",
-                                response_url
-                            )));
+                            // Never name the redirecting URL: after same-origin
+                            // hops it can be a path the page never saw.
+                            completion.result = Err(FetchError::Blocked(
+                                "redirect mode \"error\" rejected a redirect".into(),
+                            ));
                             visible.push(completion);
                             continue;
                         }
@@ -619,10 +620,10 @@ impl NetworkBackend for SessionRedirectNetwork {
                         .as_ref()
                         .is_some_and(|policy| is_mixed_content(&policy.source_url, &effective_next))
                     {
-                        completion.result = Err(FetchError::Blocked(format!(
-                            "mixed content: HTTPS document cannot follow redirect to {}",
-                            effective_next
-                        )));
+                        completion.result = Err(FetchError::Blocked(
+                            "mixed content: HTTPS document cannot follow a redirect to an insecure URL"
+                                .into(),
+                        ));
                         self.clear_current_preflight_tuple(&chain);
                         visible.push(completion);
                         continue;
@@ -637,9 +638,8 @@ impl NetworkBackend for SessionRedirectNetwork {
                                 FetchRequestMode::SameOrigin => {
                                     if !source_origin.can_fetch(&effective_next) {
                                         completion.result = Err(FetchError::Blocked(format!(
-                                            "{} may not follow redirect to {} in same-origin mode",
-                                            source_origin.header_value(),
-                                            effective_next
+                                            "{} may not follow a cross-origin redirect in same-origin mode",
+                                            source_origin.header_value()
                                         )));
                                         visible.push(completion);
                                         continue;
@@ -648,10 +648,11 @@ impl NetworkBackend for SessionRedirectNetwork {
                                 FetchRequestMode::NoCors => {
                                     // Preserve #188's conservative no-CORS redirect boundary.
                                     if next_origin != chain.initial_origin {
+                                        // The Location is the server's, not the
+                                        // page's: never echo it to script.
                                         completion.result = Err(FetchError::Blocked(format!(
-                                            "no-cors redirect from {} to {} crossed origin",
-                                            chain.initial_origin.header_value(),
-                                            effective_next
+                                            "no-cors redirect from {} crossed origin",
+                                            chain.initial_origin.header_value()
                                         )));
                                         visible.push(completion);
                                         continue;
@@ -690,9 +691,8 @@ impl NetworkBackend for SessionRedirectNetwork {
                             // publish request mode: retain the old same-origin redirect guard.
                             if next_origin != chain.initial_origin {
                                 completion.result = Err(FetchError::Blocked(format!(
-                                    "redirect from {} to {} crossed origin",
-                                    chain.initial_origin.header_value(),
-                                    effective_next
+                                    "redirect from {} crossed origin",
+                                    chain.initial_origin.header_value()
                                 )));
                                 visible.push(completion);
                                 continue;

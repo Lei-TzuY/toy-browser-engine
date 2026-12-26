@@ -11,6 +11,7 @@ pub mod animation;
 pub mod async_nav;
 pub mod audio;
 pub mod broker;
+pub mod broker_fetch;
 #[path = "browser_cookie_session_final.rs"]
 pub mod browser;
 #[allow(dead_code)]

@@ -2,8 +2,10 @@
 //!
 //! The worker owns HTML parsing, DOM construction, CSS collection, script
 //! execution, image decoding, layout and paint. Element resource requests are
-//! synchronously brokered over IPC; this process never opens sockets, reads
-//! page-selected files, accesses the clipboard or spawns a child.
+//! synchronously brokered over IPC, and JavaScript `fetch()` is asynchronously
+//! brokered (`FetchRequest` out, `FetchResponse`/`FetchError` back as a later
+//! task); this process never opens sockets, reads page-selected files,
+//! accesses the clipboard or spawns a child.
 
 use std::io;
 use std::sync::{
@@ -19,11 +21,12 @@ use crate::document::{Document, PointerState};
 use crate::input::{Key, KeyEvent, Modifiers};
 use crate::ipc::{
     checked_rgba_len, decode_broker_message, encode_hex, read_raw_frame, send_renderer_message,
-    BrokerToRenderer, ClipboardOperation, IpcError, RendererInputEvent, RendererToBroker,
-    MAX_RENDERER_WAKEUP_MS,
+    BrokerToRenderer, ClipboardOperation, IpcError, IpcFetchRequest, RendererInputEvent,
+    RendererToBroker, MAX_RENDERER_WAKEUP_MS,
 };
 use crate::net::{LoadError, Resource, ResourceLoader, SubresourceRequest, Url};
 use crate::sandbox::{apply_worker_lockdown_at_startup, ConfinementReport};
+use crate::script::fetch_bridge::BridgedFetchResponse;
 use crate::script::interp::EventInit;
 use crate::script::JsValue;
 
@@ -185,6 +188,9 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
     let confinement_json = confinement.to_json_line();
     let rpc = BrokerRpcResourceLoader::new();
     let mut session: Option<RendererSession> = None;
+    // Counts accepted RenderDocument messages. The Broker keeps the same
+    // count, so a fetch answer for a previous document can be recognized.
+    let mut document_epoch: u64 = 0;
 
     loop {
         let msg = match rpc.recv_broker_message() {
@@ -218,9 +224,15 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
                 return_pixels,
             } => {
                 rpc.set_tab_id(tab_id).map_err(io::Error::from)?;
-                match RendererSession::new(tab_id, &url, &html, &css, &rpc) {
+                document_epoch = document_epoch.wrapping_add(1);
+                // The previous document's pending fetches die with it.
+                session = None;
+                match RendererSession::new(tab_id, document_epoch, &url, &html, &css, &rpc) {
                     Ok(mut new_session) => {
                         let reply = new_session.render(width, height, return_pixels);
+                        new_session
+                            .flush_fetch_messages(&rpc)
+                            .map_err(io::Error::from)?;
                         session = Some(new_session);
                         rpc.send_message(&reply).map_err(io::Error::from)?;
                     }
@@ -303,6 +315,81 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
                         message: format!("no initialized Renderer session for tab {tab_id}"),
                     },
                 };
+                // Fetch traffic must precede any reply that ends the Broker's
+                // read loop (render, navigation, form submission).
+                if let Some(current) = session.as_mut() {
+                    current
+                        .flush_fetch_messages(&rpc)
+                        .map_err(io::Error::from)?;
+                }
+                rpc.send_message(&reply).map_err(io::Error::from)?;
+            }
+            BrokerToRenderer::FetchResponse(response) => {
+                let response = *response;
+                let reply = match session.as_mut() {
+                    Some(current) if current.tab_id == response.tab_id => {
+                        let reply = current.deliver_fetch_result(
+                            response.document_epoch,
+                            response.fetch_id,
+                            Ok(BridgedFetchResponse {
+                                url: response.url,
+                                status: response.status,
+                                status_text: response.status_text,
+                                response_type: response.response_type,
+                                redirected: response.redirected,
+                                headers: response.headers,
+                                body: response.body,
+                            }),
+                            response.width,
+                            response.height,
+                            response.return_pixels,
+                        );
+                        current
+                            .flush_fetch_messages(&rpc)
+                            .map_err(io::Error::from)?;
+                        reply
+                    }
+                    _ => RendererToBroker::Error {
+                        code: 8,
+                        message: format!(
+                            "fetch response for tab {} without a matching Renderer session",
+                            response.tab_id
+                        ),
+                    },
+                };
+                rpc.send_message(&reply).map_err(io::Error::from)?;
+            }
+            BrokerToRenderer::FetchError {
+                tab_id,
+                document_epoch: response_epoch,
+                fetch_id,
+                message,
+                width,
+                height,
+                return_pixels,
+            } => {
+                let reply = match session.as_mut() {
+                    Some(current) if current.tab_id == tab_id => {
+                        let reply = current.deliver_fetch_result(
+                            response_epoch,
+                            fetch_id,
+                            Err(message),
+                            width,
+                            height,
+                            return_pixels,
+                        );
+                        current
+                            .flush_fetch_messages(&rpc)
+                            .map_err(io::Error::from)?;
+                        reply
+                    }
+                    _ => RendererToBroker::Error {
+                        code: 8,
+                        message: format!(
+                            "fetch error for tab {tab_id} without a matching Renderer session"
+                        ),
+                    },
+                };
                 rpc.send_message(&reply).map_err(io::Error::from)?;
             }
             BrokerToRenderer::ClipboardResponse { .. }
@@ -331,8 +418,13 @@ fn pointer_button_mask(button: u8) -> u8 {
     }
 }
 
+/// A pending AbortSignal-watched fetch keeps the document awake at this
+/// cadence so timeouts fire even though answers arrive from the Broker.
+const BRIDGED_FETCH_SIGNAL_POLL_MS: u32 = 50;
+
 struct RendererSession {
     tab_id: u64,
+    document_epoch: u64,
     document: Document,
     event_loop_epoch: Instant,
     event_loop_now_ms: f64,
@@ -349,6 +441,7 @@ struct RendererSession {
 impl RendererSession {
     fn new(
         tab_id: u64,
+        document_epoch: u64,
         url: &str,
         html: &str,
         css: &str,
@@ -356,19 +449,20 @@ impl RendererSession {
     ) -> Result<Self, String> {
         let document_url =
             Url::parse(url).map_err(|error| format!("invalid document URL: {error}"))?;
-        let mut document = Document::from_html_in_site_with_quiet_console(
+        // The bridge must exist before parsing so bootstrap scripts' fetch()
+        // calls are recorded for the Broker rather than failing offline.
+        let mut document = Document::from_html_for_confined_renderer(
             html,
             &document_url,
             loader,
-            None,
             Some(&document_url),
-            true,
         );
         if !css.trim().is_empty() {
             document.append_stylesheet_text(css);
         }
         Ok(Self {
             tab_id,
+            document_epoch,
             document,
             event_loop_epoch: Instant::now(),
             event_loop_now_ms: 0.0,
@@ -405,14 +499,96 @@ impl RendererSession {
     }
 
     fn next_wakeup_after_ms_at(&self, now_ms: f64) -> Option<u32> {
-        let deadline = self.document.next_wakeup_ms()?;
+        let signal_poll = self
+            .document
+            .has_bridged_fetch_with_signal()
+            .then_some(BRIDGED_FETCH_SIGNAL_POLL_MS);
+        let Some(deadline) = self.document.next_wakeup_ms() else {
+            return signal_poll;
+        };
         let delay = (deadline - now_ms).max(0.0);
         let bounded = if delay.is_finite() {
             delay.ceil()
         } else {
             MAX_RENDERER_WAKEUP_MS as f64
         };
-        Some(bounded.min(MAX_RENDERER_WAKEUP_MS as f64) as u32)
+        let wakeup = bounded.min(MAX_RENDERER_WAKEUP_MS as f64) as u32;
+        Some(signal_poll.map_or(wakeup, |poll| poll.min(wakeup)))
+    }
+
+    /// Send queued fetch traffic to the Broker: aborts first, then requests.
+    fn flush_fetch_messages(&mut self, rpc: &BrokerRpcResourceLoader) -> Result<(), IpcError> {
+        let (aborts, requests) = self.document.take_bridged_fetch_messages();
+        for fetch_id in aborts {
+            rpc.send_message(&RendererToBroker::FetchAbort {
+                tab_id: self.tab_id,
+                document_epoch: self.document_epoch,
+                fetch_id,
+            })?;
+        }
+        for request in requests {
+            let message = RendererToBroker::FetchRequest(Box::new(IpcFetchRequest {
+                tab_id: self.tab_id,
+                document_epoch: self.document_epoch,
+                fetch_id: request.fetch_id,
+                method: request.method,
+                url: request.url,
+                headers: request.headers,
+                body: request.body,
+                mode: request.mode,
+                credentials: request.credentials,
+                redirect: request.redirect,
+                referrer: request.referrer,
+                referrer_policy: request.referrer_policy,
+                integrity: request.integrity,
+            }));
+            match rpc.send_message(&message) {
+                Ok(()) => {}
+                // A request that cannot be framed (oversized body or URL)
+                // never leaves this process; reject it locally instead.
+                Err(
+                    error @ (IpcError::StringTooLong { .. }
+                    | IpcError::TooManyHeaders(_)
+                    | IpcError::InvalidFetchMessage(_)),
+                ) => {
+                    self.document.deliver_bridged_fetch(
+                        request.fetch_id,
+                        Err(format!("TypeError: Failed to fetch: {error}")),
+                    );
+                    self.consume_untrusted_submission();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Settle one bridged fetch with the Broker's answer, then render. The
+    /// answer is an ordinary network task: it is not a user gesture, so any
+    /// form submission it triggers is consumed here like a timer's.
+    fn deliver_fetch_result(
+        &mut self,
+        document_epoch: u64,
+        fetch_id: u64,
+        result: Result<BridgedFetchResponse, String>,
+        width: u32,
+        height: u32,
+        return_pixels: bool,
+    ) -> RendererToBroker {
+        self.run_event_loop_now();
+        if document_epoch == self.document_epoch {
+            self.document.deliver_bridged_fetch(fetch_id, result);
+        }
+        self.consume_untrusted_submission();
+        self.run_event_loop_now();
+        self.render(width, height, return_pixels)
+    }
+
+    fn consume_untrusted_submission(&mut self) {
+        let _ = self
+            .document
+            .run_event_loop(self.event_loop_now_ms)
+            .submission;
     }
 
     fn dispatch_input(
@@ -1307,7 +1483,7 @@ fn render_document_ipc(
     return_pixels: bool,
     loader: &dyn ResourceLoader,
 ) -> RendererToBroker {
-    match RendererSession::new(tab_id, url, html, css, loader) {
+    match RendererSession::new(tab_id, 1, url, html, css, loader) {
         Ok(mut session) => session.render(width, height, return_pixels),
         Err(message) => RendererToBroker::Error { code: 5, message },
     }
@@ -1368,7 +1544,7 @@ mod tests {
     fn test_session(html: &str) -> RendererSession {
         let url = Url::parse("memory://pointer/index.html").unwrap();
         let loader = DefaultLoader::new();
-        RendererSession::new(7, &url.to_string(), html, "", &loader).unwrap()
+        RendererSession::new(7, 1, &url.to_string(), html, "", &loader).unwrap()
     }
 
     fn element_text(session: &RendererSession, selector: &str) -> String {
@@ -1377,6 +1553,149 @@ mod tests {
         crate::script::dom_api::text_content(
             crate::script::dom_api::node_at(&session.document.dom, &path).unwrap(),
         )
+    }
+
+    fn basic_response(body: &str) -> BridgedFetchResponse {
+        BridgedFetchResponse {
+            url: "memory://pointer/api".into(),
+            status: 200,
+            status_text: "OK".into(),
+            response_type: crate::ipc::IpcFetchResponseType::Basic,
+            redirected: false,
+            headers: vec![("x-answer".into(), "42".into())],
+            body: Some(body.as_bytes().to_vec()),
+        }
+    }
+
+    #[test]
+    fn confined_fetch_is_recorded_for_the_broker_not_sent_locally() {
+        let mut session = test_session(
+            "<p id='status'>waiting</p><script>fetch('/api', { method: 'POST', body: 'ping', headers: { 'X-Probe': 'yes', 'Cookie': 'forged=1' }, credentials: 'include', redirect: 'manual', referrerPolicy: 'no-referrer' });</script>",
+        );
+        let (aborts, requests) = session.document.take_bridged_fetch_messages();
+        assert!(aborts.is_empty());
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.fetch_id, 1);
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.url, "memory://pointer/api");
+        assert_eq!(request.body.as_deref(), Some(b"ping".as_slice()));
+        assert!(request
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-probe" && v == "yes"));
+        assert!(
+            !request.headers.iter().any(|(k, _)| k == "cookie"),
+            "the Renderer applies the forbidden-header guard too, but the Broker re-applies it"
+        );
+        assert_eq!(
+            request.credentials,
+            crate::ipc::IpcFetchCredentials::Include
+        );
+        assert_eq!(request.redirect, crate::ipc::IpcFetchRedirect::Manual);
+        assert_eq!(request.referrer_policy, "no-referrer");
+        assert_eq!(session.document.bridged_fetch_count(), 1);
+        assert_eq!(
+            session.next_wakeup_after_ms(),
+            None,
+            "a Broker-owned request needs no Worker wakeups"
+        );
+    }
+
+    #[test]
+    fn broker_answers_settle_text_json_and_headers_as_tasks() {
+        let mut session = test_session(
+            "<p id='status'>waiting</p><script>fetch('/api').then(function (r) { return r.json().then(function (j) { document.getElementById('status').textContent = r.status + ':' + r.headers.get('x-answer') + ':' + r.type + ':' + j.v; }); });</script>",
+        );
+        let _ = session.document.take_bridged_fetch_messages();
+        let reply =
+            session.deliver_fetch_result(1, 1, Ok(basic_response("{\"v\":\"ok\"}")), 64, 48, false);
+        assert!(matches!(reply, RendererToBroker::RenderResult { .. }));
+        assert_eq!(element_text(&session, "#status"), "200:42:basic:ok");
+        assert_eq!(session.document.bridged_fetch_count(), 0);
+    }
+
+    #[test]
+    fn broker_rejections_reject_the_promise_with_the_broker_message() {
+        let mut session = test_session(
+            "<p id='status'>waiting</p><script>fetch('https://other.example/x').catch(function (e) { document.getElementById('status').textContent = String(e); });</script>",
+        );
+        let _ = session.document.take_bridged_fetch_messages();
+        session.deliver_fetch_result(
+            1,
+            1,
+            Err("TypeError: Failed to fetch: blocked by the same-origin policy (CORS)".into()),
+            64,
+            48,
+            false,
+        );
+        assert_eq!(
+            element_text(&session, "#status"),
+            "TypeError: Failed to fetch: blocked by the same-origin policy (CORS)"
+        );
+    }
+
+    #[test]
+    fn opaque_broker_answers_expose_no_internal_state() {
+        let mut session = test_session(
+            "<p id='status'>waiting</p><script>fetch('https://other.example/x', { mode: 'no-cors' }).then(function (r) { return r.text().then(function (t) { document.getElementById('status').textContent = r.type + ':' + r.status + ':' + r.url + ':' + t.length; }); });</script>",
+        );
+        let _ = session.document.take_bridged_fetch_messages();
+        let mut opaque = basic_response("leak");
+        opaque.response_type = crate::ipc::IpcFetchResponseType::Opaque;
+        session.deliver_fetch_result(1, 1, Ok(opaque), 64, 48, false);
+        assert_eq!(element_text(&session, "#status"), "opaque:0::0");
+    }
+
+    #[test]
+    fn stale_epoch_and_unknown_ids_never_settle_a_promise() {
+        let mut session = test_session(
+            "<p id='status'>waiting</p><script>fetch('/api').then(function () { document.getElementById('status').textContent = 'settled'; });</script>",
+        );
+        let _ = session.document.take_bridged_fetch_messages();
+        session.deliver_fetch_result(2, 1, Ok(basic_response("x")), 64, 48, false);
+        session.deliver_fetch_result(1, 99, Ok(basic_response("x")), 64, 48, false);
+        assert_eq!(element_text(&session, "#status"), "waiting");
+        assert_eq!(session.document.bridged_fetch_count(), 1);
+        session.deliver_fetch_result(1, 1, Ok(basic_response("x")), 64, 48, false);
+        assert_eq!(element_text(&session, "#status"), "settled");
+    }
+
+    #[test]
+    fn abort_drops_unsent_requests_and_sends_abort_for_sent_ones() {
+        let mut session = test_session(
+            "<p id='status'>waiting</p><script>var early = new AbortController(); fetch('/early', { signal: early.signal }).catch(function (e) { document.getElementById('status').textContent = String(e); }); early.abort(); var late = new AbortController(); window.lateController = late; fetch('/late', { signal: late.signal }); setTimeout(function () { late.abort(); }, 5);</script>",
+        );
+        assert!(element_text(&session, "#status").starts_with("AbortError"));
+        let (aborts, requests) = session.document.take_bridged_fetch_messages();
+        assert!(
+            aborts.is_empty(),
+            "an unsent aborted request never needs a Broker abort"
+        );
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url, "memory://pointer/late");
+        assert_eq!(
+            session.next_wakeup_after_ms(),
+            Some(BRIDGED_FETCH_SIGNAL_POLL_MS.min(5)),
+            "a signal-watched request keeps the Worker turning"
+        );
+        session.run_event_loop_at(10.0);
+        let (aborts, requests) = session.document.take_bridged_fetch_messages();
+        assert_eq!(aborts, vec![2]);
+        assert!(requests.is_empty());
+        // The late answer for the aborted request is dropped.
+        session.deliver_fetch_result(1, 2, Ok(basic_response("x")), 64, 48, false);
+        assert_eq!(session.document.bridged_fetch_count(), 0);
+    }
+
+    #[test]
+    fn renderer_side_bound_rejects_the_seventh_concurrent_fetch() {
+        let mut session = test_session(
+            "<p id='status'>waiting</p><script>for (var i = 0; i < 6; i++) { fetch('/slow'); } fetch('/slow').catch(function (e) { document.getElementById('status').textContent = String(e); });</script>",
+        );
+        assert!(element_text(&session, "#status").contains("too many requests"));
+        let (_, requests) = session.document.take_bridged_fetch_messages();
+        assert_eq!(requests.len(), crate::net::fetch::MAX_IN_FLIGHT_FETCHES);
     }
 
     #[test]

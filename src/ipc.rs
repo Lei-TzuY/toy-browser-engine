@@ -2,7 +2,7 @@
 //! process and confined Renderer worker processes.
 //!
 //! Security invariants enforced at deserialization time:
-//! - Explicit magic (`TBIP`) and protocol version check (currently `9`).
+//! - Explicit magic (`TBIP`) and protocol version check (currently `10`).
 //! - Separate control-frame (`4 MiB`) and framebuffer (`16 MiB`) size caps
 //!   validated *before* buffer allocation.
 //! - `checked_mul` verification of viewport dimensions against `rgba_pixels.len()`.
@@ -23,7 +23,7 @@ use crate::forms::SubmissionMethod;
 /// Magic header identifying every Toy Browser IPC frame.
 pub const IPC_MAGIC: [u8; 4] = *b"TBIP";
 /// Current wire format version.
-pub const IPC_PROTOCOL_VERSION: u16 = 9;
+pub const IPC_PROTOCOL_VERSION: u16 = 10;
 /// Frame header length: `magic(4) + version(2) + msg_type(2) + payload_len(4)`.
 pub const IPC_HEADER_BYTES: usize = 12;
 
@@ -51,6 +51,24 @@ pub const MAX_IPC_FORM_DATA_BYTES: usize = 256 * 1024;
 pub const MAX_IPC_CLIPBOARD_TEXT_BYTES: usize = 256 * 1024;
 /// Maximum extra headers per subresource request.
 pub const MAX_IPC_HEADER_COUNT: usize = 32;
+/// Maximum request body bytes a Renderer may hand to the Broker for one `fetch()`.
+pub const MAX_IPC_FETCH_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum response body bytes the Broker will return for one `fetch()`.
+pub const MAX_IPC_FETCH_RESPONSE_BODY_BYTES: usize = MAX_IPC_SUBRESOURCE_BYTES;
+/// Maximum response header fields carried back to the Renderer for one `fetch()`.
+pub const MAX_IPC_FETCH_RESPONSE_HEADER_COUNT: usize = 128;
+/// Maximum bytes in one fetch header field name.
+pub const MAX_IPC_FETCH_HEADER_NAME_BYTES: usize = 256;
+/// Maximum bytes in one fetch header field value.
+pub const MAX_IPC_FETCH_HEADER_VALUE_BYTES: usize = 8 * 1024;
+/// Maximum bytes in a `fetch()` rejection message.
+pub const MAX_IPC_FETCH_ERROR_BYTES: usize = 4096;
+/// Maximum bytes in a response status text.
+pub const MAX_IPC_FETCH_STATUS_TEXT_BYTES: usize = 1024;
+/// Maximum bytes in a request method token.
+pub const MAX_IPC_FETCH_METHOD_BYTES: usize = 16;
+/// Maximum bytes in Referrer-Policy or SRI integrity request metadata.
+pub const MAX_IPC_FETCH_METADATA_BYTES: usize = 1024;
 /// Maximum total size allowed on wire for `MSG_RENDER_RESULT` (pixels + metadata).
 pub const MAX_RENDER_RESULT_WIRE_BYTES: usize = MAX_IPC_FRAMEBUFFER_BYTES + 65_536;
 /// Maximum Broker scheduling delay accepted from an untrusted Renderer.
@@ -67,6 +85,8 @@ pub const MSG_SUBRESOURCE_DENIED: u16 = 0x0004;
 pub const MSG_SHUTDOWN: u16 = 0x0005;
 pub const MSG_DISPATCH_INPUT: u16 = 0x0006;
 pub const MSG_CLIPBOARD_RESPONSE: u16 = 0x0007;
+pub const MSG_FETCH_RESPONSE: u16 = 0x0008;
+pub const MSG_FETCH_ERROR: u16 = 0x0009;
 
 pub const MSG_PONG: u16 = 0x0011;
 pub const MSG_REQUEST_SUBRESOURCE: u16 = 0x0012;
@@ -76,6 +96,8 @@ pub const MSG_SHUTDOWN_ACK: u16 = 0x0015;
 pub const MSG_NAVIGATION_REQUEST: u16 = 0x0016;
 pub const MSG_FORM_SUBMISSION: u16 = 0x0017;
 pub const MSG_CLIPBOARD_REQUEST: u16 = 0x0018;
+pub const MSG_FETCH_REQUEST: u16 = 0x0019;
+pub const MSG_FETCH_ABORT: u16 = 0x001A;
 
 /// First reserved over-privileged opcode (always rejected by Broker).
 pub const MSG_PRIVILEGED_MIN: u16 = 0xFF00;
@@ -114,6 +136,7 @@ pub enum IpcError {
     InvalidClipboardMessage(String),
     InvalidInputEvent(String),
     InvalidWakeupHint(u32),
+    InvalidFetchMessage(String),
     TimedOut(Duration),
     BrokenPipe(String),
 }
@@ -163,6 +186,9 @@ impl fmt::Display for IpcError {
                 f,
                 "Renderer wakeup hint {ms} ms exceeds maximum {MAX_RENDERER_WAKEUP_MS} ms"
             ),
+            IpcError::InvalidFetchMessage(message) => {
+                write!(f, "invalid IPC fetch message: {message}")
+            }
             IpcError::TimedOut(d) => {
                 write!(f, "IPC operation timed out after {} ms", d.as_millis())
             }
@@ -253,6 +279,92 @@ pub enum ClipboardOperation {
     Paste,
 }
 
+/// Fetch request mode carried by a Renderer `fetch()` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpcFetchMode {
+    Cors,
+    SameOrigin,
+    NoCors,
+}
+
+/// Fetch credentials mode carried by a Renderer `fetch()` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpcFetchCredentials {
+    SameOrigin,
+    Omit,
+    Include,
+}
+
+/// Fetch redirect mode carried by a Renderer `fetch()` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpcFetchRedirect {
+    Follow,
+    Error,
+    Manual,
+}
+
+/// Script-visible response type of a Broker-filtered `fetch()` response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpcFetchResponseType {
+    Basic,
+    Cors,
+    Opaque,
+    OpaqueRedirect,
+}
+
+impl IpcFetchResponseType {
+    pub const fn is_opaque(self) -> bool {
+        matches!(
+            self,
+            IpcFetchResponseType::Opaque | IpcFetchResponseType::OpaqueRedirect
+        )
+    }
+}
+
+/// One Renderer `fetch()` request. The Renderer describes *what* script asked
+/// for; every policy decision (origin, CORS, credentials, cookies, HSTS,
+/// redirects, CORP/COEP, Integrity-Policy, SRI) is re-derived by the Broker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcFetchRequest {
+    pub tab_id: u64,
+    /// Renderer document epoch: the number of `RenderDocument` messages this
+    /// Worker process has accepted. The Broker tracks the same count.
+    pub document_epoch: u64,
+    /// Renderer-allocated, strictly increasing per document epoch; never 0.
+    pub fetch_id: u64,
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub mode: IpcFetchMode,
+    pub credentials: IpcFetchCredentials,
+    pub redirect: IpcFetchRedirect,
+    /// `about:client`, the empty string (no referrer) or an absolute URL.
+    pub referrer: String,
+    /// Empty string means inherit the committed document policy.
+    pub referrer_policy: String,
+    pub integrity: String,
+}
+
+/// A Broker-filtered `fetch()` response. Opaque responses never carry a URL,
+/// status, header or body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcFetchResponse {
+    pub tab_id: u64,
+    pub document_epoch: u64,
+    pub fetch_id: u64,
+    pub url: String,
+    pub status: u16,
+    pub status_text: String,
+    pub response_type: IpcFetchResponseType,
+    pub redirected: bool,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+    pub return_pixels: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrokerToRenderer {
     Ping {
@@ -292,6 +404,19 @@ pub enum BrokerToRenderer {
     SubresourceDenied {
         request_id: u64,
         reason: String,
+    },
+    /// Settle one Renderer `fetch()` with a Broker-filtered response. The
+    /// Worker replies with a `RenderResult`, like an event-loop Tick.
+    FetchResponse(Box<IpcFetchResponse>),
+    /// Reject one Renderer `fetch()`. The Worker replies with a `RenderResult`.
+    FetchError {
+        tab_id: u64,
+        document_epoch: u64,
+        fetch_id: u64,
+        message: String,
+        width: u32,
+        height: u32,
+        return_pixels: bool,
     },
     Shutdown,
 }
@@ -344,6 +469,14 @@ pub enum RendererToBroker {
         next_wakeup_ms: Option<u32>,
         sha256_hex: String,
         rgba_pixels: Vec<u8>,
+    },
+    /// Asynchronous `fetch()` request; the Broker never answers it inline.
+    FetchRequest(Box<IpcFetchRequest>),
+    /// Script no longer wants the answer to an earlier `FetchRequest`.
+    FetchAbort {
+        tab_id: u64,
+        document_epoch: u64,
+        fetch_id: u64,
     },
     Error {
         code: u16,
@@ -767,6 +900,216 @@ fn decode_renderer_input_event(cur: &mut ReaderCursor<'_>) -> Result<RendererInp
     }
 }
 
+// ── Fetch payload helpers ───────────────────────────────────────────────────
+
+fn fetch_error(message: impl Into<String>) -> IpcError {
+    IpcError::InvalidFetchMessage(message.into())
+}
+
+fn read_flag(cur: &mut ReaderCursor<'_>, what: &str) -> Result<bool, IpcError> {
+    match cur.read_u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(fetch_error(format!("{what} flag must be 0 or 1"))),
+    }
+}
+
+fn fetch_mode_tag(mode: IpcFetchMode) -> u8 {
+    match mode {
+        IpcFetchMode::Cors => 0,
+        IpcFetchMode::SameOrigin => 1,
+        IpcFetchMode::NoCors => 2,
+    }
+}
+
+fn fetch_mode_from_tag(tag: u8) -> Result<IpcFetchMode, IpcError> {
+    match tag {
+        0 => Ok(IpcFetchMode::Cors),
+        1 => Ok(IpcFetchMode::SameOrigin),
+        2 => Ok(IpcFetchMode::NoCors),
+        _ => Err(fetch_error(format!("unknown request mode tag {tag}"))),
+    }
+}
+
+fn fetch_credentials_tag(credentials: IpcFetchCredentials) -> u8 {
+    match credentials {
+        IpcFetchCredentials::SameOrigin => 0,
+        IpcFetchCredentials::Omit => 1,
+        IpcFetchCredentials::Include => 2,
+    }
+}
+
+fn fetch_credentials_from_tag(tag: u8) -> Result<IpcFetchCredentials, IpcError> {
+    match tag {
+        0 => Ok(IpcFetchCredentials::SameOrigin),
+        1 => Ok(IpcFetchCredentials::Omit),
+        2 => Ok(IpcFetchCredentials::Include),
+        _ => Err(fetch_error(format!("unknown credentials mode tag {tag}"))),
+    }
+}
+
+fn fetch_redirect_tag(redirect: IpcFetchRedirect) -> u8 {
+    match redirect {
+        IpcFetchRedirect::Follow => 0,
+        IpcFetchRedirect::Error => 1,
+        IpcFetchRedirect::Manual => 2,
+    }
+}
+
+fn fetch_redirect_from_tag(tag: u8) -> Result<IpcFetchRedirect, IpcError> {
+    match tag {
+        0 => Ok(IpcFetchRedirect::Follow),
+        1 => Ok(IpcFetchRedirect::Error),
+        2 => Ok(IpcFetchRedirect::Manual),
+        _ => Err(fetch_error(format!("unknown redirect mode tag {tag}"))),
+    }
+}
+
+fn fetch_response_type_tag(response_type: IpcFetchResponseType) -> u8 {
+    match response_type {
+        IpcFetchResponseType::Basic => 0,
+        IpcFetchResponseType::Cors => 1,
+        IpcFetchResponseType::Opaque => 2,
+        IpcFetchResponseType::OpaqueRedirect => 3,
+    }
+}
+
+fn fetch_response_type_from_tag(tag: u8) -> Result<IpcFetchResponseType, IpcError> {
+    match tag {
+        0 => Ok(IpcFetchResponseType::Basic),
+        1 => Ok(IpcFetchResponseType::Cors),
+        2 => Ok(IpcFetchResponseType::Opaque),
+        3 => Ok(IpcFetchResponseType::OpaqueRedirect),
+        _ => Err(fetch_error(format!("unknown response type tag {tag}"))),
+    }
+}
+
+fn check_len(len: usize, max: usize) -> Result<(), IpcError> {
+    if len > max {
+        Err(IpcError::StringTooLong { len, max })
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_fetch_headers(headers: &[(String, String)], max_count: usize) -> Result<(), IpcError> {
+    if headers.len() > max_count {
+        return Err(IpcError::TooManyHeaders(headers.len()));
+    }
+    for (name, value) in headers {
+        check_len(name.len(), MAX_IPC_FETCH_HEADER_NAME_BYTES)?;
+        check_len(value.len(), MAX_IPC_FETCH_HEADER_VALUE_BYTES)?;
+        if name.is_empty() {
+            return Err(fetch_error("empty header name"));
+        }
+    }
+    Ok(())
+}
+
+fn write_fetch_headers(out: &mut Vec<u8>, headers: &[(String, String)]) {
+    out.extend_from_slice(&(headers.len() as u16).to_le_bytes());
+    for (name, value) in headers {
+        write_str(out, name);
+        write_str(out, value);
+    }
+}
+
+fn read_fetch_headers(
+    cur: &mut ReaderCursor<'_>,
+    max_count: usize,
+) -> Result<Vec<(String, String)>, IpcError> {
+    let count = cur.read_u16()? as usize;
+    if count > max_count {
+        return Err(IpcError::TooManyHeaders(count));
+    }
+    let mut headers = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = cur.read_str(MAX_IPC_FETCH_HEADER_NAME_BYTES)?;
+        let value = cur.read_str(MAX_IPC_FETCH_HEADER_VALUE_BYTES)?;
+        headers.push((name, value));
+    }
+    validate_fetch_headers(&headers, max_count)?;
+    Ok(headers)
+}
+
+fn write_optional_bytes(out: &mut Vec<u8>, bytes: &Option<Vec<u8>>) {
+    match bytes {
+        Some(bytes) => {
+            out.push(1);
+            write_bytes(out, bytes);
+        }
+        None => out.push(0),
+    }
+}
+
+fn read_optional_bytes(
+    cur: &mut ReaderCursor<'_>,
+    max: usize,
+) -> Result<Option<Vec<u8>>, IpcError> {
+    match cur.read_u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(cur.read_bytes(max)?)),
+        tag => Err(fetch_error(format!("invalid body option tag {tag}"))),
+    }
+}
+
+/// Shape checks shared by the encoder and the Broker-side decoder. They are
+/// wire hygiene only; the Broker still applies every Fetch policy afterwards.
+pub fn validate_fetch_request(request: &IpcFetchRequest) -> Result<(), IpcError> {
+    if request.fetch_id == 0 {
+        return Err(fetch_error("fetch id 0 is reserved"));
+    }
+    check_len(request.method.len(), MAX_IPC_FETCH_METHOD_BYTES)?;
+    if request.method.is_empty() || !request.method.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(fetch_error("method must be a non-empty ASCII token"));
+    }
+    check_len(request.url.len(), MAX_IPC_URL_BYTES)?;
+    if request.url.is_empty() {
+        return Err(fetch_error("empty request URL"));
+    }
+    validate_fetch_headers(&request.headers, MAX_IPC_HEADER_COUNT)?;
+    if let Some(body) = &request.body {
+        check_len(body.len(), MAX_IPC_FETCH_REQUEST_BODY_BYTES)?;
+    }
+    check_len(request.referrer.len(), MAX_IPC_URL_BYTES)?;
+    check_len(request.referrer_policy.len(), MAX_IPC_FETCH_METADATA_BYTES)?;
+    check_len(request.integrity.len(), MAX_IPC_FETCH_METADATA_BYTES)?;
+    Ok(())
+}
+
+/// Shape checks for a Broker-filtered response. An opaque filtered response
+/// must not carry any internal response state across the process boundary.
+pub fn validate_fetch_response(response: &IpcFetchResponse) -> Result<(), IpcError> {
+    if response.fetch_id == 0 {
+        return Err(fetch_error("fetch id 0 is reserved"));
+    }
+    let _ = checked_rgba_len(response.width, response.height)?;
+    check_len(response.url.len(), MAX_IPC_URL_BYTES)?;
+    check_len(response.status_text.len(), MAX_IPC_FETCH_STATUS_TEXT_BYTES)?;
+    validate_fetch_headers(&response.headers, MAX_IPC_FETCH_RESPONSE_HEADER_COUNT)?;
+    if let Some(body) = &response.body {
+        check_len(body.len(), MAX_IPC_FETCH_RESPONSE_BODY_BYTES)?;
+    }
+    if response.response_type.is_opaque() {
+        if response.status != 0
+            || !response.url.is_empty()
+            || !response.status_text.is_empty()
+            || response.redirected
+            || !response.headers.is_empty()
+            || response.body.is_some()
+        {
+            return Err(fetch_error(
+                "opaque responses must not expose internal state",
+            ));
+        }
+    } else if !(100..=599).contains(&response.status) || response.url.is_empty() {
+        return Err(fetch_error(
+            "non-opaque response needs a URL and HTTP status",
+        ));
+    }
+    Ok(())
+}
+
 // ── Serialization & Deserialization ─────────────────────────────────────────
 
 pub fn send_broker_message<W: Write>(
@@ -933,6 +1276,46 @@ pub fn encode_broker_message(msg: &BrokerToRenderer) -> Result<(u16, Vec<u8>), I
             write_str(&mut out, reason);
             Ok((MSG_SUBRESOURCE_DENIED, out))
         }
+        BrokerToRenderer::FetchResponse(response) => {
+            validate_fetch_response(response)?;
+            out.extend_from_slice(&response.tab_id.to_le_bytes());
+            out.extend_from_slice(&response.document_epoch.to_le_bytes());
+            out.extend_from_slice(&response.fetch_id.to_le_bytes());
+            write_str(&mut out, &response.url);
+            out.extend_from_slice(&response.status.to_le_bytes());
+            write_str(&mut out, &response.status_text);
+            out.push(fetch_response_type_tag(response.response_type));
+            out.push(u8::from(response.redirected));
+            write_fetch_headers(&mut out, &response.headers);
+            write_optional_bytes(&mut out, &response.body);
+            out.extend_from_slice(&response.width.to_le_bytes());
+            out.extend_from_slice(&response.height.to_le_bytes());
+            out.push(u8::from(response.return_pixels));
+            Ok((MSG_FETCH_RESPONSE, out))
+        }
+        BrokerToRenderer::FetchError {
+            tab_id,
+            document_epoch,
+            fetch_id,
+            message,
+            width,
+            height,
+            return_pixels,
+        } => {
+            if *fetch_id == 0 {
+                return Err(fetch_error("fetch id 0 is reserved"));
+            }
+            check_len(message.len(), MAX_IPC_FETCH_ERROR_BYTES)?;
+            let _ = checked_rgba_len(*width, *height)?;
+            out.extend_from_slice(&tab_id.to_le_bytes());
+            out.extend_from_slice(&document_epoch.to_le_bytes());
+            out.extend_from_slice(&fetch_id.to_le_bytes());
+            write_str(&mut out, message);
+            out.extend_from_slice(&width.to_le_bytes());
+            out.extend_from_slice(&height.to_le_bytes());
+            out.push(u8::from(*return_pixels));
+            Ok((MSG_FETCH_ERROR, out))
+        }
         BrokerToRenderer::Shutdown => Ok((MSG_SHUTDOWN, out)),
     }
 }
@@ -1065,6 +1448,60 @@ pub fn decode_broker_message(frame: &RawFrame) -> Result<BrokerToRenderer, IpcEr
             let request_id = cur.read_u64()?;
             let reason = cur.read_str(4096)?;
             BrokerToRenderer::SubresourceDenied { request_id, reason }
+        }
+        MSG_FETCH_RESPONSE => {
+            let tab_id = cur.read_u64()?;
+            let document_epoch = cur.read_u64()?;
+            let fetch_id = cur.read_u64()?;
+            let url = cur.read_str(MAX_IPC_URL_BYTES)?;
+            let status = cur.read_u16()?;
+            let status_text = cur.read_str(MAX_IPC_FETCH_STATUS_TEXT_BYTES)?;
+            let response_type = fetch_response_type_from_tag(cur.read_u8()?)?;
+            let redirected = read_flag(&mut cur, "redirected")?;
+            let headers = read_fetch_headers(&mut cur, MAX_IPC_FETCH_RESPONSE_HEADER_COUNT)?;
+            let body = read_optional_bytes(&mut cur, MAX_IPC_FETCH_RESPONSE_BODY_BYTES)?;
+            let width = cur.read_u32()?;
+            let height = cur.read_u32()?;
+            let return_pixels = read_flag(&mut cur, "return_pixels")?;
+            let response = IpcFetchResponse {
+                tab_id,
+                document_epoch,
+                fetch_id,
+                url,
+                status,
+                status_text,
+                response_type,
+                redirected,
+                headers,
+                body,
+                width,
+                height,
+                return_pixels,
+            };
+            validate_fetch_response(&response)?;
+            BrokerToRenderer::FetchResponse(Box::new(response))
+        }
+        MSG_FETCH_ERROR => {
+            let tab_id = cur.read_u64()?;
+            let document_epoch = cur.read_u64()?;
+            let fetch_id = cur.read_u64()?;
+            let message = cur.read_str(MAX_IPC_FETCH_ERROR_BYTES)?;
+            let width = cur.read_u32()?;
+            let height = cur.read_u32()?;
+            let _ = checked_rgba_len(width, height)?;
+            let return_pixels = read_flag(&mut cur, "return_pixels")?;
+            if fetch_id == 0 {
+                return Err(fetch_error("fetch id 0 is reserved"));
+            }
+            BrokerToRenderer::FetchError {
+                tab_id,
+                document_epoch,
+                fetch_id,
+                message,
+                width,
+                height,
+                return_pixels,
+            }
         }
         MSG_SHUTDOWN => BrokerToRenderer::Shutdown,
         other if other >= MSG_PRIVILEGED_MIN => return Err(IpcError::UnauthorizedMessage(other)),
@@ -1287,6 +1724,36 @@ pub fn encode_renderer_message(msg: &RendererToBroker) -> Result<(u16, Vec<u8>),
             write_bytes(&mut out, rgba_pixels);
             Ok((MSG_RENDER_RESULT, out))
         }
+        RendererToBroker::FetchRequest(request) => {
+            validate_fetch_request(request)?;
+            out.extend_from_slice(&request.tab_id.to_le_bytes());
+            out.extend_from_slice(&request.document_epoch.to_le_bytes());
+            out.extend_from_slice(&request.fetch_id.to_le_bytes());
+            write_str(&mut out, &request.method);
+            write_str(&mut out, &request.url);
+            write_fetch_headers(&mut out, &request.headers);
+            write_optional_bytes(&mut out, &request.body);
+            out.push(fetch_mode_tag(request.mode));
+            out.push(fetch_credentials_tag(request.credentials));
+            out.push(fetch_redirect_tag(request.redirect));
+            write_str(&mut out, &request.referrer);
+            write_str(&mut out, &request.referrer_policy);
+            write_str(&mut out, &request.integrity);
+            Ok((MSG_FETCH_REQUEST, out))
+        }
+        RendererToBroker::FetchAbort {
+            tab_id,
+            document_epoch,
+            fetch_id,
+        } => {
+            if *fetch_id == 0 {
+                return Err(fetch_error("fetch id 0 is reserved"));
+            }
+            out.extend_from_slice(&tab_id.to_le_bytes());
+            out.extend_from_slice(&document_epoch.to_le_bytes());
+            out.extend_from_slice(&fetch_id.to_le_bytes());
+            Ok((MSG_FETCH_ABORT, out))
+        }
         RendererToBroker::Error { code, message } => {
             if message.len() > 8192 {
                 return Err(IpcError::StringTooLong {
@@ -1488,13 +1955,60 @@ pub fn decode_renderer_message(frame: &RawFrame) -> Result<RendererToBroker, Ipc
             let message = cur.read_str(8192)?;
             RendererToBroker::Error { code, message }
         }
+        MSG_FETCH_REQUEST => {
+            let tab_id = cur.read_u64()?;
+            let document_epoch = cur.read_u64()?;
+            let fetch_id = cur.read_u64()?;
+            let method = cur.read_str(MAX_IPC_FETCH_METHOD_BYTES)?;
+            let url = cur.read_str(MAX_IPC_URL_BYTES)?;
+            let headers = read_fetch_headers(&mut cur, MAX_IPC_HEADER_COUNT)?;
+            let body = read_optional_bytes(&mut cur, MAX_IPC_FETCH_REQUEST_BODY_BYTES)?;
+            let mode = fetch_mode_from_tag(cur.read_u8()?)?;
+            let credentials = fetch_credentials_from_tag(cur.read_u8()?)?;
+            let redirect = fetch_redirect_from_tag(cur.read_u8()?)?;
+            let referrer = cur.read_str(MAX_IPC_URL_BYTES)?;
+            let referrer_policy = cur.read_str(MAX_IPC_FETCH_METADATA_BYTES)?;
+            let integrity = cur.read_str(MAX_IPC_FETCH_METADATA_BYTES)?;
+            let request = IpcFetchRequest {
+                tab_id,
+                document_epoch,
+                fetch_id,
+                method,
+                url,
+                headers,
+                body,
+                mode,
+                credentials,
+                redirect,
+                referrer,
+                referrer_policy,
+                integrity,
+            };
+            validate_fetch_request(&request)?;
+            RendererToBroker::FetchRequest(Box::new(request))
+        }
+        MSG_FETCH_ABORT => {
+            let tab_id = cur.read_u64()?;
+            let document_epoch = cur.read_u64()?;
+            let fetch_id = cur.read_u64()?;
+            if fetch_id == 0 {
+                return Err(fetch_error("fetch id 0 is reserved"));
+            }
+            RendererToBroker::FetchAbort {
+                tab_id,
+                document_epoch,
+                fetch_id,
+            }
+        }
         MSG_SHUTDOWN_ACK => RendererToBroker::ShutdownAck,
         MSG_PING
         | MSG_RENDER_DOCUMENT
         | MSG_SUBRESOURCE_RESPONSE
         | MSG_SUBRESOURCE_DENIED
         | MSG_SHUTDOWN
-        | MSG_CLIPBOARD_RESPONSE => return Err(IpcError::UnauthorizedMessage(frame.msg_type)),
+        | MSG_CLIPBOARD_RESPONSE
+        | MSG_FETCH_RESPONSE
+        | MSG_FETCH_ERROR => return Err(IpcError::UnauthorizedMessage(frame.msg_type)),
         other if other >= MSG_PRIVILEGED_MIN => return Err(IpcError::UnauthorizedMessage(other)),
         other => return Err(IpcError::UnknownMessageType(other)),
     };
@@ -2038,7 +2552,7 @@ mod tests {
         ));
 
         // Over-privileged opcode 0xFF01
-        let priv_op = [b'T', b'B', b'I', b'P', 9, 0, 0x01, 0xFF, 0, 0, 0, 0];
+        let priv_op = [b'T', b'B', b'I', b'P', 10, 0, 0x01, 0xFF, 0, 0, 0, 0];
         assert!(matches!(
             read_raw_frame(&mut priv_op.as_slice()),
             Err(IpcError::UnauthorizedMessage(0xFF01))
@@ -2046,7 +2560,7 @@ mod tests {
 
         // Oversized control payload 0xFFFF_FFFF rejected BEFORE allocation
         let huge = [
-            b'T', b'B', b'I', b'P', 9, 0, 0x14, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+            b'T', b'B', b'I', b'P', 10, 0, 0x14, 0, 0xFF, 0xFF, 0xFF, 0xFF,
         ];
         assert!(matches!(
             read_raw_frame(&mut huge.as_slice()),
@@ -2093,5 +2607,198 @@ mod tests {
                 actual: 3
             })
         ));
+    }
+
+    fn sample_fetch_request() -> IpcFetchRequest {
+        IpcFetchRequest {
+            tab_id: 4,
+            document_epoch: 2,
+            fetch_id: 9,
+            method: "POST".into(),
+            url: "https://app.example/api".into(),
+            headers: vec![("content-type".into(), "text/plain".into())],
+            body: Some(b"payload".to_vec()),
+            mode: IpcFetchMode::Cors,
+            credentials: IpcFetchCredentials::Include,
+            redirect: IpcFetchRedirect::Manual,
+            referrer: "about:client".into(),
+            referrer_policy: "no-referrer".into(),
+            integrity: "sha256-abc".into(),
+        }
+    }
+
+    fn sample_fetch_response() -> IpcFetchResponse {
+        IpcFetchResponse {
+            tab_id: 4,
+            document_epoch: 2,
+            fetch_id: 9,
+            url: "https://app.example/api".into(),
+            status: 200,
+            status_text: "OK".into(),
+            response_type: IpcFetchResponseType::Cors,
+            redirected: true,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Some(b"{}".to_vec()),
+            width: 64,
+            height: 32,
+            return_pixels: true,
+        }
+    }
+
+    fn renderer_roundtrip(message: &RendererToBroker) -> Result<RendererToBroker, IpcError> {
+        let (msg_type, payload) = encode_renderer_message(message)?;
+        decode_renderer_message(&RawFrame { msg_type, payload })
+    }
+
+    fn broker_roundtrip(message: &BrokerToRenderer) -> Result<BrokerToRenderer, IpcError> {
+        let (msg_type, payload) = encode_broker_message(message)?;
+        decode_broker_message(&RawFrame { msg_type, payload })
+    }
+
+    #[test]
+    fn roundtrip_v10_fetch_messages() {
+        let request = RendererToBroker::FetchRequest(Box::new(sample_fetch_request()));
+        assert_eq!(renderer_roundtrip(&request).unwrap(), request);
+        let abort = RendererToBroker::FetchAbort {
+            tab_id: 4,
+            document_epoch: 2,
+            fetch_id: 9,
+        };
+        assert_eq!(renderer_roundtrip(&abort).unwrap(), abort);
+        let response = BrokerToRenderer::FetchResponse(Box::new(sample_fetch_response()));
+        assert_eq!(broker_roundtrip(&response).unwrap(), response);
+        let error = BrokerToRenderer::FetchError {
+            tab_id: 4,
+            document_epoch: 2,
+            fetch_id: 9,
+            message: "TypeError: Failed to fetch".into(),
+            width: 64,
+            height: 32,
+            return_pixels: false,
+        };
+        assert_eq!(broker_roundtrip(&error).unwrap(), error);
+        let mut opaque = sample_fetch_response();
+        opaque.response_type = IpcFetchResponseType::Opaque;
+        opaque.url.clear();
+        opaque.status = 0;
+        opaque.status_text.clear();
+        opaque.redirected = false;
+        opaque.headers.clear();
+        opaque.body = None;
+        let opaque = BrokerToRenderer::FetchResponse(Box::new(opaque));
+        assert_eq!(broker_roundtrip(&opaque).unwrap(), opaque);
+    }
+
+    #[test]
+    fn fetch_messages_are_direction_checked() {
+        let (msg_type, payload) = encode_renderer_message(&RendererToBroker::FetchRequest(
+            Box::new(sample_fetch_request()),
+        ))
+        .unwrap();
+        assert!(matches!(
+            decode_broker_message(&RawFrame { msg_type, payload }),
+            Err(IpcError::UnknownMessageType(MSG_FETCH_REQUEST))
+        ));
+        let (msg_type, payload) = encode_broker_message(&BrokerToRenderer::FetchResponse(
+            Box::new(sample_fetch_response()),
+        ))
+        .unwrap();
+        assert!(matches!(
+            decode_renderer_message(&RawFrame { msg_type, payload }),
+            Err(IpcError::UnauthorizedMessage(MSG_FETCH_RESPONSE))
+        ));
+    }
+
+    #[test]
+    fn malformed_fetch_requests_fail_closed() {
+        let mut zero_id = sample_fetch_request();
+        zero_id.fetch_id = 0;
+        assert!(
+            encode_renderer_message(&RendererToBroker::FetchRequest(Box::new(zero_id))).is_err()
+        );
+
+        let mut bad_method = sample_fetch_request();
+        bad_method.method = "GET\r\nX".into();
+        assert!(validate_fetch_request(&bad_method).is_err());
+
+        let mut long_url = sample_fetch_request();
+        long_url.url = format!("https://a.example/{}", "x".repeat(MAX_IPC_URL_BYTES));
+        assert!(validate_fetch_request(&long_url).is_err());
+
+        let mut headers = sample_fetch_request();
+        headers.headers = (0..=MAX_IPC_HEADER_COUNT)
+            .map(|i| (format!("x-{i}"), "v".into()))
+            .collect();
+        assert!(matches!(
+            validate_fetch_request(&headers),
+            Err(IpcError::TooManyHeaders(_))
+        ));
+
+        let mut body = sample_fetch_request();
+        body.body = Some(vec![0; MAX_IPC_FETCH_REQUEST_BODY_BYTES + 1]);
+        assert!(validate_fetch_request(&body).is_err());
+
+        // Unknown enum tags and non-boolean flags are rejected by the decoder.
+        let (msg_type, mut payload) = encode_renderer_message(&RendererToBroker::FetchRequest(
+            Box::new(sample_fetch_request()),
+        ))
+        .unwrap();
+        let request = sample_fetch_request();
+        let tail = 4
+            + request.referrer.len()
+            + 4
+            + request.referrer_policy.len()
+            + 4
+            + request.integrity.len();
+        let mode_index = payload.len() - tail - 3;
+        payload[mode_index] = 9;
+        assert!(matches!(
+            decode_renderer_message(&RawFrame { msg_type, payload }),
+            Err(IpcError::InvalidFetchMessage(_))
+        ));
+
+        // A declared body length beyond the cap is refused before allocation.
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&4u64.to_le_bytes());
+        truncated.extend_from_slice(&2u64.to_le_bytes());
+        truncated.extend_from_slice(&9u64.to_le_bytes());
+        write_str(&mut truncated, "GET");
+        write_str(&mut truncated, "https://a.example/");
+        truncated.extend_from_slice(&0u16.to_le_bytes());
+        truncated.push(1);
+        truncated.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_renderer_message(&RawFrame {
+                msg_type: MSG_FETCH_REQUEST,
+                payload: truncated,
+            }),
+            Err(IpcError::StringTooLong { .. })
+        ));
+    }
+
+    #[test]
+    fn opaque_fetch_responses_cannot_carry_internal_state() {
+        let mut leaky = sample_fetch_response();
+        leaky.response_type = IpcFetchResponseType::Opaque;
+        leaky.status = 0;
+        leaky.url.clear();
+        leaky.status_text.clear();
+        leaky.redirected = false;
+        leaky.headers.clear();
+        // The body is still present: an opaque filtered response must be empty.
+        assert!(matches!(
+            encode_broker_message(&BrokerToRenderer::FetchResponse(Box::new(leaky.clone()))),
+            Err(IpcError::InvalidFetchMessage(_))
+        ));
+        leaky.body = None;
+        leaky.headers = vec![("x-secret".into(), "1".into())];
+        assert!(validate_fetch_response(&leaky).is_err());
+
+        let mut bad_status = sample_fetch_response();
+        bad_status.status = 0;
+        assert!(validate_fetch_response(&bad_status).is_err());
+        let mut huge = sample_fetch_response();
+        huge.body = Some(vec![0; MAX_IPC_FETCH_RESPONSE_BODY_BYTES + 1]);
+        assert!(validate_fetch_response(&huge).is_err());
     }
 }

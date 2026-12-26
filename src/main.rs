@@ -819,10 +819,47 @@ fn sandboxed_tab_context(tab: &tabs::Tab) -> (TabSecurityContext, BrokerResource
     .with_committed_policies(
         tab.browser.document_policy_container(),
         tab.browser.integrity_policy_container(),
-    );
+    )
+    .with_document_generation(tab.browser.renderer_generation());
     let mediator = BrokerResourceMediator::new(tab.browser.loader_arc())
         .with_reporting(tab.browser.reporting_coordinator_handle());
     (ctx, mediator)
+}
+
+/// Upper bound on `fetch()` answers delivered to one tab per window frame, so
+/// a page that keeps its request budget full cannot starve input handling.
+const MAX_SANDBOX_FETCH_DELIVERIES_PER_FRAME: usize = 4;
+
+/// Run a tab's queued Renderer `fetch()` requests through its Broker session
+/// and deliver the answers that are ready.
+fn pump_sandboxed_fetches(
+    pool: &mut TabRendererPool,
+    tab: &mut tabs::Tab,
+    width: usize,
+    height: usize,
+) -> Result<Option<TabRenderOutcome>, String> {
+    if let Some(host) = pool.renderer_fetch_host_mut(tab.id) {
+        tab.browser.pump_renderer_fetches(host);
+    }
+    let mut latest = None;
+    for _ in 0..MAX_SANDBOX_FETCH_DELIVERIES_PER_FRAME {
+        if !pool.has_renderer_fetch_results(tab.id) {
+            break;
+        }
+        let (ctx, mediator) = sandboxed_tab_context(tab);
+        match pool.deliver_renderer_fetch_result(
+            tab.id,
+            &ctx,
+            Some(&mediator),
+            width as u32,
+            height as u32,
+            true,
+        )? {
+            Some(rendered) => latest = Some(rendered),
+            None => break,
+        }
+    }
+    Ok(latest)
 }
 
 fn render_sandboxed_tab(
@@ -915,7 +952,8 @@ fn render_browser_sandboxed(
     .with_committed_policies(
         browser.document_policy_container(),
         browser.integrity_policy_container(),
-    );
+    )
+    .with_document_generation(browser.renderer_generation());
     let mediator = BrokerResourceMediator::new(browser.loader_arc())
         .with_reporting(browser.reporting_coordinator_handle());
     let outcome = pool.render_tab(
@@ -1336,6 +1374,42 @@ fn run_window(
                             renderer_tabs.remove(&tab_id);
                             sandbox_wakeups.remove(&tab_id);
                         }
+                    }
+                }
+            }
+
+            // Broker-mediated fetch() answers are ordinary network tasks for
+            // every tab with a live Renderer document, active or not.
+            for tab in tabs.iter_mut() {
+                let tab_id = tab.id;
+                if !tab.browser.is_renderer_only() || !renderer_tabs.contains(&tab_id) {
+                    continue;
+                }
+                match pump_sandboxed_fetches(pool, tab, width, height) {
+                    Ok(Some(rendered)) => {
+                        update_sandbox_wakeup(
+                            &mut sandbox_wakeups,
+                            tab_id,
+                            rendered.next_wakeup_ms,
+                            Instant::now(),
+                        );
+                        sandbox_frames.insert(
+                            tab_id,
+                            (
+                                tab.browser.renderer_generation(),
+                                width,
+                                height,
+                                rgba_to_u32_pixels(&rendered.rgba_pixels),
+                            ),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        notice = Some(format!("Sandboxed renderer fetch delivery failed: {error}"));
+                        let _ = pool.recover_tab(tab_id);
+                        sandbox_frames.remove(&tab_id);
+                        renderer_tabs.remove(&tab_id);
+                        sandbox_wakeups.remove(&tab_id);
                     }
                 }
             }

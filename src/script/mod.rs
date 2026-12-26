@@ -16,6 +16,7 @@
 pub mod ast;
 pub mod dom_api;
 pub mod fetch_api;
+pub mod fetch_bridge;
 pub mod host;
 pub mod interp;
 pub mod json;

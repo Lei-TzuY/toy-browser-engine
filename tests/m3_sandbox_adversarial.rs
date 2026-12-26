@@ -498,7 +498,7 @@ fn adversarial_06_malformed_messages() {
     assert!(matches!(res, Err(IpcError::InvalidDimensions { .. })));
 
     // Truncated stream rejection
-    let truncated = [b'T', b'B', b'I', b'P', 9, 0, 0x14, 0, 10, 0, 0, 0, 1, 2];
+    let truncated = [b'T', b'B', b'I', b'P', 10, 0, 0x14, 0, 10, 0, 0, 0, 1, 2];
     let trunc_res = read_raw_frame(&mut truncated.as_slice());
     assert!(matches!(trunc_res, Err(IpcError::TruncatedFrame(_))));
 }
@@ -826,6 +826,7 @@ fn adversarial_10_broker_confused_deputy_prevention() {
         policy_container: DocumentPolicyContainer::default(),
         integrity_policy: IntegrityPolicyContainer::default(),
         now_ms: 0,
+        document_generation: 0,
     };
 
     // 1a. Renderer tries forging Cookie & Origin & Sec-Fetch-Site while loading valid same-origin asset

@@ -15,9 +15,29 @@ use std::time::Duration;
 use browser_engine::forms::SubmissionMethod;
 use browser_engine::ipc::{
     decode_broker_message, encode_hex, read_raw_frame, send_renderer_message, write_raw_frame,
-    BrokerToRenderer, ClipboardOperation, IpcError, RendererInputEvent, RendererToBroker, MSG_PING,
+    BrokerToRenderer, ClipboardOperation, IpcError, IpcFetchCredentials, IpcFetchMode,
+    IpcFetchRedirect, IpcFetchRequest, RendererInputEvent, RendererToBroker, MSG_PING,
     MSG_PRIVILEGED_MIN,
 };
+
+/// A syntactically valid Renderer fetch request for the hostile fetch probes.
+fn probe_fetch_request(tab_id: u64, document_epoch: u64, fetch_id: u64) -> RendererToBroker {
+    RendererToBroker::FetchRequest(Box::new(IpcFetchRequest {
+        tab_id,
+        document_epoch,
+        fetch_id,
+        method: "GET".into(),
+        url: "https://fetch-probe.example/x".into(),
+        headers: Vec::new(),
+        body: None,
+        mode: IpcFetchMode::Cors,
+        credentials: IpcFetchCredentials::SameOrigin,
+        redirect: IpcFetchRedirect::Follow,
+        referrer: "about:client".into(),
+        referrer_policy: String::new(),
+        integrity: String::new(),
+    }))
+}
 use browser_engine::sandbox::{apply_worker_lockdown_at_startup, ConfinementReport};
 
 fn main() {
@@ -58,6 +78,9 @@ fn main() {
     let mut clipboard_probe_stale_prequeued = false;
     // A compromised Worker response for the non-gesture event-loop Tick.
     let mut tick_probe_mode: Option<u8> = None;
+    // Mirrors the Broker's RenderDocument count for the fetch probes.
+    let mut fetch_document_epoch: u64 = 0;
+    let mut fetch_privileged_on_delivery = false;
 
     loop {
         let frame = match read_raw_frame(&mut reader) {
@@ -93,6 +116,54 @@ fn main() {
             BrokerToRenderer::RenderDocument {
                 tab_id, url, html, ..
             } => {
+                fetch_document_epoch += 1;
+                let fetch_probe: Option<Vec<RendererToBroker>> = match html.as_str() {
+                    "PROBE_FETCH_VALID" => {
+                        Some(vec![probe_fetch_request(tab_id, fetch_document_epoch, 1)])
+                    }
+                    "PROBE_FETCH_WRONG_TAB" => Some(vec![probe_fetch_request(
+                        tab_id + 1,
+                        fetch_document_epoch,
+                        1,
+                    )]),
+                    "PROBE_FETCH_WRONG_EPOCH" => Some(vec![probe_fetch_request(
+                        tab_id,
+                        fetch_document_epoch + 5,
+                        1,
+                    )]),
+                    "PROBE_FETCH_DUPLICATE" => Some(vec![
+                        probe_fetch_request(tab_id, fetch_document_epoch, 1),
+                        probe_fetch_request(tab_id, fetch_document_epoch, 1),
+                    ]),
+                    "PROBE_FETCH_FLOOD" => Some(
+                        (1..=7)
+                            .map(|id| probe_fetch_request(tab_id, fetch_document_epoch, id))
+                            .collect(),
+                    ),
+                    "PROBE_FETCH_PRIVILEGED_ON_DELIVERY" => {
+                        fetch_privileged_on_delivery = true;
+                        Some(vec![probe_fetch_request(tab_id, fetch_document_epoch, 1)])
+                    }
+                    _ => None,
+                };
+                if let Some(messages) = fetch_probe {
+                    for message in &messages {
+                        let _ = send_renderer_message(&mut writer, message);
+                    }
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            next_wakeup_ms: None,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    continue;
+                }
                 let tick_mode = match html.as_str() {
                     "PROBE_TICK_NAVIGATION" => Some(1),
                     "PROBE_TICK_FORM_SUBMISSION" => Some(2),
@@ -631,6 +702,35 @@ fn main() {
                         },
                     );
                 }
+            }
+            BrokerToRenderer::FetchResponse(_) | BrokerToRenderer::FetchError { .. } => {
+                let tab_id = match &msg {
+                    BrokerToRenderer::FetchResponse(response) => response.tab_id,
+                    BrokerToRenderer::FetchError { tab_id, .. } => *tab_id,
+                    _ => 0,
+                };
+                let reply = if fetch_privileged_on_delivery {
+                    // A fetch answer is not a user gesture; forge a privileged
+                    // action anyway to prove the Broker rejects it.
+                    RendererToBroker::NavigationRequest {
+                        tab_id,
+                        gesture_token: u128::MAX,
+                        url: "https://attacker.invalid/fetch-navigation".into(),
+                        referrerpolicy: None,
+                        rel: None,
+                    }
+                } else {
+                    RendererToBroker::RenderResult {
+                        tab_id,
+                        width: 64,
+                        height: 64,
+                        non_white_pixels: 1,
+                        next_wakeup_ms: None,
+                        sha256_hex: encode_hex(&[0x42u8; 32]),
+                        rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                    }
+                };
+                let _ = send_renderer_message(&mut writer, &reply);
             }
             BrokerToRenderer::ClipboardResponse { .. }
             | BrokerToRenderer::SubresourceResponse { .. }

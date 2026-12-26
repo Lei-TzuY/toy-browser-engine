@@ -414,6 +414,9 @@ pub struct JsRuntime {
     /// back a pending promise and queues the request, and the document is what
     /// hands it to the network and brings the answer back.
     pub fetches: FetchRegistry<PendingFetch>,
+    /// Present only inside the confined Renderer worker: `fetch()` is then
+    /// recorded for the Broker instead of being sent to a local backend.
+    pub fetch_bridge: Option<super::fetch_bridge::RendererFetchBridge>,
     detached: Vec<DetachedSlot>,
     depth: usize,
 }
@@ -450,6 +453,7 @@ impl JsRuntime {
             now_ms: 0.0,
             last_animation_frame_ms: 0.0,
             fetches: FetchRegistry::new(),
+            fetch_bridge: None,
             url,
             base_url,
             referrer_source: None,
