@@ -45,7 +45,9 @@ use crate::ipc::{
     MAX_IPC_FETCH_RESPONSE_HEADER_COUNT, MAX_IPC_FETCH_STATUS_TEXT_BYTES, MAX_IPC_URL_BYTES,
     MSG_FETCH_ABORT, MSG_FETCH_REQUEST,
 };
-use crate::net::fetch::{FetchError, FetchResponse, MAX_IN_FLIGHT_FETCHES};
+use crate::net::fetch::{
+    redact_fetch_error_urls, FetchError, FetchResponse, MAX_IN_FLIGHT_FETCHES,
+};
 use crate::net::{Origin, Url};
 use crate::reporting_coordinator::ReportingCoordinator;
 use crate::script::fetch_api::FetchResponseGate;
@@ -279,7 +281,10 @@ impl RendererFetchHost {
     }
 }
 
-fn bounded_message(mut message: String) -> String {
+fn bounded_message(message: String) -> String {
+    // Defense in depth at the Broker boundary: whatever produced the message,
+    // the Renderer never receives a URL path, query or fragment from it.
+    let mut message = redact_fetch_error_urls(&message);
     if message.len() > MAX_IPC_FETCH_ERROR_BYTES {
         let mut end = MAX_IPC_FETCH_ERROR_BYTES;
         while !message.is_char_boundary(end) {

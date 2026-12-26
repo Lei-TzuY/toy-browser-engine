@@ -108,6 +108,21 @@ No policy logic is duplicated. The Broker calls the existing implementations:
 The `FetchResponseGate` hook is installed per request only for Renderer
 fetches; the in-process page runtime is unchanged.
 
+Two rules added after independent review apply to both the in-process page
+runtime and Broker-mediated fetches:
+
+- A `no-cors` request whose `redirect` mode is not `follow` is a network
+  error, raised in `request_data_from_parts` and `authorize_request` before
+  any network I/O, Integrity-Policy report or CORP/COEP check
+  (`no_cors_redirect_mode_is_valid`). This removes a credentialed
+  cross-origin "does this URL redirect?" oracle and the path where a
+  `manual` opaque-redirect settled before the no-CORS CORP/COEP gate.
+- Fetch rejection messages never name a redirect target. Redirect errors no
+  longer format the `Location` URL, and every page-visible rejection (the
+  in-process promise and the Broker answer to the Renderer) passes through
+  `redact_fetch_error_urls`, which cuts any URL in the message down to its
+  origin, so no path, query or fragment reaches script.
+
 ### Window loop
 
 Each frame, for every tab with a live Renderer document, the Broker pumps the
@@ -116,7 +131,7 @@ updating the cached frame and wakeup schedule.
 
 ## Validation
 
-- `tests/m4_r1_broker_fetch.rs` — 21 tests, all against real loopback sockets:
+- `tests/m4_r1_broker_fetch.rs` — 26 tests, all against real loopback sockets:
   - Broker level: same-origin GET/POST and forged-header stripping; invalid
     method/URL/body/header rejection without network I/O; CORS allow, deny,
     preflight and same-origin mode; cookies, `credentials: omit`, credentialed
@@ -124,7 +139,11 @@ updating the cached frame and wakeup schedule.
     and tainted-origin CORS; CORP under `require-corp`; `credentialless`
     cookie stripping (with a control); SRI match/mismatch and the no-CORS SRI
     oracle; HSTS upgrade of `http://` fetches over TLS; C3 capacity rejection;
-    host protocol violations; no old-document request after navigation.
+    host protocol violations; no old-document request after navigation;
+    no cross-origin redirect `Location` (path, query, secret) in Broker or
+    in-process rejection messages; `no-cors` with `redirect: manual`/`error`
+    rejected before the network, including under COEP `require-corp`, in
+    both the Broker and in-process paths.
   - End to end through the sandboxed `renderer_worker`: JSON POST over loopback
     HTTP and verified TLS; CORS denial reaching script; the seventh concurrent
     fetch rejecting; `AbortController`; a new document never receiving a stale

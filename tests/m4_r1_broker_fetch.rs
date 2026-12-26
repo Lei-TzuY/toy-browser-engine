@@ -991,6 +991,254 @@ fn broker_never_runs_old_document_requests_after_navigation() {
     );
 }
 
+// ── Review fixes: redirect secrets and no-cors redirect modes ───────────────
+
+/// A credentialed no-CORS fetch whose cross-origin target redirects to
+/// another origin with a secret in the Location query.
+fn secret_redirect_server() -> Server {
+    let page = page_handler(&[("Content-Type", "text/html")]);
+    spawn_server(
+        false,
+        Arc::new(move |request: &Recorded| {
+            if let Some(page) = page(request) {
+                return page;
+            }
+            match request.path() {
+                "/sso" => response(
+                    302,
+                    &[("Location", "http://idp.invalid/cb?code=SECRET123#frag")],
+                    "",
+                ),
+                "/sso-deep" => response(302, &[("Location", "/step?token=HOPSECRET")], ""),
+                "/step" => response(
+                    302,
+                    &[("Location", "https://idp.invalid/cb?code=SECRET456")],
+                    "",
+                ),
+                _ => response(404, &[], ""),
+            }
+        }),
+    )
+}
+
+fn assert_no_redirect_secret(message: &str) {
+    for leaked in ["SECRET", "idp.invalid", "/cb", "code=", "token=", "/step"] {
+        assert!(
+            !message.contains(leaked),
+            "rejection leaked {leaked:?} from a cross-origin redirect: {message}"
+        );
+    }
+}
+
+#[test]
+fn broker_rejections_never_carry_a_cross_origin_redirect_location() {
+    let server = secret_redirect_server();
+    let cross = format!("http://localhost:{}", server.port);
+    let mut browser = open(&format!("http://127.0.0.1:{}/page", server.port));
+    let mut id = 0;
+    for path in ["/sso", "/sso-deep"] {
+        for mode in [IpcFetchMode::NoCors, IpcFetchMode::Cors] {
+            for redirect in [IpcFetchRedirect::Follow, IpcFetchRedirect::Error] {
+                if mode == IpcFetchMode::NoCors && redirect != IpcFetchRedirect::Follow {
+                    continue;
+                }
+                id += 1;
+                let mut fetch = request(id, "GET", &format!("{cross}{path}"));
+                fetch.mode = mode;
+                fetch.redirect = redirect;
+                fetch.credentials = IpcFetchCredentials::Include;
+                let message = expect_error(&run_one(&mut browser, fetch));
+                assert_no_redirect_secret(&message);
+            }
+        }
+    }
+    // The original repro: no-cors, credentialed, cross-origin Location.
+    let mut repro = request(id + 1, "GET", &format!("{cross}/sso"));
+    repro.mode = IpcFetchMode::NoCors;
+    repro.credentials = IpcFetchCredentials::Include;
+    let message = expect_error(&run_one(&mut browser, repro));
+    assert!(
+        message.starts_with("TypeError: Failed to fetch"),
+        "{message}"
+    );
+    assert_no_redirect_secret(&message);
+}
+
+#[test]
+fn in_process_fetch_rejection_never_carries_a_cross_origin_redirect_location() {
+    let port_cell = Arc::new(Mutex::new(0u16));
+    let port_for_handler = port_cell.clone();
+    let server = spawn_server(
+        false,
+        Arc::new(move |request: &Recorded| {
+            let port = *port_for_handler.lock().unwrap();
+            if request.path() == "/page" {
+                let html = format!(
+                    "<p id='o'>pending</p><script>\
+                     fetch('http://localhost:{port}/sso', {{mode: 'no-cors', credentials: 'include'}})\
+                     .then(function () {{ document.getElementById('o').textContent = 'resolved'; }},\
+                     function (e) {{ document.getElementById('o').textContent = 'ERR:' + e; }});\
+                     </script>"
+                );
+                return response(200, &[("Content-Type", "text/html")], &html);
+            }
+            response(
+                302,
+                &[("Location", "http://idp.invalid/cb?code=SECRET123")],
+                "",
+            )
+        }),
+    );
+    *port_cell.lock().unwrap() = server.port;
+    let mut browser = Browser::open(
+        Box::new(loader()),
+        &Url::parse(&format!("http://127.0.0.1:{}/page", server.port)).unwrap(),
+    )
+    .expect("in-process page commits");
+    browser.settle_network(200);
+    let html = browser_engine::script::dom_api::outer_html(&browser.document().dom);
+    let start = html.find("ERR:").expect("the in-process fetch rejects");
+    let shown = &html[start
+        ..html[start..]
+            .find('<')
+            .map_or(html.len(), |end| start + end)];
+    assert!(shown.contains("TypeError: Failed to fetch"), "{shown}");
+    assert_no_redirect_secret(shown);
+}
+
+/// Cross-origin endpoints: one redirects, one does not. Without the
+/// no-CORS redirect-mode rule, `manual`/`error` tell them apart.
+fn redirect_oracle_server(page_headers: &'static [(&'static str, &'static str)]) -> Server {
+    let page = page_handler(page_headers);
+    spawn_server(
+        false,
+        Arc::new(move |request: &Recorded| {
+            if let Some(page) = page(request) {
+                return page;
+            }
+            match request.path() {
+                "/redir" => response(302, &[("Location", "/landing")], ""),
+                _ => response(200, &[], "plain"),
+            }
+        }),
+    )
+}
+
+#[test]
+fn broker_rejects_no_cors_manual_and_error_redirect_modes_before_network() {
+    let server = redirect_oracle_server(&[("Content-Type", "text/html")]);
+    let cross = format!("http://localhost:{}", server.port);
+    let mut browser = open(&format!("http://127.0.0.1:{}/page", server.port));
+    let mut id = 0;
+    for redirect in [IpcFetchRedirect::Manual, IpcFetchRedirect::Error] {
+        let mut messages = Vec::new();
+        for path in ["/redir", "/plain"] {
+            id += 1;
+            let mut fetch = request(id, "GET", &format!("{cross}{path}"));
+            fetch.mode = IpcFetchMode::NoCors;
+            fetch.credentials = IpcFetchCredentials::Include;
+            fetch.redirect = redirect;
+            let message = expect_error(&run_one(&mut browser, fetch));
+            assert!(
+                message.contains("no-cors requests require redirect mode \"follow\""),
+                "{redirect:?} {path}: {message}"
+            );
+            messages.push(message);
+        }
+        assert_eq!(
+            messages[0], messages[1],
+            "{redirect:?}: a redirecting and a non-redirecting URL must look the same"
+        );
+    }
+    assert!(
+        server.requests_to("/redir").is_empty(),
+        "no request reaches the network"
+    );
+    assert!(
+        server.requests_to("/plain").is_empty(),
+        "no request reaches the network"
+    );
+
+    // follow is still allowed and stays opaque.
+    let mut follow = request(id + 1, "GET", &format!("{cross}/plain"));
+    follow.mode = IpcFetchMode::NoCors;
+    let (status, response_type, body, headers) = expect_response(&run_one(&mut browser, follow));
+    assert_eq!(response_type, IpcFetchResponseType::Opaque);
+    assert_eq!(status, 0);
+    assert!(body.is_empty() && headers.is_empty());
+}
+
+#[test]
+fn no_cors_manual_redirect_cannot_skip_corp_under_require_corp() {
+    let server = redirect_oracle_server(&[
+        ("Content-Type", "text/html"),
+        ("Cross-Origin-Embedder-Policy", "require-corp"),
+    ]);
+    let cross = format!("http://localhost:{}", server.port);
+    let mut browser = open(&format!("http://127.0.0.1:{}/page", server.port));
+    let mut id = 0;
+    for redirect in [IpcFetchRedirect::Manual, IpcFetchRedirect::Error] {
+        id += 1;
+        let mut fetch = request(id, "GET", &format!("{cross}/redir"));
+        fetch.mode = IpcFetchMode::NoCors;
+        fetch.redirect = redirect;
+        let outcome = run_one(&mut browser, fetch);
+        let message = expect_error(&outcome);
+        assert!(
+            message.contains("no-cors requests require redirect mode \"follow\""),
+            "{redirect:?}: a no-CORP redirect must not settle as opaqueredirect: {message}"
+        );
+    }
+    assert!(server.requests_to("/redir").is_empty());
+    // With follow, the CORP/COEP gate still blocks the no-CORP response.
+    let mut follow = request(id + 1, "GET", &format!("{cross}/plain"));
+    follow.mode = IpcFetchMode::NoCors;
+    let message = expect_error(&run_one(&mut browser, follow));
+    assert!(message.contains("CORP/COEP"), "{message}");
+}
+
+#[test]
+fn in_process_no_cors_rejects_manual_and_error_redirect_modes() {
+    let port_cell = Arc::new(Mutex::new(0u16));
+    let port_for_handler = port_cell.clone();
+    let server = spawn_server(
+        false,
+        Arc::new(move |request: &Recorded| {
+            let port = *port_for_handler.lock().unwrap();
+            if request.path() == "/page" {
+                let html = format!(
+                    "<p id='m'>pending</p><p id='e'>pending</p><script>\
+                     function probe(id, mode) {{\
+                       fetch('http://localhost:{port}/redir', {{mode: 'no-cors', credentials: 'include', redirect: mode}})\
+                       .then(function (r) {{ document.getElementById(id).textContent = 'resolved:' + r.type; }},\
+                       function (e) {{ document.getElementById(id).textContent = 'rejected:' + e; }});\
+                     }}\
+                     probe('m', 'manual'); probe('e', 'error');\
+                     </script>"
+                );
+                return response(200, &[("Content-Type", "text/html")], &html);
+            }
+            response(302, &[("Location", "/landing")], "")
+        }),
+    );
+    *port_cell.lock().unwrap() = server.port;
+    let mut browser = Browser::open(
+        Box::new(loader()),
+        &Url::parse(&format!("http://127.0.0.1:{}/page", server.port)).unwrap(),
+    )
+    .expect("in-process page commits");
+    browser.settle_network(200);
+    let html = browser_engine::script::dom_api::outer_html(&browser.document().dom);
+    assert_eq!(
+        html.matches("rejected:TypeError: Failed to fetch: network error: no-cors requests require redirect mode \"follow\"")
+            .count(),
+        2,
+        "{html}"
+    );
+    assert!(!html.contains(">resolved:"), "{html}");
+    assert!(server.requests_to("/redir").is_empty());
+}
+
 // ── End-to-end through the sandboxed renderer_worker ────────────────────────
 
 const PAGE_STYLE: &str = "<style>body{margin:0;background:#ffffff}#s{width:64px;height:64px;background:rgb(255,255,255)}#s.ok{background:rgb(0,200,0)}#s.bad{background:rgb(200,0,0)}#s.busy{background:rgb(0,0,200)}</style>";

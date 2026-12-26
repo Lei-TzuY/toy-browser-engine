@@ -614,6 +614,55 @@ impl fmt::Display for FetchError {
 
 impl std::error::Error for FetchError {}
 
+/// Reduce every absolute URL in a script-visible fetch error message to its
+/// origin (`scheme://host[:port]`).
+///
+/// A network error must not tell script where a cross-origin server
+/// redirected or which path and query it reached: a `Location` can carry
+/// secrets such as OAuth codes. Every place that turns a [`FetchError`] into
+/// a page-visible rejection (the in-process `fetch()` promise and the Broker
+/// answer sent to a confined Renderer) passes the message through here, so a
+/// message that embeds a URL can never expose more than an origin.
+pub fn redact_fetch_error_urls(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(sep) = rest.find("://") {
+        // Walk back over the scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+        let head = &rest[..sep];
+        let scheme_start = head
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            .last()
+            .map(|(index, _)| index)
+            .unwrap_or(sep);
+        let scheme = &head[scheme_start..];
+        if scheme.is_empty() || !scheme.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            out.push_str(&rest[..sep + 3]);
+            rest = &rest[sep + 3..];
+            continue;
+        }
+        out.push_str(&head[..scheme_start]);
+        let after = &rest[sep + 3..];
+        let token_end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(after.len());
+        let token = &after[..token_end];
+        // Keep sentence punctuation that follows the URL, not the URL tail.
+        let trimmed = token.trim_end_matches([')', '.', ',', ';', ':']);
+        let authority_end = trimmed.find(['/', '?', '#', '\\']).unwrap_or(trimmed.len());
+        let authority = &trimmed[..authority_end];
+        let host_port = authority.rsplit('@').next().unwrap_or("");
+        out.push_str(scheme);
+        out.push_str("://");
+        out.push_str(host_port);
+        out.push_str(&token[trimmed.len()..]);
+        rest = &after[token_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// One finished request, on its way back to the event loop.
 #[derive(Debug, Clone)]
 pub struct FetchCompletion {
@@ -1777,5 +1826,45 @@ mod tests {
             registry.start(FetchRequest::get(url("http://x/4")), 4),
             Err(FetchError::TooManyRequests)
         ));
+    }
+
+    #[test]
+    fn fetch_error_messages_never_expose_more_than_an_origin() {
+        let message = "TypeError: Failed to fetch: blocked by the same-origin policy \
+                       (no-cors redirect from http://victim.test to \
+                       https://user:pw@idp.invalid:8443/cb?code=SECRET#frag crossed origin)";
+        let redacted = redact_fetch_error_urls(message);
+        assert!(!redacted.contains("SECRET"), "{redacted}");
+        assert!(!redacted.contains("/cb"), "{redacted}");
+        assert!(!redacted.contains("user:pw"), "{redacted}");
+        assert!(
+            redacted.contains("https://idp.invalid:8443 crossed origin)"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("from http://victim.test to"),
+            "{redacted}"
+        );
+
+        assert_eq!(
+            redact_fetch_error_urls("timed out at http://a.test/p?q=1."),
+            "timed out at http://a.test."
+        );
+        assert_eq!(
+            redact_fetch_error_urls("(see http://a.test/x?y=(1))"),
+            "(see http://a.test))"
+        );
+        assert_eq!(
+            redact_fetch_error_urls("unsupported scheme javascript:"),
+            "unsupported scheme javascript:"
+        );
+        assert_eq!(
+            redact_fetch_error_urls("odd ://x and 1://y"),
+            "odd ://x and 1://y"
+        );
+        assert_eq!(
+            redact_fetch_error_urls("file:///etc/passwd and http://\u{e9}.test/\u{e9}"),
+            "file:// and http://\u{e9}.test"
+        );
     }
 }

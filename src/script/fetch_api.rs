@@ -208,6 +208,7 @@ impl JsRuntime {
         signal: Option<Rc<AbortState>>,
     ) -> Result<RequestData, FetchError> {
         let url = Url::parse(url).map_err(|_| FetchError::InvalidUrl(url.to_string()))?;
+        check_no_cors_redirect_mode(mode, redirect)?;
         let method = Method::parse(method)
             .ok_or_else(|| FetchError::UnsupportedMethod(method.to_string()))?;
         let mut header_map = HeaderMap::new();
@@ -438,6 +439,12 @@ impl JsRuntime {
                     // internally with redirected=true. The script-visible filter
                     // deliberately clears that bit along with URL/status/headers.
                     if redirect == FetchRedirectMode::Manual && response.redirected {
+                        // Unreachable after authorize_request; kept so an
+                        // opaque-redirect can never bypass the no-CORS gate.
+                        if gate.as_ref().is_some_and(|binding| binding.no_cors) {
+                            self.reject_with(&promise, &no_cors_redirect_mode_error());
+                            return;
+                        }
                         if !integrity.is_empty() {
                             self.reject_with(
                                 &promise,
@@ -835,7 +842,10 @@ impl JsRuntime {
     }
 
     fn reject_with(&mut self, promise: &PromiseRef, error: &FetchError) {
-        self.settle_reject(promise, JsValue::Str(error.to_string()));
+        // A network error never tells script more than an origin: redirect
+        // targets, paths and queries stay out of the rejection message.
+        let message = crate::net::fetch::redact_fetch_error_urls(&error.to_string());
+        self.settle_reject(promise, JsValue::Str(message));
     }
 
     // ── Building a request ────────────────────────────────────────────────
@@ -851,6 +861,7 @@ impl JsRuntime {
     /// Apply the document's Fetch policy to an already constructed request.
     fn authorize_request(&self, mut request: RequestData) -> Result<PreparedRequest, FetchError> {
         let mode = request.mode;
+        check_no_cors_redirect_mode(mode, request.redirect)?;
 
         // Non-follow modes require a Browser session whose transport exposes
         // individual redirect hops. Refuse to fake manual/error semantics on
@@ -2820,6 +2831,26 @@ fn contains_forbidden_override_method(value: &str) -> bool {
         index += 1;
     }
     false
+}
+
+/// Fetch "main fetch": a `no-cors` request whose redirect mode is not
+/// `follow` is a network error. Without this, `manual` and `error` would tell
+/// script whether a cross-origin (possibly credentialed) URL redirects, and a
+/// `manual` opaque-redirect would settle before the no-CORS CORP/COEP check.
+fn check_no_cors_redirect_mode(
+    mode: RequestMode,
+    redirect: FetchRedirectMode,
+) -> Result<(), FetchError> {
+    if mode == RequestMode::NoCors
+        && !crate::fetch_redirect_mode::no_cors_redirect_mode_is_valid(redirect)
+    {
+        return Err(no_cors_redirect_mode_error());
+    }
+    Ok(())
+}
+
+fn no_cors_redirect_mode_error() -> FetchError {
+    FetchError::Io("network error: no-cors requests require redirect mode \"follow\"".into())
 }
 
 fn retain_request_headers_for_mode(

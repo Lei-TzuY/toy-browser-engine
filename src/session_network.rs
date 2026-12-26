@@ -179,9 +179,8 @@ impl NetworkBackend for SameOriginRedirectNetwork {
             if let Ok(response) = &completion.result {
                 if response.redirected && origin != Origin::of(&response.url) {
                     completion.result = Err(FetchError::Blocked(format!(
-                        "redirect from {} to {} crossed origin",
-                        origin.header_value(),
-                        response.url
+                        "redirect from {} crossed origin",
+                        origin.header_value()
                     )));
                 }
             }
