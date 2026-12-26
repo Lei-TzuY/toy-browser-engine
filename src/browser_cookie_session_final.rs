@@ -1065,6 +1065,76 @@ impl Browser {
         self.pump_reporting();
     }
 
+    /// Run a confined Renderer's `fetch()` requests through this session.
+    ///
+    /// Each admitted request is executed by the committed shadow Document's
+    /// Fetch pipeline (committed origin, CORS and its preflight cache, cookie
+    /// credentials, HSTS, redirect policy, SRI, C3 admission) with the
+    /// Broker's COEP/CORP and Integrity-Policy gates attached, then the shadow
+    /// event loop is turned and settled requests are queued for delivery.
+    /// Requests bound to another committed document are rejected, never run.
+    pub fn pump_renderer_fetches(
+        &mut self,
+        host: &mut crate::broker_fetch::RendererFetchHost,
+    ) -> usize {
+        if !self.is_renderer_only() {
+            host.fail_unanswered("TypeError: Failed to fetch: no confined Renderer document");
+            return 0;
+        }
+        if host.document_generation() != self.renderer_generation {
+            host.fail_unanswered("TypeError: Failed to fetch: the committed document changed");
+            return 0;
+        }
+        if host.admitted_count() > 0 {
+            let policy = Rc::new(crate::broker_fetch::BrokerFetchPolicy {
+                committed_url: self.document.url.clone(),
+                committed_origin: crate::net::Origin::of(&self.document.url),
+                policy_container: self.committed_policies.coep.clone(),
+                integrity_policy: self.committed_policies.integrity.clone(),
+                reporting: Some(self.reporting_coordinator.clone()),
+            });
+            crate::broker_fetch::start_admitted_renderer_fetches(
+                host,
+                &mut self.document.runtime,
+                &policy,
+            );
+        }
+        if host.live_count() > 0 {
+            // The shadow Document has no page scripts; turning its loop only
+            // dispatches queued requests and delivers network completions.
+            let now = self.now_ms();
+            let _ = self.document.run_event_loop(now);
+        }
+        let collected = host.collect_settled();
+        self.pump_reporting();
+        collected
+    }
+
+    /// Pump Renderer `fetch()` work until nothing is left unanswered, waiting
+    /// on the network instead of spinning. `limit` bounds the turns.
+    pub fn settle_renderer_fetches(
+        &mut self,
+        host: &mut crate::broker_fetch::RendererFetchHost,
+        limit: usize,
+    ) -> usize {
+        let mut collected = 0;
+        for _ in 0..limit {
+            let turn = self.pump_renderer_fetches(host);
+            collected += turn;
+            if !host.has_unanswered() {
+                break;
+            }
+            if turn == 0
+                && !self.network.wait(NETWORK_WAIT)
+                && !self.network.is_busy()
+                && !self.document.has_pending_network()
+            {
+                break;
+            }
+        }
+        collected
+    }
+
     /// Whether page content is owned by a confined Renderer rather than the
     /// Broker's shadow Document.
     pub fn is_renderer_only(&self) -> bool {

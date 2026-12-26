@@ -66,6 +66,47 @@ struct CorsFetchState {
     initially_cross_origin: bool,
 }
 
+/// Broker-only response policy consulted before a no-CORS response is
+/// filtered for script. The in-process page runtime never installs one; the
+/// Broker installs one for every `fetch()` a confined Renderer asks it to run,
+/// so CORP/COEP decisions are made against the internal response in the
+/// trusted process.
+pub trait FetchResponseGate {
+    /// Inspect the internal (unfiltered) final response of a no-CORS fetch.
+    /// `credentials` is the effective request credentials mode.
+    fn check_no_cors_response(
+        &self,
+        response: &FetchResponse,
+        credentials: RequestCredentials,
+    ) -> Result<(), FetchError>;
+}
+
+/// A response gate bound to one request.
+#[derive(Clone)]
+struct FetchGateBinding {
+    gate: Rc<dyn FetchResponseGate>,
+    no_cors: bool,
+    credentials: RequestCredentials,
+}
+
+impl std::fmt::Debug for FetchGateBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchGateBinding")
+            .field("no_cors", &self.no_cors)
+            .field("credentials", &self.credentials)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Everything `authorize_request` derives for one Fetch.
+type PreparedRequest = (
+    RequestData,
+    Url,
+    CookieRequestPolicy,
+    Option<CorsFetchState>,
+    bool,
+);
+
 /// Which network stage currently owns a script-visible Fetch promise.
 #[derive(Debug)]
 enum PendingFetchStage {
@@ -97,6 +138,8 @@ pub struct PendingFetch {
     /// Request mode/source/credential policy used by the per-hop redirect layer.
     redirect_context: FetchCorsRedirectPolicy,
     stage: PendingFetchStage,
+    /// Broker-installed response policy, absent for in-process page fetches.
+    gate: Option<FetchGateBinding>,
 }
 
 fn rect_to_js(r: &[f32; 4]) -> JsValue {
@@ -113,10 +156,174 @@ impl JsRuntime {
 
     /// `fetch(input, init)` — returns a pending promise, always.
     pub fn start_fetch(&mut self, args: Vec<JsValue>) -> JsValue {
+        if self.fetch_bridge.is_some() {
+            return self.start_bridged_fetch(args);
+        }
         let promise = promise::new_promise();
+        let prepared = self.prepare_request(&args);
+        self.start_prepared_fetch(&promise, prepared, || consume_fetch_input_body(&args), None);
+        JsValue::Promise(promise)
+    }
 
-        match self.prepare_request(&args) {
+    /// Start a Fetch for a request a confined Renderer described over IPC.
+    ///
+    /// This is the Broker's entry point. The request is authorized exactly as
+    /// a page's own `fetch()` would be — against this runtime's committed URL,
+    /// cookie jar, HSTS state, CORS preflight cache and session network — and
+    /// `gate` adds the Broker-only no-CORS response policy.
+    pub fn start_fetch_for_request(
+        &mut self,
+        request: RequestData,
+        gate: Option<Rc<dyn FetchResponseGate>>,
+    ) -> PromiseRef {
+        let promise = promise::new_promise();
+        let binding = gate.map(|gate| FetchGateBinding {
+            gate,
+            no_cors: request.mode == RequestMode::NoCors,
+            credentials: request.credentials,
+        });
+        let prepared = self.authorize_request(request);
+        self.start_prepared_fetch(&promise, prepared, || Ok(()), binding);
+        promise
+    }
+
+    /// Rebuild a `RequestData` from fields a confined Renderer sent over IPC,
+    /// applying the same Request-construction guards as `new Request()`:
+    /// method allowlist, header name/value validation, the forbidden and
+    /// no-CORS header guards, body/method compatibility, and same-origin
+    /// referrer and Referrer-Policy token validation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_data_from_parts(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<Vec<u8>>,
+        mode: RequestMode,
+        credentials: RequestCredentials,
+        redirect: FetchRedirectMode,
+        referrer: &str,
+        referrer_policy: &str,
+        integrity: &str,
+        signal: Option<Rc<AbortState>>,
+    ) -> Result<RequestData, FetchError> {
+        let url = Url::parse(url).map_err(|_| FetchError::InvalidUrl(url.to_string()))?;
+        let method = Method::parse(method)
+            .ok_or_else(|| FetchError::UnsupportedMethod(method.to_string()))?;
+        let mut header_map = HeaderMap::new();
+        for (name, value) in headers {
+            if HeaderMap::is_forbidden(name) {
+                continue;
+            }
+            header_map
+                .append(name, value)
+                .map_err(|error| FetchError::BadRequest(error.to_string()))?;
+        }
+        retain_request_headers_for_mode(&mut header_map, mode, false);
+        if body.is_some() && !method.allows_body() {
+            return Err(FetchError::BadRequest(format!(
+                "a {method} request cannot have a body"
+            )));
+        }
+        let referrer = match referrer {
+            "about:client" => RequestReferrer::Client,
+            other => self.check_referrer(other)?,
+        };
+        let referrer_policy = check_referrer_policy(referrer_policy)?;
+        Ok(RequestData {
+            url,
+            method,
+            headers: request_headers_ref(header_map, mode),
+            body: match body {
+                Some(bytes) => Body::new(bytes),
+                None => Body::absent(),
+            },
+            signal,
+            mode,
+            credentials,
+            redirect,
+            referrer,
+            referrer_policy,
+            integrity: integrity.to_string(),
+        })
+    }
+
+    /// Renderer-side `fetch()`: validate the call like `new Request()`, then
+    /// record it for the Broker. No policy decision made here is trusted.
+    fn start_bridged_fetch(&mut self, args: Vec<JsValue>) -> JsValue {
+        let promise = promise::new_promise();
+        let input = args.first().cloned().unwrap_or(JsValue::Undefined);
+        let init = args.get(1).cloned().unwrap_or(JsValue::Undefined);
+        match self.build_request(input, init) {
             Err(error) => self.reject_with(&promise, &error),
+            Ok(request) => {
+                if request
+                    .signal
+                    .as_ref()
+                    .is_some_and(|state| state.aborted_at(self.now_ms))
+                {
+                    self.reject_with(&promise, &FetchError::Aborted);
+                } else if let Err(error) = consume_fetch_input_body(&args) {
+                    self.reject_with(&promise, &error);
+                } else {
+                    let started = self
+                        .fetch_bridge
+                        .as_mut()
+                        .map(|bridge| bridge.start(&request, promise.clone()))
+                        .unwrap_or(Err(FetchError::Io(
+                            "no Broker fetch bridge is attached".into(),
+                        )));
+                    if let Err(error) = started {
+                        self.reject_with(&promise, &error);
+                    }
+                }
+            }
+        }
+        JsValue::Promise(promise)
+    }
+
+    /// Settle a bridged `fetch()` with the Broker's answer. Returns false when
+    /// the id is unknown (stale, aborted, or never issued by this document).
+    pub fn settle_bridged_fetch(
+        &mut self,
+        id: crate::net::FetchId,
+        result: Result<super::fetch_bridge::BridgedFetchResponse, String>,
+    ) -> bool {
+        let Some(pending) = self
+            .fetch_bridge
+            .as_mut()
+            .and_then(|bridge| bridge.take(id))
+        else {
+            return false;
+        };
+        if pending
+            .signal
+            .as_ref()
+            .is_some_and(|state| state.aborted_at(self.now_ms))
+        {
+            self.reject_with(&pending.promise, &FetchError::Aborted);
+            return true;
+        }
+        match result {
+            Ok(response) => {
+                let data =
+                    super::fetch_bridge::bridged_response_data(response, &pending.request_url);
+                self.settle_resolve(&pending.promise, host_value(HostObject::Response(data)));
+            }
+            Err(message) => self.settle_reject(&pending.promise, JsValue::Str(message)),
+        }
+        true
+    }
+
+    fn start_prepared_fetch(
+        &mut self,
+        promise: &PromiseRef,
+        prepared: Result<PreparedRequest, FetchError>,
+        consume_body: impl FnOnce() -> Result<(), FetchError>,
+        gate: Option<FetchGateBinding>,
+    ) {
+        match prepared {
+            Err(error) => self.reject_with(promise, &error),
             Ok((request, authored_url, cookie_policy, cors, opaque)) => {
                 let signal = request.signal.clone();
                 let redirect = request.redirect;
@@ -131,9 +338,9 @@ impl JsRuntime {
                     .as_ref()
                     .is_some_and(|state| state.aborted_at(self.now_ms))
                 {
-                    self.reject_with(&promise, &FetchError::Aborted);
-                } else if let Err(error) = consume_fetch_input_body(&args) {
-                    self.reject_with(&promise, &error);
+                    self.reject_with(promise, &FetchError::Aborted);
+                } else if let Err(error) = consume_body() {
+                    self.reject_with(promise, &error);
                 } else {
                     let authorized_url = request.url.clone();
                     let needs_preflight = match cors.as_ref() {
@@ -160,6 +367,7 @@ impl JsRuntime {
                                 cors,
                                 reevaluations_remaining: MAX_DIRECT_PREFLIGHT_REEVALUATIONS,
                             },
+                            gate,
                         };
                         self.queue_fetch(preflight, pending, cors_preflight_cookie_policy())
                     } else {
@@ -180,17 +388,17 @@ impl JsRuntime {
                                 integrity,
                                 method,
                             },
+                            gate,
                         };
                         self.queue_fetch(wire, pending, cookie_policy)
                     };
 
                     if let Err(error) = queued {
-                        self.reject_with(&promise, &error);
+                        self.reject_with(promise, &error);
                     }
                 }
             }
         }
-        JsValue::Promise(promise)
     }
 
     /// Settle one network stage of a Fetch promise. A successful preflight
@@ -206,6 +414,7 @@ impl JsRuntime {
             redirect,
             redirect_context,
             stage,
+            gate,
         } = pending;
 
         if signal
@@ -241,6 +450,15 @@ impl JsRuntime {
                         ));
                         self.settle_resolve(&promise, value);
                         return;
+                    }
+                    if let Some(binding) = gate.as_ref().filter(|binding| binding.no_cors) {
+                        if let Err(error) = binding
+                            .gate
+                            .check_no_cors_response(&response, binding.credentials)
+                        {
+                            self.reject_with(&promise, &error);
+                            return;
+                        }
                     }
                     if cors.as_ref().is_some_and(|state| state.needs_preflight)
                         && !response.redirected
@@ -437,6 +655,7 @@ impl JsRuntime {
                                 cors,
                                 reevaluations_remaining: reevaluations_remaining - 1,
                             },
+                            gate,
                         };
                         if let Err(error) = self.queue_fetch(
                             preflight,
@@ -465,6 +684,7 @@ impl JsRuntime {
                             integrity,
                             method,
                         },
+                        gate,
                     };
                     if let Err(error) = self.queue_fetch(wire, actual, cookie_policy) {
                         self.reject_with(&promise, &error);
@@ -491,6 +711,7 @@ impl JsRuntime {
                         integrity,
                         method,
                     },
+                    gate,
                 };
                 if let Err(error) = self.queue_fetch(wire, actual, cookie_policy) {
                     self.reject_with(&promise, &error);
@@ -603,6 +824,14 @@ impl JsRuntime {
         for (_, pending) in aborted {
             self.reject_with(&pending.promise, &FetchError::Aborted);
         }
+        let bridged = self
+            .fetch_bridge
+            .as_mut()
+            .map(|bridge| bridge.take_aborted(now_ms))
+            .unwrap_or_default();
+        for pending in bridged {
+            self.reject_with(&pending.promise, &FetchError::Aborted);
+        }
     }
 
     fn reject_with(&mut self, promise: &PromiseRef, error: &FetchError) {
@@ -612,22 +841,15 @@ impl JsRuntime {
     // ── Building a request ────────────────────────────────────────────────
 
     /// Turn `(input, init)` into a request plus browser-only Fetch policy.
-    fn prepare_request(
-        &mut self,
-        args: &[JsValue],
-    ) -> Result<
-        (
-            RequestData,
-            Url,
-            CookieRequestPolicy,
-            Option<CorsFetchState>,
-            bool,
-        ),
-        FetchError,
-    > {
+    fn prepare_request(&mut self, args: &[JsValue]) -> Result<PreparedRequest, FetchError> {
         let input = args.first().cloned().unwrap_or(JsValue::Undefined);
         let init = args.get(1).cloned().unwrap_or(JsValue::Undefined);
-        let mut request = self.build_request(input, init)?;
+        let request = self.build_request(input, init)?;
+        self.authorize_request(request)
+    }
+
+    /// Apply the document's Fetch policy to an already constructed request.
+    fn authorize_request(&self, mut request: RequestData) -> Result<PreparedRequest, FetchError> {
         let mode = request.mode;
 
         // Non-follow modes require a Browser session whose transport exposes

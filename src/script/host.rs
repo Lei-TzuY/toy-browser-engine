@@ -89,7 +89,7 @@ pub fn headers_ref(headers: HeaderMap) -> HeadersRef {
     HeadersRef::new(headers, HeadersGuard::Mutable)
 }
 
-fn immutable_headers_ref(headers: HeaderMap) -> HeadersRef {
+pub(crate) fn immutable_headers_ref(headers: HeaderMap) -> HeadersRef {
     HeadersRef::new(headers, HeadersGuard::Immutable)
 }
 
