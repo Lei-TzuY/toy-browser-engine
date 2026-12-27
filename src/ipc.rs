@@ -2,7 +2,7 @@
 //! process and confined Renderer worker processes.
 //!
 //! Security invariants enforced at deserialization time:
-//! - Explicit magic (`TBIP`) and protocol version check (currently `10`).
+//! - Explicit magic (`TBIP`) and protocol version check (currently `11`).
 //! - Separate control-frame (`4 MiB`) and framebuffer (`16 MiB`) size caps
 //!   validated *before* buffer allocation.
 //! - `checked_mul` verification of viewport dimensions against `rgba_pixels.len()`.
@@ -23,7 +23,7 @@ use crate::forms::SubmissionMethod;
 /// Magic header identifying every Toy Browser IPC frame.
 pub const IPC_MAGIC: [u8; 4] = *b"TBIP";
 /// Current wire format version.
-pub const IPC_PROTOCOL_VERSION: u16 = 10;
+pub const IPC_PROTOCOL_VERSION: u16 = 11;
 /// Frame header length: `magic(4) + version(2) + msg_type(2) + payload_len(4)`.
 pub const IPC_HEADER_BYTES: usize = 12;
 
@@ -69,6 +69,10 @@ pub const MAX_IPC_FETCH_STATUS_TEXT_BYTES: usize = 1024;
 pub const MAX_IPC_FETCH_METHOD_BYTES: usize = 16;
 /// Maximum bytes in Referrer-Policy or SRI integrity request metadata.
 pub const MAX_IPC_FETCH_METADATA_BYTES: usize = 1024;
+/// Maximum UTF-8 bytes in one Web Storage key sent over IPC.
+pub const MAX_IPC_STORAGE_KEY_BYTES: usize = 64 * 1024;
+/// Maximum UTF-8 bytes in one Web Storage value sent over IPC.
+pub const MAX_IPC_STORAGE_VALUE_BYTES: usize = 1024 * 1024;
 /// Maximum total size allowed on wire for `MSG_RENDER_RESULT` (pixels + metadata).
 pub const MAX_RENDER_RESULT_WIRE_BYTES: usize = MAX_IPC_FRAMEBUFFER_BYTES + 65_536;
 /// Maximum Broker scheduling delay accepted from an untrusted Renderer.
@@ -87,6 +91,7 @@ pub const MSG_DISPATCH_INPUT: u16 = 0x0006;
 pub const MSG_CLIPBOARD_RESPONSE: u16 = 0x0007;
 pub const MSG_FETCH_RESPONSE: u16 = 0x0008;
 pub const MSG_FETCH_ERROR: u16 = 0x0009;
+pub const MSG_STORAGE_RESPONSE: u16 = 0x000A;
 
 pub const MSG_PONG: u16 = 0x0011;
 pub const MSG_REQUEST_SUBRESOURCE: u16 = 0x0012;
@@ -98,6 +103,7 @@ pub const MSG_FORM_SUBMISSION: u16 = 0x0017;
 pub const MSG_CLIPBOARD_REQUEST: u16 = 0x0018;
 pub const MSG_FETCH_REQUEST: u16 = 0x0019;
 pub const MSG_FETCH_ABORT: u16 = 0x001A;
+pub const MSG_STORAGE_REQUEST: u16 = 0x001B;
 
 /// First reserved over-privileged opcode (always rejected by Broker).
 pub const MSG_PRIVILEGED_MIN: u16 = 0xFF00;
@@ -137,6 +143,7 @@ pub enum IpcError {
     InvalidInputEvent(String),
     InvalidWakeupHint(u32),
     InvalidFetchMessage(String),
+    InvalidStorageMessage(String),
     TimedOut(Duration),
     BrokenPipe(String),
 }
@@ -188,6 +195,9 @@ impl fmt::Display for IpcError {
             ),
             IpcError::InvalidFetchMessage(message) => {
                 write!(f, "invalid IPC fetch message: {message}")
+            }
+            IpcError::InvalidStorageMessage(message) => {
+                write!(f, "invalid IPC storage message: {message}")
             }
             IpcError::TimedOut(d) => {
                 write!(f, "IPC operation timed out after {} ms", d.as_millis())
@@ -365,6 +375,67 @@ pub struct IpcFetchResponse {
     pub return_pixels: bool,
 }
 
+/// Storage partition selector sent by the Renderer. The Renderer never
+/// chooses an origin or URL; the Broker derives the partition solely from the
+/// tab's committed document security context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpcStorageArea {
+    Local,
+    Session,
+}
+
+/// One Web Storage operation requested by script inside a confined Renderer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcStorageOp {
+    CheckAccess,
+    GetItem { key: String },
+    SetItem { key: String, value: String },
+    RemoveItem { key: String },
+    Clear,
+    Key { index: u32 },
+    Length,
+}
+
+/// One Renderer-to-Broker Web Storage request. Intentionally carries no origin,
+/// URL, or partition key so a compromised Worker cannot spoof its partition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcStorageRequest {
+    pub tab_id: u64,
+    pub document_epoch: u64,
+    /// Renderer-allocated, strictly increasing per document epoch; never 0.
+    pub request_id: u64,
+    pub area: IpcStorageArea,
+    pub op: IpcStorageOp,
+}
+
+/// Closed status enum returned by the Broker for a storage operation so no
+/// internal paths, other origins, or Broker error strings cross IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpcStorageStatus {
+    Ok,
+    SecurityError,
+    QuotaExceeded,
+}
+
+/// Return payload of a Broker-mediated Web Storage operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcStorageValue {
+    None,
+    String(String),
+    Missing,
+    Length(u32),
+}
+
+/// Broker response to a single [`IpcStorageRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcStorageResponse {
+    pub tab_id: u64,
+    pub document_epoch: u64,
+    pub request_id: u64,
+    pub status: IpcStorageStatus,
+    pub value: IpcStorageValue,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrokerToRenderer {
     Ping {
@@ -418,6 +489,8 @@ pub enum BrokerToRenderer {
         height: u32,
         return_pixels: bool,
     },
+    /// Synchronous answer to one Renderer [`RendererToBroker::StorageRequest`].
+    StorageResponse(Box<IpcStorageResponse>),
     Shutdown,
 }
 
@@ -478,6 +551,9 @@ pub enum RendererToBroker {
         document_epoch: u64,
         fetch_id: u64,
     },
+    /// Synchronous Broker-mediated Web Storage operation (`localStorage` /
+    /// `sessionStorage`).
+    StorageRequest(Box<IpcStorageRequest>),
     Error {
         code: u16,
         message: String,
@@ -984,6 +1060,77 @@ fn fetch_response_type_from_tag(tag: u8) -> Result<IpcFetchResponseType, IpcErro
     }
 }
 
+fn storage_error(message: impl Into<String>) -> IpcError {
+    IpcError::InvalidStorageMessage(message.into())
+}
+
+fn storage_area_tag(area: IpcStorageArea) -> u8 {
+    match area {
+        IpcStorageArea::Local => 0,
+        IpcStorageArea::Session => 1,
+    }
+}
+
+fn storage_area_from_tag(tag: u8) -> Result<IpcStorageArea, IpcError> {
+    match tag {
+        0 => Ok(IpcStorageArea::Local),
+        1 => Ok(IpcStorageArea::Session),
+        _ => Err(storage_error(format!("unknown storage area tag {tag}"))),
+    }
+}
+
+fn storage_status_tag(status: IpcStorageStatus) -> u8 {
+    match status {
+        IpcStorageStatus::Ok => 0,
+        IpcStorageStatus::SecurityError => 1,
+        IpcStorageStatus::QuotaExceeded => 2,
+    }
+}
+
+fn storage_status_from_tag(tag: u8) -> Result<IpcStorageStatus, IpcError> {
+    match tag {
+        0 => Ok(IpcStorageStatus::Ok),
+        1 => Ok(IpcStorageStatus::SecurityError),
+        2 => Ok(IpcStorageStatus::QuotaExceeded),
+        _ => Err(storage_error(format!("unknown storage status tag {tag}"))),
+    }
+}
+
+/// Wire hygiene checks for a Renderer storage request.
+pub fn validate_storage_request(request: &IpcStorageRequest) -> Result<(), IpcError> {
+    if request.request_id == 0 {
+        return Err(storage_error("storage request id 0 is reserved"));
+    }
+    match &request.op {
+        IpcStorageOp::CheckAccess | IpcStorageOp::Clear | IpcStorageOp::Length => {}
+        IpcStorageOp::GetItem { key } | IpcStorageOp::RemoveItem { key } => {
+            check_len(key.len(), MAX_IPC_STORAGE_KEY_BYTES)?;
+        }
+        IpcStorageOp::SetItem { key, value } => {
+            check_len(key.len(), MAX_IPC_STORAGE_KEY_BYTES)?;
+            check_len(value.len(), MAX_IPC_STORAGE_VALUE_BYTES)?;
+        }
+        IpcStorageOp::Key { .. } => {}
+    }
+    Ok(())
+}
+
+/// Wire hygiene checks for a Broker storage response.
+pub fn validate_storage_response(response: &IpcStorageResponse) -> Result<(), IpcError> {
+    if response.request_id == 0 {
+        return Err(storage_error("storage request id 0 is reserved"));
+    }
+    if response.status != IpcStorageStatus::Ok && !matches!(response.value, IpcStorageValue::None) {
+        return Err(storage_error(
+            "non-Ok storage response must carry IpcStorageValue::None",
+        ));
+    }
+    if let IpcStorageValue::String(value) = &response.value {
+        check_len(value.len(), MAX_IPC_STORAGE_VALUE_BYTES)?;
+    }
+    Ok(())
+}
+
 fn check_len(len: usize, max: usize) -> Result<(), IpcError> {
     if len > max {
         Err(IpcError::StringTooLong { len, max })
@@ -1316,6 +1463,26 @@ pub fn encode_broker_message(msg: &BrokerToRenderer) -> Result<(u16, Vec<u8>), I
             out.push(u8::from(*return_pixels));
             Ok((MSG_FETCH_ERROR, out))
         }
+        BrokerToRenderer::StorageResponse(response) => {
+            validate_storage_response(response)?;
+            out.extend_from_slice(&response.tab_id.to_le_bytes());
+            out.extend_from_slice(&response.document_epoch.to_le_bytes());
+            out.extend_from_slice(&response.request_id.to_le_bytes());
+            out.push(storage_status_tag(response.status));
+            match &response.value {
+                IpcStorageValue::None => out.push(0),
+                IpcStorageValue::String(s) => {
+                    out.push(1);
+                    write_str(&mut out, s);
+                }
+                IpcStorageValue::Missing => out.push(2),
+                IpcStorageValue::Length(len) => {
+                    out.push(3);
+                    out.extend_from_slice(&len.to_le_bytes());
+                }
+            }
+            Ok((MSG_STORAGE_RESPONSE, out))
+        }
         BrokerToRenderer::Shutdown => Ok((MSG_SHUTDOWN, out)),
     }
 }
@@ -1503,7 +1670,30 @@ pub fn decode_broker_message(frame: &RawFrame) -> Result<BrokerToRenderer, IpcEr
                 return_pixels,
             }
         }
+        MSG_STORAGE_RESPONSE => {
+            let tab_id = cur.read_u64()?;
+            let document_epoch = cur.read_u64()?;
+            let request_id = cur.read_u64()?;
+            let status = storage_status_from_tag(cur.read_u8()?)?;
+            let value = match cur.read_u8()? {
+                0 => IpcStorageValue::None,
+                1 => IpcStorageValue::String(cur.read_str(MAX_IPC_STORAGE_VALUE_BYTES)?),
+                2 => IpcStorageValue::Missing,
+                3 => IpcStorageValue::Length(cur.read_u32()?),
+                tag => return Err(storage_error(format!("unknown storage value tag {tag}"))),
+            };
+            let response = IpcStorageResponse {
+                tab_id,
+                document_epoch,
+                request_id,
+                status,
+                value,
+            };
+            validate_storage_response(&response)?;
+            BrokerToRenderer::StorageResponse(Box::new(response))
+        }
         MSG_SHUTDOWN => BrokerToRenderer::Shutdown,
+        MSG_STORAGE_REQUEST => return Err(IpcError::UnauthorizedMessage(frame.msg_type)),
         other if other >= MSG_PRIVILEGED_MIN => return Err(IpcError::UnauthorizedMessage(other)),
         other => return Err(IpcError::UnknownMessageType(other)),
     };
@@ -1754,6 +1944,36 @@ pub fn encode_renderer_message(msg: &RendererToBroker) -> Result<(u16, Vec<u8>),
             out.extend_from_slice(&fetch_id.to_le_bytes());
             Ok((MSG_FETCH_ABORT, out))
         }
+        RendererToBroker::StorageRequest(request) => {
+            validate_storage_request(request)?;
+            out.extend_from_slice(&request.tab_id.to_le_bytes());
+            out.extend_from_slice(&request.document_epoch.to_le_bytes());
+            out.extend_from_slice(&request.request_id.to_le_bytes());
+            out.push(storage_area_tag(request.area));
+            match &request.op {
+                IpcStorageOp::CheckAccess => out.push(0),
+                IpcStorageOp::GetItem { key } => {
+                    out.push(1);
+                    write_str(&mut out, key);
+                }
+                IpcStorageOp::SetItem { key, value } => {
+                    out.push(2);
+                    write_str(&mut out, key);
+                    write_str(&mut out, value);
+                }
+                IpcStorageOp::RemoveItem { key } => {
+                    out.push(3);
+                    write_str(&mut out, key);
+                }
+                IpcStorageOp::Clear => out.push(4),
+                IpcStorageOp::Key { index } => {
+                    out.push(5);
+                    out.extend_from_slice(&index.to_le_bytes());
+                }
+                IpcStorageOp::Length => out.push(6),
+            }
+            Ok((MSG_STORAGE_REQUEST, out))
+        }
         RendererToBroker::Error { code, message } => {
             if message.len() > 8192 {
                 return Err(IpcError::StringTooLong {
@@ -2000,6 +2220,41 @@ pub fn decode_renderer_message(frame: &RawFrame) -> Result<RendererToBroker, Ipc
                 fetch_id,
             }
         }
+        MSG_STORAGE_REQUEST => {
+            let tab_id = cur.read_u64()?;
+            let document_epoch = cur.read_u64()?;
+            let request_id = cur.read_u64()?;
+            let area = storage_area_from_tag(cur.read_u8()?)?;
+            let op = match cur.read_u8()? {
+                0 => IpcStorageOp::CheckAccess,
+                1 => IpcStorageOp::GetItem {
+                    key: cur.read_str(MAX_IPC_STORAGE_KEY_BYTES)?,
+                },
+                2 => {
+                    let key = cur.read_str(MAX_IPC_STORAGE_KEY_BYTES)?;
+                    let value = cur.read_str(MAX_IPC_STORAGE_VALUE_BYTES)?;
+                    IpcStorageOp::SetItem { key, value }
+                }
+                3 => IpcStorageOp::RemoveItem {
+                    key: cur.read_str(MAX_IPC_STORAGE_KEY_BYTES)?,
+                },
+                4 => IpcStorageOp::Clear,
+                5 => IpcStorageOp::Key {
+                    index: cur.read_u32()?,
+                },
+                6 => IpcStorageOp::Length,
+                tag => return Err(storage_error(format!("unknown storage op tag {tag}"))),
+            };
+            let request = IpcStorageRequest {
+                tab_id,
+                document_epoch,
+                request_id,
+                area,
+                op,
+            };
+            validate_storage_request(&request)?;
+            RendererToBroker::StorageRequest(Box::new(request))
+        }
         MSG_SHUTDOWN_ACK => RendererToBroker::ShutdownAck,
         MSG_PING
         | MSG_RENDER_DOCUMENT
@@ -2008,7 +2263,8 @@ pub fn decode_renderer_message(frame: &RawFrame) -> Result<RendererToBroker, Ipc
         | MSG_SHUTDOWN
         | MSG_CLIPBOARD_RESPONSE
         | MSG_FETCH_RESPONSE
-        | MSG_FETCH_ERROR => return Err(IpcError::UnauthorizedMessage(frame.msg_type)),
+        | MSG_FETCH_ERROR
+        | MSG_STORAGE_RESPONSE => return Err(IpcError::UnauthorizedMessage(frame.msg_type)),
         other if other >= MSG_PRIVILEGED_MIN => return Err(IpcError::UnauthorizedMessage(other)),
         other => return Err(IpcError::UnknownMessageType(other)),
     };
@@ -2552,7 +2808,20 @@ mod tests {
         ));
 
         // Over-privileged opcode 0xFF01
-        let priv_op = [b'T', b'B', b'I', b'P', 10, 0, 0x01, 0xFF, 0, 0, 0, 0];
+        let priv_op = [
+            b'T',
+            b'B',
+            b'I',
+            b'P',
+            IPC_PROTOCOL_VERSION as u8,
+            0,
+            0x01,
+            0xFF,
+            0,
+            0,
+            0,
+            0,
+        ];
         assert!(matches!(
             read_raw_frame(&mut priv_op.as_slice()),
             Err(IpcError::UnauthorizedMessage(0xFF01))
@@ -2560,7 +2829,18 @@ mod tests {
 
         // Oversized control payload 0xFFFF_FFFF rejected BEFORE allocation
         let huge = [
-            b'T', b'B', b'I', b'P', 10, 0, 0x14, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+            b'T',
+            b'B',
+            b'I',
+            b'P',
+            IPC_PROTOCOL_VERSION as u8,
+            0,
+            0x14,
+            0,
+            0xFF,
+            0xFF,
+            0xFF,
+            0xFF,
         ];
         assert!(matches!(
             read_raw_frame(&mut huge.as_slice()),
@@ -2800,5 +3080,262 @@ mod tests {
         let mut huge = sample_fetch_response();
         huge.body = Some(vec![0; MAX_IPC_FETCH_RESPONSE_BODY_BYTES + 1]);
         assert!(validate_fetch_response(&huge).is_err());
+    }
+
+    #[test]
+    fn roundtrip_v11_storage_messages() {
+        let areas = [IpcStorageArea::Local, IpcStorageArea::Session];
+        let ops = [
+            IpcStorageOp::CheckAccess,
+            IpcStorageOp::GetItem {
+                key: "theme".into(),
+            },
+            IpcStorageOp::SetItem {
+                key: "user".into(),
+                value: "alice-日本語".into(),
+            },
+            IpcStorageOp::RemoveItem {
+                key: "stale".into(),
+            },
+            IpcStorageOp::Clear,
+            IpcStorageOp::Key { index: 3 },
+            IpcStorageOp::Length,
+        ];
+        for (i, area) in areas.iter().enumerate() {
+            for (j, op) in ops.iter().enumerate() {
+                let req = RendererToBroker::StorageRequest(Box::new(IpcStorageRequest {
+                    tab_id: 7,
+                    document_epoch: 2,
+                    request_id: (i * 10 + j + 1) as u64,
+                    area: *area,
+                    op: op.clone(),
+                }));
+                assert_eq!(renderer_roundtrip(&req).unwrap(), req);
+            }
+        }
+
+        let responses = [
+            IpcStorageResponse {
+                tab_id: 7,
+                document_epoch: 2,
+                request_id: 1,
+                status: IpcStorageStatus::Ok,
+                value: IpcStorageValue::None,
+            },
+            IpcStorageResponse {
+                tab_id: 7,
+                document_epoch: 2,
+                request_id: 2,
+                status: IpcStorageStatus::Ok,
+                value: IpcStorageValue::String("value".into()),
+            },
+            IpcStorageResponse {
+                tab_id: 7,
+                document_epoch: 2,
+                request_id: 3,
+                status: IpcStorageStatus::Ok,
+                value: IpcStorageValue::Missing,
+            },
+            IpcStorageResponse {
+                tab_id: 7,
+                document_epoch: 2,
+                request_id: 4,
+                status: IpcStorageStatus::Ok,
+                value: IpcStorageValue::Length(42),
+            },
+            IpcStorageResponse {
+                tab_id: 7,
+                document_epoch: 2,
+                request_id: 5,
+                status: IpcStorageStatus::SecurityError,
+                value: IpcStorageValue::None,
+            },
+            IpcStorageResponse {
+                tab_id: 7,
+                document_epoch: 2,
+                request_id: 6,
+                status: IpcStorageStatus::QuotaExceeded,
+                value: IpcStorageValue::None,
+            },
+        ];
+        for resp in responses {
+            let msg = BrokerToRenderer::StorageResponse(Box::new(resp));
+            assert_eq!(broker_roundtrip(&msg).unwrap(), msg);
+        }
+    }
+
+    #[test]
+    fn storage_messages_are_direction_checked() {
+        let req = RendererToBroker::StorageRequest(Box::new(IpcStorageRequest {
+            tab_id: 1,
+            document_epoch: 1,
+            request_id: 1,
+            area: IpcStorageArea::Local,
+            op: IpcStorageOp::Length,
+        }));
+        let (msg_type, payload) = encode_renderer_message(&req).unwrap();
+        assert!(matches!(
+            decode_broker_message(&RawFrame { msg_type, payload }),
+            Err(IpcError::UnauthorizedMessage(MSG_STORAGE_REQUEST))
+        ));
+
+        let resp = BrokerToRenderer::StorageResponse(Box::new(IpcStorageResponse {
+            tab_id: 1,
+            document_epoch: 1,
+            request_id: 1,
+            status: IpcStorageStatus::Ok,
+            value: IpcStorageValue::Length(0),
+        }));
+        let (msg_type, payload) = encode_broker_message(&resp).unwrap();
+        assert!(matches!(
+            decode_renderer_message(&RawFrame { msg_type, payload }),
+            Err(IpcError::UnauthorizedMessage(MSG_STORAGE_RESPONSE))
+        ));
+    }
+
+    #[test]
+    fn malformed_storage_messages_fail_closed() {
+        let zero_req = RendererToBroker::StorageRequest(Box::new(IpcStorageRequest {
+            tab_id: 1,
+            document_epoch: 1,
+            request_id: 0,
+            area: IpcStorageArea::Local,
+            op: IpcStorageOp::CheckAccess,
+        }));
+        assert!(encode_renderer_message(&zero_req).is_err());
+
+        let zero_resp = BrokerToRenderer::StorageResponse(Box::new(IpcStorageResponse {
+            tab_id: 1,
+            document_epoch: 1,
+            request_id: 0,
+            status: IpcStorageStatus::Ok,
+            value: IpcStorageValue::None,
+        }));
+        assert!(encode_broker_message(&zero_resp).is_err());
+
+        // Non-Ok status with non-None payload must be rejected on encode and decode.
+        let bad_err = BrokerToRenderer::StorageResponse(Box::new(IpcStorageResponse {
+            tab_id: 1,
+            document_epoch: 1,
+            request_id: 1,
+            status: IpcStorageStatus::SecurityError,
+            value: IpcStorageValue::String("leak".into()),
+        }));
+        assert!(matches!(
+            encode_broker_message(&bad_err),
+            Err(IpcError::InvalidStorageMessage(_))
+        ));
+        let mut raw_bad_err = Vec::new();
+        raw_bad_err.extend_from_slice(&1u64.to_le_bytes());
+        raw_bad_err.extend_from_slice(&1u64.to_le_bytes());
+        raw_bad_err.extend_from_slice(&1u64.to_le_bytes());
+        raw_bad_err.push(1); // SecurityError
+        raw_bad_err.push(1); // String
+        write_str(&mut raw_bad_err, "leak");
+        assert!(matches!(
+            decode_broker_message(&RawFrame {
+                msg_type: MSG_STORAGE_RESPONSE,
+                payload: raw_bad_err,
+            }),
+            Err(IpcError::InvalidStorageMessage(_))
+        ));
+
+        // Unknown area tag, op tag, status tag, value tag.
+        let (msg_type, mut req_payload) = encode_renderer_message(
+            &RendererToBroker::StorageRequest(Box::new(IpcStorageRequest {
+                tab_id: 1,
+                document_epoch: 1,
+                request_id: 1,
+                area: IpcStorageArea::Local,
+                op: IpcStorageOp::Clear,
+            })),
+        )
+        .unwrap();
+        req_payload[24] = 9;
+        assert!(matches!(
+            decode_renderer_message(&RawFrame {
+                msg_type,
+                payload: req_payload.clone(),
+            }),
+            Err(IpcError::InvalidStorageMessage(_))
+        ));
+        req_payload[24] = 0;
+        req_payload[25] = 99;
+        assert!(matches!(
+            decode_renderer_message(&RawFrame {
+                msg_type,
+                payload: req_payload.clone(),
+            }),
+            Err(IpcError::InvalidStorageMessage(_))
+        ));
+        req_payload[25] = 4;
+        req_payload.push(0xAA);
+        assert!(matches!(
+            decode_renderer_message(&RawFrame {
+                msg_type,
+                payload: req_payload,
+            }),
+            Err(IpcError::TrailingBytes(1))
+        ));
+
+        // Oversized key / value refused before allocation.
+        let mut big_key = Vec::new();
+        big_key.extend_from_slice(&1u64.to_le_bytes());
+        big_key.extend_from_slice(&1u64.to_le_bytes());
+        big_key.extend_from_slice(&1u64.to_le_bytes());
+        big_key.push(0); // Local
+        big_key.push(1); // GetItem
+        big_key.extend_from_slice(&((MAX_IPC_STORAGE_KEY_BYTES as u32) + 1).to_le_bytes());
+        assert!(matches!(
+            decode_renderer_message(&RawFrame {
+                msg_type: MSG_STORAGE_REQUEST,
+                payload: big_key,
+            }),
+            Err(IpcError::StringTooLong { .. })
+        ));
+
+        let mut big_val = Vec::new();
+        big_val.extend_from_slice(&1u64.to_le_bytes());
+        big_val.extend_from_slice(&1u64.to_le_bytes());
+        big_val.extend_from_slice(&1u64.to_le_bytes());
+        big_val.push(0); // Local
+        big_val.push(2); // SetItem
+        write_str(&mut big_val, "k");
+        big_val.extend_from_slice(&((MAX_IPC_STORAGE_VALUE_BYTES as u32) + 1).to_le_bytes());
+        assert!(matches!(
+            decode_renderer_message(&RawFrame {
+                msg_type: MSG_STORAGE_REQUEST,
+                payload: big_val,
+            }),
+            Err(IpcError::StringTooLong { .. })
+        ));
+
+        let mut bad_status = Vec::new();
+        bad_status.extend_from_slice(&1u64.to_le_bytes());
+        bad_status.extend_from_slice(&1u64.to_le_bytes());
+        bad_status.extend_from_slice(&1u64.to_le_bytes());
+        bad_status.push(9);
+        bad_status.push(0);
+        assert!(matches!(
+            decode_broker_message(&RawFrame {
+                msg_type: MSG_STORAGE_RESPONSE,
+                payload: bad_status,
+            }),
+            Err(IpcError::InvalidStorageMessage(_))
+        ));
+
+        let mut bad_value = Vec::new();
+        bad_value.extend_from_slice(&1u64.to_le_bytes());
+        bad_value.extend_from_slice(&1u64.to_le_bytes());
+        bad_value.extend_from_slice(&1u64.to_le_bytes());
+        bad_value.push(0);
+        bad_value.push(9);
+        assert!(matches!(
+            decode_broker_message(&RawFrame {
+                msg_type: MSG_STORAGE_RESPONSE,
+                payload: bad_value,
+            }),
+            Err(IpcError::InvalidStorageMessage(_))
+        ));
     }
 }

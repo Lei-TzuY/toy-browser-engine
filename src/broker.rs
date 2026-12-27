@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::broker_fetch::{RendererFetchHost, RendererFetchOutcome};
+use crate::broker_storage::{BrokerStorageStore, RendererStorageHost, StorageQuotaConfig};
 use crate::cookie_network::CookieJarRef;
 use crate::cookie_same_site::SameSiteRequestContext;
 use crate::cross_origin_resource_policy::{CorpOriginRelation, CrossOriginEmbedderPolicy};
@@ -111,8 +112,13 @@ pub struct TabSecurityContext {
     pub integrity_policy: IntegrityPolicyContainer,
     pub now_ms: u64,
     /// Broker document generation this context was built for. Renderer
-    /// `fetch()` requests run only while it still names the committed document.
+    /// `fetch()` and storage requests run only while it still names the
+    /// committed document.
     pub document_generation: u64,
+    /// When `true`, the Broker treats this document as having an opaque storage
+    /// origin (e.g. sandboxed iframe/document) and rejects storage with
+    /// `SecurityError`.
+    pub storage_opaque: bool,
 }
 
 impl TabSecurityContext {
@@ -144,12 +150,19 @@ impl TabSecurityContext {
             integrity_policy: IntegrityPolicyContainer::default(),
             now_ms,
             document_generation: 0,
+            storage_opaque: false,
         }
     }
 
     /// Record which committed Broker document this context describes.
     pub fn with_document_generation(mut self, document_generation: u64) -> Self {
         self.document_generation = document_generation;
+        self
+    }
+
+    /// Mark this document as having an opaque origin for Web Storage.
+    pub fn with_storage_opaque(mut self, opaque: bool) -> Self {
+        self.storage_opaque = opaque;
         self
     }
 
@@ -760,6 +773,8 @@ struct ManagedTabRenderer {
     document_epoch: u64,
     /// Broker-mediated `fetch()` state for this Worker.
     fetch: RendererFetchHost,
+    /// Broker-mediated Web Storage validator for this Worker.
+    storage: RendererStorageHost,
 }
 
 impl ManagedTabRenderer {
@@ -776,6 +791,7 @@ impl ManagedTabRenderer {
             confinement,
             document_epoch: 0,
             fetch: RendererFetchHost::new(),
+            storage: RendererStorageHost::new(),
         }
     }
 }
@@ -820,6 +836,7 @@ pub struct TabRendererPool {
     max_renderers: usize,
     base_timeout: Duration,
     renderers: HashMap<u64, ManagedTabRenderer>,
+    storage: BrokerStorageStore,
     nonce_seq: u64,
 }
 
@@ -830,6 +847,7 @@ impl TabRendererPool {
             max_renderers: max_renderers.max(1),
             base_timeout: Duration::from_secs(5),
             renderers: HashMap::new(),
+            storage: BrokerStorageStore::new(),
             nonce_seq: 1,
         }
     }
@@ -837,6 +855,22 @@ impl TabRendererPool {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.base_timeout = timeout;
         self
+    }
+
+    /// Override the Broker-enforced Web Storage quota configuration.
+    pub fn with_storage_quota(mut self, quota: StorageQuotaConfig) -> Self {
+        self.storage = BrokerStorageStore::with_quota(quota);
+        self
+    }
+
+    /// Inspect the Broker-owned Web Storage store.
+    pub fn storage(&self) -> &BrokerStorageStore {
+        &self.storage
+    }
+
+    /// Mutably access the Broker-owned Web Storage store.
+    pub fn storage_mut(&mut self) -> &mut BrokerStorageStore {
+        &mut self.storage
     }
 
     /// Locate `renderer_worker` / `renderer_worker.exe` beside the running binary
@@ -994,6 +1028,10 @@ impl TabRendererPool {
         entry
             .fetch
             .begin_document(entry.document_epoch, ctx.document_generation);
+        entry
+            .storage
+            .begin_document(entry.document_epoch, ctx.document_generation);
+        entry.storage.begin_turn();
         let child = entry.child.as_mut().expect("ready entry must have child");
 
         if let Err(err) = child.send(&BrokerToRenderer::RenderDocument {
@@ -1077,6 +1115,22 @@ impl TabRendererPool {
                         ctx,
                         message,
                     ) {
+                        return Err(Self::fail_entry(entry, err));
+                    }
+                }
+                Ok(RendererToBroker::StorageRequest(request)) => {
+                    let response = match entry.storage.validate_and_handle(
+                        tab_id,
+                        ctx,
+                        &mut self.storage,
+                        &request,
+                    ) {
+                        Ok(response) => response,
+                        Err(err) => return Err(Self::fail_entry(entry, err)),
+                    };
+                    if let Err(err) =
+                        child.send(&BrokerToRenderer::StorageResponse(Box::new(response)))
+                    {
                         return Err(Self::fail_entry(entry, err));
                     }
                 }
@@ -1256,6 +1310,7 @@ impl TabRendererPool {
         };
         let timeout = self.base_timeout;
         let entry = self.renderers.get_mut(&tab_id).unwrap();
+        entry.storage.begin_turn();
         let pid = entry.child.as_ref().map(ConfinedChild::pid).unwrap_or(0);
         let child = entry.child.as_mut().expect("ready entry must have child");
 
@@ -1430,6 +1485,22 @@ impl TabRendererPool {
                         return Err(Self::fail_entry(entry, err));
                     }
                 }
+                Ok(RendererToBroker::StorageRequest(request)) => {
+                    let response = match entry.storage.validate_and_handle(
+                        tab_id,
+                        ctx,
+                        &mut self.storage,
+                        &request,
+                    ) {
+                        Ok(response) => response,
+                        Err(err) => return Err(Self::fail_entry(entry, err)),
+                    };
+                    if let Err(err) =
+                        child.send(&BrokerToRenderer::StorageResponse(Box::new(response)))
+                    {
+                        return Err(Self::fail_entry(entry, err));
+                    }
+                }
                 Ok(RendererToBroker::Error { code, message }) => {
                     return Err(format!("renderer error ({code}): {message}"));
                 }
@@ -1535,6 +1606,7 @@ impl TabRendererPool {
         let Some(child) = entry.child.as_mut() else {
             return Ok(None);
         };
+        entry.storage.begin_turn();
         if let Err(err) = child.send(&message) {
             return Err(Self::fail_entry(entry, err));
         }
@@ -1592,6 +1664,22 @@ impl TabRendererPool {
                         return Err(Self::fail_entry(entry, err));
                     }
                 }
+                Ok(RendererToBroker::StorageRequest(request)) => {
+                    let response = match entry.storage.validate_and_handle(
+                        tab_id,
+                        ctx,
+                        &mut self.storage,
+                        &request,
+                    ) {
+                        Ok(response) => response,
+                        Err(err) => return Err(Self::fail_entry(entry, err)),
+                    };
+                    if let Err(err) =
+                        child.send(&BrokerToRenderer::StorageResponse(Box::new(response)))
+                    {
+                        return Err(Self::fail_entry(entry, err));
+                    }
+                }
                 Ok(RendererToBroker::NavigationRequest { .. }) => {
                     return Err(Self::fail_entry(
                         entry,
@@ -1643,8 +1731,10 @@ impl TabRendererPool {
         self.ensure_ready(tab_id)
     }
 
-    /// Cleanly shut down and remove one tab's confined Renderer.
+    /// Cleanly shut down and remove one tab's confined Renderer and clear its
+    /// `sessionStorage` partitions.
     pub fn close_tab(&mut self, tab_id: u64) {
+        self.storage.clear_tab_session_storage(tab_id);
         if let Some(mut entry) = self.renderers.remove(&tab_id) {
             entry.state = RendererLifecycleState::Closed;
             if let Some(mut child) = entry.child.take() {

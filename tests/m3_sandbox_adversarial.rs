@@ -29,6 +29,7 @@ use browser_engine::integrity_policy_headers::IntegrityPolicyContainer;
 use browser_engine::ipc::{
     decode_renderer_message, encode_broker_message, read_raw_frame, write_raw_frame,
     BrokerToRenderer, IpcError, RawFrame, RendererInputEvent, RendererToBroker, TimedFrameReader,
+    IPC_PROTOCOL_VERSION,
 };
 use browser_engine::net::{FetchError, FetchRequest, FetchResponse, ResourceLoader, Url};
 use browser_engine::sandbox::{ConfinedChild, ConfinementConfig, ConfinementReport};
@@ -498,7 +499,22 @@ fn adversarial_06_malformed_messages() {
     assert!(matches!(res, Err(IpcError::InvalidDimensions { .. })));
 
     // Truncated stream rejection
-    let truncated = [b'T', b'B', b'I', b'P', 10, 0, 0x14, 0, 10, 0, 0, 0, 1, 2];
+    let truncated = [
+        b'T',
+        b'B',
+        b'I',
+        b'P',
+        IPC_PROTOCOL_VERSION as u8,
+        0,
+        0x14,
+        0,
+        10,
+        0,
+        0,
+        0,
+        1,
+        2,
+    ];
     let trunc_res = read_raw_frame(&mut truncated.as_slice());
     assert!(matches!(trunc_res, Err(IpcError::TruncatedFrame(_))));
 }
@@ -827,6 +843,7 @@ fn adversarial_10_broker_confused_deputy_prevention() {
         integrity_policy: IntegrityPolicyContainer::default(),
         now_ms: 0,
         document_generation: 0,
+        storage_opaque: false,
     };
 
     // 1a. Renderer tries forging Cookie & Origin & Sec-Fetch-Site while loading valid same-origin asset

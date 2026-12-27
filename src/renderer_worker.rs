@@ -7,7 +7,9 @@
 //! task); this process never opens sockets, reads page-selected files,
 //! accesses the clipboard or spawns a child.
 
+use std::cell::Cell;
 use std::io;
+use std::rc::Rc;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Mutex,
@@ -21,13 +23,16 @@ use crate::document::{Document, PointerState};
 use crate::input::{Key, KeyEvent, Modifiers};
 use crate::ipc::{
     checked_rgba_len, decode_broker_message, encode_hex, read_raw_frame, send_renderer_message,
-    BrokerToRenderer, ClipboardOperation, IpcError, IpcFetchRequest, RendererInputEvent,
-    RendererToBroker, MAX_RENDERER_WAKEUP_MS,
+    BrokerToRenderer, ClipboardOperation, IpcError, IpcFetchRequest, IpcStorageArea, IpcStorageOp,
+    IpcStorageRequest, IpcStorageResponse, IpcStorageStatus, IpcStorageValue, RendererInputEvent,
+    RendererToBroker, MAX_IPC_STORAGE_KEY_BYTES, MAX_IPC_STORAGE_VALUE_BYTES,
+    MAX_RENDERER_WAKEUP_MS,
 };
 use crate::net::{LoadError, Resource, ResourceLoader, SubresourceRequest, Url};
 use crate::sandbox::{apply_worker_lockdown_at_startup, ConfinementReport};
 use crate::script::fetch_bridge::BridgedFetchResponse;
 use crate::script::interp::EventInit;
+use crate::script::storage_bridge::{StorageArea, StorageBridge, StorageBridgeError};
 use crate::script::JsValue;
 
 struct WorkerIpc {
@@ -90,6 +95,240 @@ impl BrokerRpcResourceLoader {
         LoadError::Io {
             url: url.to_string(),
             message: error.to_string(),
+        }
+    }
+
+    fn storage_roundtrip(
+        &self,
+        request: IpcStorageRequest,
+    ) -> Result<IpcStorageResponse, IpcError> {
+        let _serial = self
+            .request_serial
+            .lock()
+            .map_err(|error| IpcError::BrokenPipe(error.to_string()))?;
+        let ipc = self
+            .ipc
+            .lock()
+            .map_err(|error| IpcError::BrokenPipe(error.to_string()))?;
+        if ipc.tab_id == 0 || request.tab_id != ipc.tab_id {
+            return Err(IpcError::InvalidStorageMessage(
+                "storage request attempted without a matching committed tab".into(),
+            ));
+        }
+        let expected_tab = request.tab_id;
+        let expected_epoch = request.document_epoch;
+        let expected_id = request.request_id;
+        let message = RendererToBroker::StorageRequest(Box::new(request));
+        {
+            let mut stdout = ipc.stdout.lock();
+            send_renderer_message(&mut stdout, &message)?;
+        }
+        let frame = {
+            let mut stdin = ipc.stdin.lock();
+            read_raw_frame(&mut stdin)?
+        };
+        match decode_broker_message(&frame)? {
+            BrokerToRenderer::StorageResponse(response)
+                if response.tab_id == expected_tab
+                    && response.document_epoch == expected_epoch
+                    && response.request_id == expected_id =>
+            {
+                Ok(*response)
+            }
+            _ => Err(IpcError::InvalidStorageMessage(
+                "Broker storage response did not match request identity".into(),
+            )),
+        }
+    }
+}
+
+/// Confined Renderer implementation of [`StorageBridge`] forwarding every
+/// `localStorage` and `sessionStorage` operation synchronously to the Broker.
+struct WorkerStorageBridge {
+    rpc: Rc<BrokerRpcResourceLoader>,
+    tab_id: u64,
+    document_epoch: u64,
+    next_request_id: AtomicU64,
+    local_access_ok: Cell<bool>,
+    session_access_ok: Cell<bool>,
+    ipc_broken: Rc<Cell<bool>>,
+}
+
+impl WorkerStorageBridge {
+    fn new(
+        rpc: Rc<BrokerRpcResourceLoader>,
+        tab_id: u64,
+        document_epoch: u64,
+        ipc_broken: Rc<Cell<bool>>,
+    ) -> Self {
+        Self {
+            rpc,
+            tab_id,
+            document_epoch,
+            next_request_id: AtomicU64::new(1),
+            local_access_ok: Cell::new(false),
+            session_access_ok: Cell::new(false),
+            ipc_broken,
+        }
+    }
+
+    fn area_wire(area: StorageArea) -> IpcStorageArea {
+        match area {
+            StorageArea::Local => IpcStorageArea::Local,
+            StorageArea::Session => IpcStorageArea::Session,
+        }
+    }
+
+    fn access_flag(&self, area: StorageArea) -> &Cell<bool> {
+        match area {
+            StorageArea::Local => &self.local_access_ok,
+            StorageArea::Session => &self.session_access_ok,
+        }
+    }
+
+    fn call(
+        &self,
+        area: StorageArea,
+        op: IpcStorageOp,
+    ) -> Result<IpcStorageValue, StorageBridgeError> {
+        if self.ipc_broken.get() {
+            return Err(StorageBridgeError::SecurityError);
+        }
+        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let request = IpcStorageRequest {
+            tab_id: self.tab_id,
+            document_epoch: self.document_epoch,
+            request_id,
+            area: Self::area_wire(area),
+            op,
+        };
+        let response = match self.rpc.storage_roundtrip(request) {
+            Ok(response) => response,
+            Err(_) => {
+                self.ipc_broken.set(true);
+                return Err(StorageBridgeError::SecurityError);
+            }
+        };
+        match response.status {
+            IpcStorageStatus::Ok => Ok(response.value),
+            IpcStorageStatus::SecurityError => {
+                self.access_flag(area).set(false);
+                Err(StorageBridgeError::SecurityError)
+            }
+            IpcStorageStatus::QuotaExceeded => Err(StorageBridgeError::QuotaExceeded),
+        }
+    }
+}
+
+impl StorageBridge for WorkerStorageBridge {
+    fn check_access(&self, area: StorageArea) -> Result<(), StorageBridgeError> {
+        if self.access_flag(area).get() {
+            return Ok(());
+        }
+        match self.call(area, IpcStorageOp::CheckAccess)? {
+            IpcStorageValue::None => {
+                self.access_flag(area).set(true);
+                Ok(())
+            }
+            _ => {
+                self.ipc_broken.set(true);
+                Err(StorageBridgeError::SecurityError)
+            }
+        }
+    }
+
+    fn get_item(&self, area: StorageArea, key: &str) -> Result<Option<String>, StorageBridgeError> {
+        if key.len() > MAX_IPC_STORAGE_KEY_BYTES {
+            self.check_access(area)?;
+            return Ok(None);
+        }
+        match self.call(
+            area,
+            IpcStorageOp::GetItem {
+                key: key.to_string(),
+            },
+        )? {
+            IpcStorageValue::String(val) => Ok(Some(val)),
+            IpcStorageValue::Missing => Ok(None),
+            _ => {
+                self.ipc_broken.set(true);
+                Err(StorageBridgeError::SecurityError)
+            }
+        }
+    }
+
+    fn set_item(
+        &self,
+        area: StorageArea,
+        key: &str,
+        value: &str,
+    ) -> Result<(), StorageBridgeError> {
+        if key.len() > MAX_IPC_STORAGE_KEY_BYTES || value.len() > MAX_IPC_STORAGE_VALUE_BYTES {
+            self.check_access(area)?;
+            return Err(StorageBridgeError::QuotaExceeded);
+        }
+        match self.call(
+            area,
+            IpcStorageOp::SetItem {
+                key: key.to_string(),
+                value: value.to_string(),
+            },
+        )? {
+            IpcStorageValue::None => Ok(()),
+            _ => {
+                self.ipc_broken.set(true);
+                Err(StorageBridgeError::SecurityError)
+            }
+        }
+    }
+
+    fn remove_item(&self, area: StorageArea, key: &str) -> Result<(), StorageBridgeError> {
+        if key.len() > MAX_IPC_STORAGE_KEY_BYTES {
+            self.check_access(area)?;
+            return Ok(());
+        }
+        match self.call(
+            area,
+            IpcStorageOp::RemoveItem {
+                key: key.to_string(),
+            },
+        )? {
+            IpcStorageValue::None => Ok(()),
+            _ => {
+                self.ipc_broken.set(true);
+                Err(StorageBridgeError::SecurityError)
+            }
+        }
+    }
+
+    fn clear(&self, area: StorageArea) -> Result<(), StorageBridgeError> {
+        match self.call(area, IpcStorageOp::Clear)? {
+            IpcStorageValue::None => Ok(()),
+            _ => {
+                self.ipc_broken.set(true);
+                Err(StorageBridgeError::SecurityError)
+            }
+        }
+    }
+
+    fn key(&self, area: StorageArea, index: u32) -> Result<Option<String>, StorageBridgeError> {
+        match self.call(area, IpcStorageOp::Key { index })? {
+            IpcStorageValue::String(k) => Ok(Some(k)),
+            IpcStorageValue::Missing => Ok(None),
+            _ => {
+                self.ipc_broken.set(true);
+                Err(StorageBridgeError::SecurityError)
+            }
+        }
+    }
+
+    fn length(&self, area: StorageArea) -> Result<u32, StorageBridgeError> {
+        match self.call(area, IpcStorageOp::Length)? {
+            IpcStorageValue::Length(len) => Ok(len),
+            _ => {
+                self.ipc_broken.set(true);
+                Err(StorageBridgeError::SecurityError)
+            }
         }
     }
 }
@@ -186,7 +425,7 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
     let enable_seccomp = std::env::var("TBE_SANDBOX_SECCOMP").as_deref() != Ok("0");
     let confinement: ConfinementReport = apply_worker_lockdown_at_startup(enable_seccomp);
     let confinement_json = confinement.to_json_line();
-    let rpc = BrokerRpcResourceLoader::new();
+    let rpc = Rc::new(BrokerRpcResourceLoader::new());
     let mut session: Option<RendererSession> = None;
     // Counts accepted RenderDocument messages. The Broker keeps the same
     // count, so a fetch answer for a previous document can be recognized.
@@ -227,11 +466,33 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
                 document_epoch = document_epoch.wrapping_add(1);
                 // The previous document's pending fetches die with it.
                 session = None;
-                match RendererSession::new(tab_id, document_epoch, &url, &html, &css, &rpc) {
+                let ipc_broken = Rc::new(Cell::new(false));
+                let storage_bridge: Rc<dyn StorageBridge> = Rc::new(WorkerStorageBridge::new(
+                    rpc.clone(),
+                    tab_id,
+                    document_epoch,
+                    ipc_broken.clone(),
+                ));
+                match RendererSession::new_with_storage(
+                    tab_id,
+                    document_epoch,
+                    &url,
+                    &html,
+                    &css,
+                    rpc.as_ref(),
+                    Some(storage_bridge),
+                    Some(ipc_broken),
+                ) {
                     Ok(mut new_session) => {
+                        if new_session.storage_ipc_broken() {
+                            return Ok(());
+                        }
                         let reply = new_session.render(width, height, return_pixels);
+                        if new_session.storage_ipc_broken() {
+                            return Ok(());
+                        }
                         new_session
-                            .flush_fetch_messages(&rpc)
+                            .flush_fetch_messages(rpc.as_ref())
                             .map_err(io::Error::from)?;
                         session = Some(new_session);
                         rpc.send_message(&reply).map_err(io::Error::from)?;
@@ -254,7 +515,7 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
                     Some(current) if current.tab_id == tab_id => {
                         match current.dispatch_input(
                             &event,
-                            &rpc,
+                            rpc.as_ref(),
                             width,
                             height,
                             return_pixels,
@@ -288,7 +549,7 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
                                             operation,
                                             accepted,
                                             text,
-                                            &rpc,
+                                            rpc.as_ref(),
                                             width,
                                             height,
                                             return_pixels,
@@ -318,8 +579,11 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
                 // Fetch traffic must precede any reply that ends the Broker's
                 // read loop (render, navigation, form submission).
                 if let Some(current) = session.as_mut() {
+                    if current.storage_ipc_broken() {
+                        return Ok(());
+                    }
                     current
-                        .flush_fetch_messages(&rpc)
+                        .flush_fetch_messages(rpc.as_ref())
                         .map_err(io::Error::from)?;
                 }
                 rpc.send_message(&reply).map_err(io::Error::from)?;
@@ -344,8 +608,11 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
                             response.height,
                             response.return_pixels,
                         );
+                        if current.storage_ipc_broken() {
+                            return Ok(());
+                        }
                         current
-                            .flush_fetch_messages(&rpc)
+                            .flush_fetch_messages(rpc.as_ref())
                             .map_err(io::Error::from)?;
                         reply
                     }
@@ -378,8 +645,11 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
                             height,
                             return_pixels,
                         );
+                        if current.storage_ipc_broken() {
+                            return Ok(());
+                        }
                         current
-                            .flush_fetch_messages(&rpc)
+                            .flush_fetch_messages(rpc.as_ref())
                             .map_err(io::Error::from)?;
                         reply
                     }
@@ -394,7 +664,8 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
             }
             BrokerToRenderer::ClipboardResponse { .. }
             | BrokerToRenderer::SubresourceResponse { .. }
-            | BrokerToRenderer::SubresourceDenied { .. } => {
+            | BrokerToRenderer::SubresourceDenied { .. }
+            | BrokerToRenderer::StorageResponse(_) => {
                 rpc.send_message(&RendererToBroker::Error {
                     code: 3,
                     message: "unexpected unsolicited subresource message".into(),
@@ -436,9 +707,11 @@ struct RendererSession {
     pointer_last_position: Option<(i32, i32)>,
     pointer_dragged: bool,
     pointer_selection_target: Option<Vec<usize>>,
+    storage_ipc_broken: Option<Rc<Cell<bool>>>,
 }
 
 impl RendererSession {
+    #[cfg(test)]
     fn new(
         tab_id: u64,
         document_epoch: u64,
@@ -447,16 +720,39 @@ impl RendererSession {
         css: &str,
         loader: &dyn ResourceLoader,
     ) -> Result<Self, String> {
+        Self::new_with_storage(tab_id, document_epoch, url, html, css, loader, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_storage(
+        tab_id: u64,
+        document_epoch: u64,
+        url: &str,
+        html: &str,
+        css: &str,
+        loader: &dyn ResourceLoader,
+        storage_bridge: Option<Rc<dyn StorageBridge>>,
+        storage_ipc_broken: Option<Rc<Cell<bool>>>,
+    ) -> Result<Self, String> {
         let document_url =
             Url::parse(url).map_err(|error| format!("invalid document URL: {error}"))?;
-        // The bridge must exist before parsing so bootstrap scripts' fetch()
-        // calls are recorded for the Broker rather than failing offline.
-        let mut document = Document::from_html_for_confined_renderer(
-            html,
-            &document_url,
-            loader,
-            Some(&document_url),
-        );
+        // Both fetch and storage bridges must exist before parsing so inline
+        // bootstrap scripts route through the Broker from the first statement.
+        let mut document = match storage_bridge {
+            Some(bridge) => Document::from_html_for_confined_renderer_with_storage(
+                html,
+                &document_url,
+                loader,
+                Some(&document_url),
+                bridge,
+            ),
+            None => Document::from_html_for_confined_renderer(
+                html,
+                &document_url,
+                loader,
+                Some(&document_url),
+            ),
+        };
         if !css.trim().is_empty() {
             document.append_stylesheet_text(css);
         }
@@ -474,7 +770,14 @@ impl RendererSession {
             pointer_last_position: None,
             pointer_dragged: false,
             pointer_selection_target: None,
+            storage_ipc_broken,
         })
+    }
+
+    fn storage_ipc_broken(&self) -> bool {
+        self.storage_ipc_broken
+            .as_ref()
+            .is_some_and(|flag| flag.get())
     }
 
     fn run_event_loop_at(&mut self, now_ms: f64) {
@@ -2278,5 +2581,175 @@ mod tests {
             .find(|request| request.destination == "image")
             .unwrap();
         assert_eq!(image.mode, "cors");
+    }
+
+    struct MockStorageBridge {
+        local: std::cell::RefCell<Vec<(String, String)>>,
+        session: std::cell::RefCell<Vec<(String, String)>>,
+        deny_access: bool,
+        max_entries: usize,
+    }
+
+    impl MockStorageBridge {
+        fn new(deny_access: bool, max_entries: usize) -> Self {
+            Self {
+                local: std::cell::RefCell::new(Vec::new()),
+                session: std::cell::RefCell::new(Vec::new()),
+                deny_access,
+                max_entries,
+            }
+        }
+
+        fn bucket(&self, area: StorageArea) -> &std::cell::RefCell<Vec<(String, String)>> {
+            match area {
+                StorageArea::Local => &self.local,
+                StorageArea::Session => &self.session,
+            }
+        }
+    }
+
+    impl StorageBridge for MockStorageBridge {
+        fn check_access(&self, _area: StorageArea) -> Result<(), StorageBridgeError> {
+            if self.deny_access {
+                Err(StorageBridgeError::SecurityError)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn get_item(
+            &self,
+            area: StorageArea,
+            key: &str,
+        ) -> Result<Option<String>, StorageBridgeError> {
+            self.check_access(area)?;
+            Ok(self
+                .bucket(area)
+                .borrow()
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone()))
+        }
+
+        fn set_item(
+            &self,
+            area: StorageArea,
+            key: &str,
+            value: &str,
+        ) -> Result<(), StorageBridgeError> {
+            self.check_access(area)?;
+            let mut entries = self.bucket(area).borrow_mut();
+            if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == key) {
+                *slot = value.to_string();
+                return Ok(());
+            }
+            if entries.len() >= self.max_entries {
+                return Err(StorageBridgeError::QuotaExceeded);
+            }
+            entries.push((key.to_string(), value.to_string()));
+            Ok(())
+        }
+
+        fn remove_item(&self, area: StorageArea, key: &str) -> Result<(), StorageBridgeError> {
+            self.check_access(area)?;
+            self.bucket(area).borrow_mut().retain(|(k, _)| k != key);
+            Ok(())
+        }
+
+        fn clear(&self, area: StorageArea) -> Result<(), StorageBridgeError> {
+            self.check_access(area)?;
+            self.bucket(area).borrow_mut().clear();
+            Ok(())
+        }
+
+        fn key(&self, area: StorageArea, index: u32) -> Result<Option<String>, StorageBridgeError> {
+            self.check_access(area)?;
+            Ok(self
+                .bucket(area)
+                .borrow()
+                .get(index as usize)
+                .map(|(k, _)| k.clone()))
+        }
+
+        fn length(&self, area: StorageArea) -> Result<u32, StorageBridgeError> {
+            self.check_access(area)?;
+            Ok(self.bucket(area).borrow().len() as u32)
+        }
+    }
+
+    #[test]
+    fn storage_bridge_supports_full_api_quota_and_security_errors() {
+        let page_url = Url::parse("http://127.0.0.1:8080/").unwrap();
+        let loader = RecordingLoader::default();
+
+        let bridge = Rc::new(MockStorageBridge::new(false, 2));
+        let html = r#"<html><body><script>
+            localStorage.setItem("a", "1");
+            window.localStorage.b = "2";
+            sessionStorage["s"] = "sess";
+            console.log("len:" + localStorage.length);
+            console.log("get:" + localStorage.getItem("a") + "," + localStorage["b"] + "," + localStorage.getItem("missing"));
+            console.log("key:" + localStorage.key(0) + "," + localStorage.key(-1) + "," + localStorage.key(999));
+            console.log("sess:" + sessionStorage.getItem("s") + "," + localStorage.getItem("s"));
+            try {
+                localStorage.setItem("c", "3");
+                console.log("quota:missed");
+            } catch (e) {
+                console.log("quota:" + e);
+            }
+            localStorage.removeItem("a");
+            console.log("after-rm:" + localStorage.length);
+            localStorage.clear();
+            console.log("after-clr:" + localStorage.length);
+        </script></body></html>"#;
+        let doc = Document::from_html_for_confined_renderer_with_storage(
+            html,
+            &page_url,
+            &loader,
+            Some(&page_url),
+            bridge,
+        );
+        assert_eq!(
+            doc.runtime.console,
+            vec![
+                "len:2",
+                "get:1,2,null",
+                "key:a,null,null",
+                "sess:sess,null",
+                "quota:QuotaExceededError: Storage quota exceeded",
+                "after-rm:1",
+                "after-clr:0",
+            ]
+        );
+
+        let opaque_bridge = Rc::new(MockStorageBridge::new(true, 2));
+        let opaque_html = r#"<html><body><script>
+            try {
+                var x = localStorage;
+                console.log("local:missed");
+            } catch (e) {
+                console.log("local:" + e);
+            }
+            try {
+                window.sessionStorage.setItem("k", "v");
+                console.log("session:missed");
+            } catch (e) {
+                console.log("session:" + e);
+            }
+        </script></body></html>"#;
+        let opaque_doc = Document::from_html_for_confined_renderer_with_storage(
+            opaque_html,
+            &page_url,
+            &loader,
+            Some(&page_url),
+            opaque_bridge,
+        );
+        assert_eq!(
+            opaque_doc.runtime.console,
+            vec![
+                "local:SecurityError: Storage is disabled for this origin",
+                "session:SecurityError: Storage is disabled for this origin",
+            ]
+        );
     }
 }

@@ -417,6 +417,9 @@ pub struct JsRuntime {
     /// Present only inside the confined Renderer worker: `fetch()` is then
     /// recorded for the Broker instead of being sent to a local backend.
     pub fetch_bridge: Option<super::fetch_bridge::RendererFetchBridge>,
+    /// Present only inside the confined Renderer worker: `localStorage` and
+    /// `sessionStorage` are mediated by the Broker instead of an in-process map.
+    pub storage_bridge: Option<Rc<dyn super::storage_bridge::StorageBridge>>,
     detached: Vec<DetachedSlot>,
     depth: usize,
 }
@@ -454,6 +457,7 @@ impl JsRuntime {
             last_animation_frame_ms: 0.0,
             fetches: FetchRegistry::new(),
             fetch_bridge: None,
+            storage_bridge: None,
             url,
             base_url,
             referrer_source: None,
@@ -490,6 +494,36 @@ impl JsRuntime {
     pub(crate) fn throw_type_error(&mut self, message: impl Into<String>) {
         let message = message.into();
         self.throw_value(JsValue::Str(format!("TypeError: {message}")));
+    }
+
+    /// Throw a sanitized Web Storage DOMException-style error string.
+    pub(crate) fn throw_storage_error(&mut self, error: super::storage_bridge::StorageBridgeError) {
+        let message = match error {
+            super::storage_bridge::StorageBridgeError::SecurityError => {
+                "SecurityError: Storage is disabled for this origin"
+            }
+            super::storage_bridge::StorageBridgeError::QuotaExceeded => {
+                "QuotaExceededError: Storage quota exceeded"
+            }
+        };
+        self.throw_value(JsValue::Str(message.into()));
+    }
+
+    /// Resolve `localStorage` / `sessionStorage`, checking Broker access policy
+    /// when a storage bridge is installed.
+    fn access_storage_builtin(&mut self, area: super::storage_bridge::StorageArea) -> JsValue {
+        if let Some(bridge) = self.storage_bridge.clone() {
+            if let Err(err) = bridge.check_access(area) {
+                self.throw_storage_error(err);
+                return JsValue::Undefined;
+            }
+        }
+        match area {
+            super::storage_bridge::StorageArea::Local => JsValue::Builtin(Builtin::LocalStorage),
+            super::storage_bridge::StorageArea::Session => {
+                JsValue::Builtin(Builtin::SessionStorage)
+            }
+        }
     }
 
     /// True while an exception is unwinding.
@@ -1681,9 +1715,17 @@ impl JsRuntime {
             Expr::Null => JsValue::Null,
             Expr::Undefined => JsValue::Undefined,
 
-            Expr::Ident(name) => scope_lookup(scope, name)
-                .or_else(|| global_builtin(name))
-                .unwrap_or(JsValue::Undefined),
+            Expr::Ident(name) => {
+                if let Some(val) = scope_lookup(scope, name) {
+                    val
+                } else if name == "localStorage" {
+                    self.access_storage_builtin(super::storage_bridge::StorageArea::Local)
+                } else if name == "sessionStorage" {
+                    self.access_storage_builtin(super::storage_bridge::StorageArea::Session)
+                } else {
+                    global_builtin(name).unwrap_or(JsValue::Undefined)
+                }
+            }
 
             Expr::TemplateLiteral { parts, exprs } => {
                 let mut out = String::new();
@@ -1776,6 +1818,9 @@ impl JsRuntime {
 
             Expr::Member { obj, prop } => {
                 let target = self.eval(dom, obj, scope);
+                if self.has_exception() {
+                    return JsValue::Undefined;
+                }
                 self.get_member(dom, &target, prop)
             }
 
@@ -1790,7 +1835,13 @@ impl JsRuntime {
 
             Expr::Index { obj, index } => {
                 let target = self.eval(dom, obj, scope);
+                if self.has_exception() {
+                    return JsValue::Undefined;
+                }
                 let key = self.eval(dom, index, scope);
+                if self.has_exception() {
+                    return JsValue::Undefined;
+                }
                 self.get_index(dom, &target, &key)
             }
 
@@ -1940,10 +1991,16 @@ impl JsRuntime {
 
             Expr::Assign { target, op, value } => {
                 let rhs = self.eval(dom, value, scope);
+                if self.has_exception() {
+                    return JsValue::Undefined;
+                }
                 let result = match op {
                     AssignOp::Assign => rhs,
                     _ => {
                         let current = self.eval(dom, target, scope);
+                        if self.has_exception() {
+                            return JsValue::Undefined;
+                        }
                         let bin = match op {
                             AssignOp::Add => BinOp::Add,
                             AssignOp::Sub => BinOp::Sub,
@@ -1992,11 +2049,20 @@ impl JsRuntime {
             }
             Expr::Member { obj, prop } => {
                 let target = self.eval(dom, obj, scope);
+                if self.has_exception() {
+                    return;
+                }
                 self.set_member(dom, &target, prop, value);
             }
             Expr::Index { obj, index } => {
                 let target = self.eval(dom, obj, scope);
+                if self.has_exception() {
+                    return;
+                }
                 let key = self.eval(dom, index, scope);
+                if self.has_exception() {
+                    return;
+                }
                 self.set_index(dom, &target, &key, value);
             }
             _ => {}
@@ -2071,8 +2137,12 @@ impl JsRuntime {
                 "navigator" => JsValue::Builtin(Builtin::Navigator),
                 "screen" => JsValue::Builtin(Builtin::Screen),
                 "history" => JsValue::Builtin(Builtin::History),
-                "localStorage" => JsValue::Builtin(Builtin::LocalStorage),
-                "sessionStorage" => JsValue::Builtin(Builtin::SessionStorage),
+                "localStorage" => {
+                    self.access_storage_builtin(super::storage_bridge::StorageArea::Local)
+                }
+                "sessionStorage" => {
+                    self.access_storage_builtin(super::storage_bridge::StorageArea::Session)
+                }
                 "getComputedStyle" => JsValue::Builtin(Builtin::GetComputedStyle),
                 "innerWidth" | "outerWidth" => JsValue::Number(800.0),
                 "innerHeight" | "outerHeight" => JsValue::Number(600.0),
@@ -2141,7 +2211,34 @@ impl JsRuntime {
                 _ => JsValue::Undefined,
             },
             JsValue::Builtin(Builtin::LocalStorage | Builtin::SessionStorage) => {
-                let storage = if matches!(target, JsValue::Builtin(Builtin::LocalStorage)) {
+                let area = if matches!(target, JsValue::Builtin(Builtin::LocalStorage)) {
+                    super::storage_bridge::StorageArea::Local
+                } else {
+                    super::storage_bridge::StorageArea::Session
+                };
+                if let Some(bridge) = self.storage_bridge.clone() {
+                    return match prop {
+                        "length" => match bridge.length(area) {
+                            Ok(len) => JsValue::Number(len as f32),
+                            Err(err) => {
+                                self.throw_storage_error(err);
+                                JsValue::Undefined
+                            }
+                        },
+                        "setItem" | "getItem" | "removeItem" | "clear" | "key" => {
+                            JsValue::Undefined
+                        }
+                        _ => match bridge.get_item(area, prop) {
+                            Ok(Some(val)) => JsValue::Str(val),
+                            Ok(None) => JsValue::Undefined,
+                            Err(err) => {
+                                self.throw_storage_error(err);
+                                JsValue::Undefined
+                            }
+                        },
+                    };
+                }
+                let storage = if matches!(area, super::storage_bridge::StorageArea::Local) {
                     self.local_storage.clone()
                 } else {
                     self.session_storage.clone()
@@ -2336,12 +2433,23 @@ impl JsRuntime {
         match target {
             JsValue::Object(props) => object_set(props, prop, value),
             JsValue::Builtin(Builtin::LocalStorage | Builtin::SessionStorage) => {
-                let storage = if matches!(target, JsValue::Builtin(Builtin::LocalStorage)) {
+                let area = if matches!(target, JsValue::Builtin(Builtin::LocalStorage)) {
+                    super::storage_bridge::StorageArea::Local
+                } else {
+                    super::storage_bridge::StorageArea::Session
+                };
+                let val_str = to_string(&value);
+                if let Some(bridge) = self.storage_bridge.clone() {
+                    if let Err(err) = bridge.set_item(area, prop, &val_str) {
+                        self.throw_storage_error(err);
+                    }
+                    return;
+                }
+                let storage = if matches!(area, super::storage_bridge::StorageArea::Local) {
                     self.local_storage.clone()
                 } else {
                     self.session_storage.clone()
                 };
-                let val_str = to_string(&value);
                 let mut s = storage.borrow_mut();
                 if let Some((_, v)) = s.iter_mut().find(|(k, _)| k == prop) {
                     *v = val_str;
@@ -2772,7 +2880,61 @@ impl JsRuntime {
                 _ => JsValue::Undefined,
             },
             JsValue::Builtin(Builtin::LocalStorage | Builtin::SessionStorage) => {
-                let storage = if matches!(target, JsValue::Builtin(Builtin::LocalStorage)) {
+                let area = if matches!(target, JsValue::Builtin(Builtin::LocalStorage)) {
+                    super::storage_bridge::StorageArea::Local
+                } else {
+                    super::storage_bridge::StorageArea::Session
+                };
+                if let Some(bridge) = self.storage_bridge.clone() {
+                    return match prop {
+                        "setItem" => {
+                            let k = to_string(args.first().unwrap_or(&JsValue::Undefined));
+                            let v = to_string(args.get(1).unwrap_or(&JsValue::Undefined));
+                            if let Err(err) = bridge.set_item(area, &k, &v) {
+                                self.throw_storage_error(err);
+                            }
+                            JsValue::Undefined
+                        }
+                        "getItem" => {
+                            let k = to_string(args.first().unwrap_or(&JsValue::Undefined));
+                            match bridge.get_item(area, &k) {
+                                Ok(Some(v)) => JsValue::Str(v),
+                                Ok(None) => JsValue::Null,
+                                Err(err) => {
+                                    self.throw_storage_error(err);
+                                    JsValue::Undefined
+                                }
+                            }
+                        }
+                        "removeItem" => {
+                            let k = to_string(args.first().unwrap_or(&JsValue::Undefined));
+                            if let Err(err) = bridge.remove_item(area, &k) {
+                                self.throw_storage_error(err);
+                            }
+                            JsValue::Undefined
+                        }
+                        "clear" => {
+                            if let Err(err) = bridge.clear(area) {
+                                self.throw_storage_error(err);
+                            }
+                            JsValue::Undefined
+                        }
+                        "key" => {
+                            let idx =
+                                js_storage_key_index(args.first().unwrap_or(&JsValue::Undefined));
+                            match bridge.key(area, idx) {
+                                Ok(Some(k)) => JsValue::Str(k),
+                                Ok(None) => JsValue::Null,
+                                Err(err) => {
+                                    self.throw_storage_error(err);
+                                    JsValue::Undefined
+                                }
+                            }
+                        }
+                        _ => JsValue::Undefined,
+                    };
+                }
+                let storage = if matches!(area, super::storage_bridge::StorageArea::Local) {
                     self.local_storage.clone()
                 } else {
                     self.session_storage.clone()
@@ -3919,6 +4081,17 @@ fn task_id(value: &JsValue) -> Option<crate::eventloop::TaskId> {
         return None;
     }
     Some(number as crate::eventloop::TaskId)
+}
+
+fn js_storage_key_index(value: &JsValue) -> u32 {
+    let n = to_number(value);
+    if !n.is_finite() || n == 0.0 {
+        0
+    } else if n < 0.0 || n > u32::MAX as f32 {
+        u32::MAX
+    } else {
+        n.trunc() as u32
+    }
 }
 
 fn global_builtin(name: &str) -> Option<JsValue> {

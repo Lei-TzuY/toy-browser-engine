@@ -23,6 +23,7 @@ pub mod json;
 pub mod lexer;
 pub mod parser;
 pub mod promise;
+pub mod storage_bridge;
 
 pub use dom_api::{path_of, NodePath};
 pub use host::{AbortState, HostObject, RequestData, ResponseData};
