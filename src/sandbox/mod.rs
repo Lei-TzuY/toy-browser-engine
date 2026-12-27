@@ -22,10 +22,17 @@ pub mod linux;
 pub mod windows;
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 mod fallback {
+    use std::time::Duration;
+
     use crate::ipc::{IpcError, TimedFrameReader};
     pub struct UnsupportedProcess;
     impl UnsupportedProcess {
-        pub fn write_frame(&mut self, _msg_type: u16, _payload: &[u8]) -> Result<(), IpcError> {
+        pub fn write_frame_timeout(
+            &mut self,
+            _msg_type: u16,
+            _payload: &[u8],
+            _timeout: Duration,
+        ) -> Result<(), IpcError> {
             Err(IpcError::BrokenPipe("unsupported platform".into()))
         }
         pub fn reader(&self) -> &TimedFrameReader {
@@ -40,7 +47,7 @@ mod fallback {
 
 use std::io;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::ipc::{
     decode_renderer_message, encode_broker_message, write_raw_frame, BrokerToRenderer, IpcError,
@@ -373,10 +380,21 @@ impl ConfinedChild {
         &self.launch_report
     }
 
-    /// Send one validated Broker message to the confined worker.
+    /// Send one validated Broker message to the confined worker using the
+    /// configured default IPC timeout.
     pub fn send(&mut self, msg: &BrokerToRenderer) -> Result<(), IpcError> {
+        self.send_with_timeout(msg, self.timeout)
+    }
+
+    /// Send one validated Broker message to the confined worker with an
+    /// explicit wall-clock write timeout.
+    pub fn send_with_timeout(
+        &mut self,
+        msg: &BrokerToRenderer,
+        timeout: Duration,
+    ) -> Result<(), IpcError> {
         let (msg_type, payload) = encode_broker_message(msg)?;
-        self.inner.write_frame(msg_type, &payload)
+        self.inner.write_frame_timeout(msg_type, &payload, timeout)
     }
 
     /// Receive one validated Renderer message with Broker-enforced wall-clock timeout.
@@ -392,16 +410,36 @@ impl ConfinedChild {
         self.inner.reader().recv_raw_timeout(timeout)
     }
 
-    /// Send a raw frame header+payload directly (used in IPC negative tests).
+    /// Send a raw frame header+payload directly using the configured default
+    /// IPC timeout (used in IPC negative tests).
     pub fn send_raw(&mut self, msg_type: u16, payload: &[u8]) -> Result<(), IpcError> {
-        self.inner.write_frame(msg_type, payload)
+        self.send_raw_with_timeout(msg_type, payload, self.timeout)
+    }
+
+    /// Send a raw frame header+payload directly with an explicit write timeout.
+    pub fn send_raw_with_timeout(
+        &mut self,
+        msg_type: u16,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<(), IpcError> {
+        self.inner.write_frame_timeout(msg_type, payload, timeout)
     }
 
     /// Perform a single `Ping` / `Pong` handshake, updating launch telemetry with
     /// live kernel facts reported from inside the worker.
     pub fn handshake(&mut self, nonce: u64) -> Result<ConfinementReport, IpcError> {
-        self.send(&BrokerToRenderer::Ping { nonce })?;
-        match self.recv_timeout(self.timeout)? {
+        let deadline = Instant::now() + self.timeout;
+        let send_remaining = deadline.saturating_duration_since(Instant::now());
+        if send_remaining.is_zero() {
+            return Err(IpcError::TimedOut(self.timeout));
+        }
+        self.send_with_timeout(&BrokerToRenderer::Ping { nonce }, send_remaining)?;
+        let recv_remaining = deadline.saturating_duration_since(Instant::now());
+        if recv_remaining.is_zero() {
+            return Err(IpcError::TimedOut(self.timeout));
+        }
+        match self.recv_timeout(recv_remaining)? {
             RendererToBroker::Pong {
                 nonce: got,
                 pid,

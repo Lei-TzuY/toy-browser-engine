@@ -10,12 +10,13 @@
 //!   `fork`, `vfork`, `clone`, `ptrace`, `process_vm_readv`, `io_uring_setup`).
 
 use std::fs;
-use std::io::{self, BufWriter};
+use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
-use crate::ipc::{write_raw_frame, IpcError, TimedFrameReader};
+use crate::ipc::{IpcError, TimedFrameReader, TimedFrameWriter};
 use crate::sandbox::{ConfinementConfig, ConfinementReport};
 
 // prctl / clone / rlimit constants verified against Linux UAPI headers
@@ -420,7 +421,7 @@ pub fn apply_worker_seccomp_and_probe(enable_seccomp: bool) -> ConfinementReport
 
 pub struct LinuxConfinedProcess {
     child: Child,
-    stdin_writer: BufWriter<ChildStdin>,
+    writer: TimedFrameWriter,
     reader: TimedFrameReader,
 }
 
@@ -549,7 +550,7 @@ impl LinuxConfinedProcess {
         Ok((
             Self {
                 child,
-                stdin_writer: BufWriter::new(stdin),
+                writer: TimedFrameWriter::spawn(stdin),
                 reader: TimedFrameReader::spawn(stdout),
             },
             pid,
@@ -557,8 +558,13 @@ impl LinuxConfinedProcess {
         ))
     }
 
-    pub fn write_frame(&mut self, msg_type: u16, payload: &[u8]) -> Result<(), IpcError> {
-        write_raw_frame(&mut self.stdin_writer, msg_type, payload)
+    pub fn write_frame_timeout(
+        &mut self,
+        msg_type: u16,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<(), IpcError> {
+        self.writer.write_frame_timeout(msg_type, payload, timeout)
     }
 
     pub fn reader(&self) -> &TimedFrameReader {

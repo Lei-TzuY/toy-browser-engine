@@ -119,6 +119,7 @@ fn context(browser: &Browser, tab_id: u64) -> (TabSecurityContext, BrokerResourc
         browser.document_policy_container(),
         browser.integrity_policy_container(),
     )
+    .with_storage_opaque(browser.storage_opaque())
     .with_document_generation(browser.renderer_generation());
     let mediator = BrokerResourceMediator::new(browser.loader_arc())
         .with_reporting(browser.reporting_coordinator_handle());
@@ -645,7 +646,8 @@ fn e2e_quota_enforced_by_broker_for_custom_and_default_5mib() {
             max_key_bytes: 16,
             max_value_bytes: 24,
             max_keys_per_bucket: 2,
-            max_buckets: 8,
+            max_local_buckets: 8,
+            ..StorageQuotaConfig::default()
         });
     let browser_c = open(&format!("http://127.0.0.1:{}/custom-quota", server.port));
     let (ctx_c, med_c) = context(&browser_c, 1);
@@ -909,4 +911,266 @@ fn hostile_worker_storage_probes_fail_closed() {
     ));
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn hostile_worker_stdin_backpressure_terminates_within_timeout() {
+    let server = spawn_http_server(|_| {
+        (
+            200,
+            vec![("Content-Type", "text/html")],
+            "<html></html>".into(),
+        )
+    });
+    let browser = open(&format!("http://127.0.0.1:{}/", server.port));
+    let (ctx, med) = context(&browser, 1);
+
+    let mut pool = TabRendererPool::new(probe_bin(), 1).with_timeout(Duration::from_secs(10));
+    pool.ensure_ready(1).expect("probe worker should start");
+    pool.set_timeout(Duration::from_secs(1));
+
+    let started = Instant::now();
+    let err = pool
+        .render_tab(
+            1,
+            &ctx,
+            Some(&med),
+            "PROBE_STORAGE_BACKPRESSURE",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect_err("backpressure probe must time out and terminate worker");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(pool.state(1), Some(RendererLifecycleState::TimedOut)),
+        "backpressure probe must transition tab to TimedOut (got {:?}, err={err})",
+        pool.state(1)
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "Broker must terminate wedged write promptly without deadlocking (elapsed={elapsed:?}, err={err})"
+    );
+}
+
+#[test]
+fn hostile_worker_drip_fed_storage_requests_cut_off_at_shared_turn_deadline() {
+    let server = spawn_http_server(|_| {
+        (
+            200,
+            vec![("Content-Type", "text/html")],
+            "<html></html>".into(),
+        )
+    });
+    let browser = open(&format!("http://127.0.0.1:{}/", server.port));
+    let (ctx, med) = context(&browser, 1);
+
+    let mut pool = TabRendererPool::new(probe_bin(), 1).with_timeout(Duration::from_secs(10));
+    pool.ensure_ready(1).expect("probe worker should start");
+    pool.set_timeout(Duration::from_millis(600));
+
+    let started = Instant::now();
+    let err = pool
+        .render_tab(
+            1,
+            &ctx,
+            Some(&med),
+            "PROBE_STORAGE_DRIP_FEED",
+            "",
+            64,
+            64,
+            true,
+        )
+        .expect_err("drip-fed requests must hit shared turn deadline");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(pool.state(1), Some(RendererLifecycleState::TimedOut)),
+        "drip-feed probe must transition tab to TimedOut (got {:?}, err={err})",
+        pool.state(1)
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "shared turn deadline must stop drip-fed requests (elapsed={elapsed:?}, err={err})"
+    );
+}
+
+#[test]
+fn e2e_csp_sandbox_header_controls_storage_opacity() {
+    let server = spawn_http_server(|path| {
+        let opaque_check = status_page(
+            r#"
+            var lErr = "";
+            var sErr = "";
+            try { var x = localStorage; } catch (e) { lErr = "" + e; }
+            try { var y = sessionStorage; } catch (e) { sErr = "" + e; }
+            ok = lErr === "SecurityError: Storage is disabled for this origin"
+                && sErr === "SecurityError: Storage is disabled for this origin";
+            "#,
+        );
+        let allowed_check = status_page(
+            r#"
+            localStorage.setItem("csp_l", "ok");
+            sessionStorage.setItem("csp_s", "ok");
+            ok = localStorage.getItem("csp_l") === "ok"
+                && sessionStorage.getItem("csp_s") === "ok";
+            "#,
+        );
+        match path {
+            "/sandbox" => (
+                200,
+                vec![
+                    ("Content-Type", "text/html"),
+                    ("Content-Security-Policy", "sandbox"),
+                ],
+                opaque_check,
+            ),
+            "/sandbox-scripts" => (
+                200,
+                vec![
+                    ("Content-Type", "text/html"),
+                    ("Content-Security-Policy", "sandbox allow-scripts"),
+                ],
+                opaque_check,
+            ),
+            "/sandbox-same-origin" => (
+                200,
+                vec![
+                    ("Content-Type", "text/html"),
+                    ("Content-Security-Policy", "sandbox allow-same-origin"),
+                ],
+                allowed_check,
+            ),
+            _ => (
+                404,
+                vec![("Content-Type", "text/html")],
+                status_page("ok = false;"),
+            ),
+        }
+    });
+
+    let mut pool = TabRendererPool::new(worker_bin(), 1).with_timeout(Duration::from_secs(10));
+
+    for path in ["/sandbox", "/sandbox-scripts"] {
+        let browser = open(&format!("http://127.0.0.1:{}{path}", server.port));
+        assert!(
+            browser.storage_opaque(),
+            "{path} must set browser.storage_opaque() = true"
+        );
+        let (ctx, med) = context(&browser, 1);
+        assert!(ctx.storage_opaque, "{path} ctx must set storage_opaque");
+        let out = pool
+            .render_tab(
+                1,
+                &ctx,
+                Some(&med),
+                browser.renderer_source_html().unwrap(),
+                "",
+                64,
+                64,
+                true,
+            )
+            .unwrap();
+        assert_green(&out.rgba_pixels, 64, path);
+    }
+    assert_eq!(pool.storage().local_bucket_count(), 0);
+    assert_eq!(pool.storage().session_bucket_count(), 0);
+
+    let allowed_browser = open(&format!(
+        "http://127.0.0.1:{}/sandbox-same-origin",
+        server.port
+    ));
+    assert!(!allowed_browser.storage_opaque());
+    let (allowed_ctx, allowed_med) = context(&allowed_browser, 1);
+    let out = pool
+        .render_tab(
+            1,
+            &allowed_ctx,
+            Some(&allowed_med),
+            allowed_browser.renderer_source_html().unwrap(),
+            "",
+            64,
+            64,
+            true,
+        )
+        .unwrap();
+    assert_green(&out.rgba_pixels, 64, "/sandbox-same-origin");
+    let origin = StorageOriginKey::from_security_context(&allowed_ctx).unwrap();
+    assert_eq!(pool.storage().local_get(&origin, "csp_l"), Some("ok"));
+    assert_eq!(pool.storage().session_get(1, &origin, "csp_s"), Some("ok"));
+}
+
+#[test]
+fn e2e_stale_generation_clears_worker_access_cache_for_bare_and_oversized_calls() {
+    let server = spawn_http_server(|_| {
+        let html = r##"<!doctype html><html><head><style>
+            html, body { margin: 0; padding: 0; width: 64px; height: 64px; background: #ff0000; }
+            #box { width: 64px; height: 64px; background: #ff0000; }
+        </style></head><body><div id="box"></div><script>
+            localStorage.setItem("init", "1");
+            var big = "a";
+            for (var i = 0; i < 21; i = i + 1) {
+                big = big + big;
+            }
+            document.getElementById("box").addEventListener("click", function() {
+                var bareErr = "";
+                var bigErr = "";
+                try { var s = localStorage; } catch (e) { bareErr = "" + e; }
+                try { localStorage.setItem("k", big); } catch (e) { bigErr = "" + e; }
+                if (bareErr === "SecurityError: Storage is disabled for this origin"
+                    && bigErr === "SecurityError: Storage is disabled for this origin") {
+                    document.getElementById("box").style.background = "#00ff00";
+                }
+            });
+        </script></body></html>"##
+            .to_string();
+        (200, vec![("Content-Type", "text/html")], html)
+    });
+
+    let browser = open(&format!("http://127.0.0.1:{}/", server.port));
+    let (render_ctx, med) = context(&browser, 1);
+    let mut pool = TabRendererPool::new(worker_bin(), 1).with_timeout(Duration::from_secs(10));
+    pool.render_tab(
+        1,
+        &render_ctx,
+        Some(&med),
+        browser.renderer_source_html().unwrap(),
+        "",
+        64,
+        64,
+        true,
+    )
+    .unwrap();
+
+    // Advance document_generation on the next turn without re-rendering.
+    let stale_ctx = TabSecurityContext::from_document_url(
+        1,
+        Url::parse("http://other-origin.example/").unwrap(),
+        None,
+        browser.cookie_jar(),
+        browser.hsts_cache(),
+    )
+    .with_document_generation(render_ctx.document_generation + 1);
+    let out = pool
+        .dispatch_input_event(
+            1,
+            &stale_ctx,
+            Some(&med),
+            RendererInputEvent::ClickAt {
+                x: 16,
+                y: 16,
+                shift: false,
+            },
+            64,
+            64,
+            true,
+        )
+        .unwrap();
+    assert_green(
+        &out.rgba_pixels,
+        64,
+        "stale generation must clear cache for bare getter and oversized pre-check",
+    );
+    let other_key = StorageOriginKey::from_security_context(&stale_ctx).unwrap();
+    assert_eq!(pool.storage().local_get(&other_key, "k"), None);
 }

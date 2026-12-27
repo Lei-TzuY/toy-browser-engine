@@ -331,7 +331,8 @@ fn run_benchmark(
         .with_committed_policies(
             browser.document_policy_container(),
             browser.integrity_policy_container(),
-        );
+        )
+        .with_storage_opaque(browser.storage_opaque());
         let start = Instant::now();
         let iterations = 50u32;
         for _ in 0..iterations {
@@ -820,6 +821,7 @@ fn sandboxed_tab_context(tab: &tabs::Tab) -> (TabSecurityContext, BrokerResource
         tab.browser.document_policy_container(),
         tab.browser.integrity_policy_container(),
     )
+    .with_storage_opaque(tab.browser.storage_opaque())
     .with_document_generation(tab.browser.renderer_generation());
     let mediator = BrokerResourceMediator::new(tab.browser.loader_arc())
         .with_reporting(tab.browser.reporting_coordinator_handle());
@@ -953,6 +955,7 @@ fn render_browser_sandboxed(
         browser.document_policy_container(),
         browser.integrity_policy_container(),
     )
+    .with_storage_opaque(browser.storage_opaque())
     .with_document_generation(browser.renderer_generation());
     let mediator = BrokerResourceMediator::new(browser.loader_arc())
         .with_reporting(browser.reporting_coordinator_handle());

@@ -293,6 +293,51 @@ fn main() {
                         }
                         true
                     }
+                    "PROBE_STORAGE_BACKPRESSURE" => {
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &probe_storage_request(
+                                tab_id,
+                                fetch_document_epoch,
+                                1,
+                                IpcStorageOp::SetItem {
+                                    key: "big".into(),
+                                    value: "A".repeat(MAX_IPC_STORAGE_VALUE_BYTES),
+                                },
+                            ),
+                        );
+                        let _ = read_raw_frame(&mut reader);
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &probe_storage_request(
+                                tab_id,
+                                fetch_document_epoch,
+                                2,
+                                IpcStorageOp::GetItem { key: "big".into() },
+                            ),
+                        );
+                        // Stop reading stdin so the Broker's 1 MiB reply fills the OS pipe.
+                        std::thread::sleep(Duration::from_secs(30));
+                        true
+                    }
+                    "PROBE_STORAGE_DRIP_FEED" => {
+                        for id in 1..=200u64 {
+                            std::thread::sleep(Duration::from_millis(120));
+                            let _ = send_renderer_message(
+                                &mut writer,
+                                &probe_storage_request(
+                                    tab_id,
+                                    fetch_document_epoch,
+                                    id,
+                                    IpcStorageOp::Length,
+                                ),
+                            );
+                            if read_raw_frame(&mut reader).is_err() {
+                                break;
+                            }
+                        }
+                        true
+                    }
                     _ => false,
                 };
                 if storage_handled {

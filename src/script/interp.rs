@@ -1421,7 +1421,13 @@ impl JsRuntime {
         match stmt {
             Stmt::VarDecl { name, init } => {
                 let value = match init {
-                    Some(e) => self.eval(dom, e, scope),
+                    Some(e) => {
+                        let v = self.eval(dom, e, scope);
+                        if self.has_exception() {
+                            return Flow::Throw;
+                        }
+                        v
+                    }
                     None => JsValue::Undefined,
                 };
                 scope_declare(scope, name, value);
@@ -1429,13 +1435,20 @@ impl JsRuntime {
             }
             Stmt::DestructDecl { pattern, init } => {
                 let val = self.eval(dom, init, scope);
+                if self.has_exception() {
+                    return Flow::Throw;
+                }
                 match pattern {
                     DestructPat::Object(fields) => {
                         for (key, binding_name) in fields {
                             let member_val = if matches!(val, JsValue::Null | JsValue::Undefined) {
                                 JsValue::Undefined
                             } else {
-                                self.get_member(dom, &val, key)
+                                let m = self.get_member(dom, &val, key);
+                                if self.has_exception() {
+                                    return Flow::Throw;
+                                }
+                                m
                             };
                             scope_declare(scope, binding_name, member_val);
                         }
@@ -1480,8 +1493,12 @@ impl JsRuntime {
                 self.exec_block(dom, body, &inner)
             }
             Stmt::If { test, cons, alt } => {
+                let cond = self.eval(dom, test, scope);
+                if self.has_exception() {
+                    return Flow::Throw;
+                }
                 let inner = Scope::new(Some(scope.clone()));
-                if truthy(&self.eval(dom, test, scope)) {
+                if truthy(&cond) {
                     self.exec_block(dom, cons, &inner)
                 } else if let Some(alt) = alt {
                     self.exec_block(dom, alt, &inner)
@@ -1491,9 +1508,13 @@ impl JsRuntime {
             }
             Stmt::While { test, body } => {
                 let mut iterations = 0usize;
-                while truthy(&self.eval(dom, test, scope)) {
+                loop {
+                    let cond = self.eval(dom, test, scope);
                     if self.has_exception() {
                         return Flow::Throw;
+                    }
+                    if !truthy(&cond) {
+                        break;
                     }
                     if self.guard_loop(&mut iterations) {
                         break;
@@ -1517,7 +1538,10 @@ impl JsRuntime {
             } => {
                 let loop_scope = Scope::new(Some(scope.clone()));
                 if let Some(init) = init {
-                    self.exec_stmt(dom, init, &loop_scope);
+                    let init_flow = self.exec_stmt(dom, init, &loop_scope);
+                    if matches!(init_flow, Flow::Throw) || self.has_exception() {
+                        return Flow::Throw;
+                    }
                 }
                 let mut iterations = 0usize;
                 loop {
@@ -1543,6 +1567,9 @@ impl JsRuntime {
                     }
                     if let Some(update) = update {
                         self.eval(dom, update, &loop_scope);
+                        if self.has_exception() {
+                            return Flow::Throw;
+                        }
                     }
                 }
                 Flow::Normal
@@ -1552,7 +1579,11 @@ impl JsRuntime {
                 iterable,
                 body,
             } => {
-                let items = match self.eval(dom, iterable, scope) {
+                let iter_val = self.eval(dom, iterable, scope);
+                if self.has_exception() {
+                    return Flow::Throw;
+                }
+                let items = match iter_val {
                     JsValue::Array(items) => items.borrow().clone(),
                     JsValue::Str(s) => s.chars().map(|c| JsValue::Str(c.to_string())).collect(),
                     _ => Vec::new(),
@@ -1572,6 +1603,9 @@ impl JsRuntime {
             }
             Stmt::ForIn { name, target, body } => {
                 let val = self.eval(dom, target, scope);
+                if self.has_exception() {
+                    return Flow::Throw;
+                }
                 let keys: Vec<String> = match val {
                     JsValue::Object(props) => {
                         props.borrow().iter().map(|(k, _)| k.clone()).collect()
@@ -1596,7 +1630,13 @@ impl JsRuntime {
             }
             Stmt::Return(value) => {
                 let v = match value {
-                    Some(e) => self.eval(dom, e, scope),
+                    Some(e) => {
+                        let res = self.eval(dom, e, scope);
+                        if self.has_exception() {
+                            return Flow::Throw;
+                        }
+                        res
+                    }
                     None => JsValue::Undefined,
                 };
                 Flow::Return(v)
@@ -1935,6 +1975,9 @@ impl JsRuntime {
 
             Expr::Unary { op, expr } => {
                 let v = self.eval(dom, expr, scope);
+                if self.has_exception() {
+                    return JsValue::Undefined;
+                }
                 match op {
                     UnaryOp::Neg => JsValue::Number(-to_number(&v)),
                     UnaryOp::Not => JsValue::Bool(!truthy(&v)),
@@ -1956,6 +1999,9 @@ impl JsRuntime {
 
             Expr::Logical { op, lhs, rhs } => {
                 let l = self.eval(dom, lhs, scope);
+                if self.has_exception() {
+                    return JsValue::Undefined;
+                }
                 match op {
                     LogicalOp::And => {
                         if truthy(&l) {
@@ -1982,7 +2028,11 @@ impl JsRuntime {
             }
 
             Expr::Cond { test, cons, alt } => {
-                if truthy(&self.eval(dom, test, scope)) {
+                let cond = self.eval(dom, test, scope);
+                if self.has_exception() {
+                    return JsValue::Undefined;
+                }
+                if truthy(&cond) {
                     self.eval(dom, cons, scope)
                 } else {
                     self.eval(dom, alt, scope)
@@ -2016,12 +2066,19 @@ impl JsRuntime {
             }
 
             Expr::Update { target, op, prefix } => {
-                let old = to_number(&self.eval(dom, target, scope));
+                let old_val = self.eval(dom, target, scope);
+                if self.has_exception() {
+                    return JsValue::Undefined;
+                }
+                let old = to_number(&old_val);
                 let new = match op {
                     UpdateOp::Inc => old + 1.0,
                     UpdateOp::Dec => old - 1.0,
                 };
                 self.assign(dom, target, JsValue::Number(new), scope);
+                if self.has_exception() {
+                    return JsValue::Undefined;
+                }
                 JsValue::Number(if *prefix { new } else { old })
             }
 

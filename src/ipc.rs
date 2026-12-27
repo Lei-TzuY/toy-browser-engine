@@ -9,12 +9,13 @@
 //! - Strict message-type allowlists rejecting Broker-only or reserved/privileged
 //!   opcodes (`>= 0xFF00`) with [`IpcError::UnauthorizedMessage`].
 //! - Trailing-byte and UTF-8 validation on every decoded payload.
-//! - Wall-clock timeout enforcement via [`TimedFrameReader`] so a hung or
-//!   malicious worker cannot deadlock the Broker.
+//! - Wall-clock timeout enforcement via [`TimedFrameReader`] and
+//!   [`TimedFrameWriter`] so a hung or malicious worker cannot deadlock the
+//!   Broker.
 
 use std::fmt;
-use std::io::{self, Read, Write};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::io::{self, BufWriter, Read, Write};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -2321,6 +2322,111 @@ impl TimedFrameReader {
     }
 }
 
+struct WriteJob {
+    msg_type: u16,
+    payload: Vec<u8>,
+    done: SyncSender<Result<(), IpcError>>,
+}
+
+/// Timeout-enforcing asynchronous pipe writer for Broker-to-Renderer IPC.
+///
+/// The writer thread owns the OS pipe handle so a full pipe caused by a
+/// Renderer that stops reading `stdin` cannot block the Broker indefinitely.
+/// On timeout or pipe error the writer enters a faulted state and stops
+/// accepting further writes; the caller is expected to terminate the worker,
+/// which closes the pipe read end and unblocks any wedged OS write.
+pub struct TimedFrameWriter {
+    tx: Option<SyncSender<WriteJob>>,
+    faulted: bool,
+    _writer_thread: Option<JoinHandle<()>>,
+}
+
+impl TimedFrameWriter {
+    pub fn spawn<W: Write + Send + 'static>(writer: W) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<WriteJob>(1);
+        let handle = thread::Builder::new()
+            .name("tbe-ipc-tx".to_string())
+            .spawn(move || {
+                let mut buf = BufWriter::new(writer);
+                while let Ok(job) = rx.recv() {
+                    let res = write_raw_frame(&mut buf, job.msg_type, &job.payload);
+                    let failed = res.is_err();
+                    let _ = job.done.send(res);
+                    if failed {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Self {
+            tx: handle.as_ref().map(|_| tx),
+            faulted: handle.is_none(),
+            _writer_thread: handle,
+        }
+    }
+
+    /// Write one raw frame within `timeout`, failing closed on backpressure
+    /// timeout or broken pipe.
+    pub fn write_frame_timeout(
+        &mut self,
+        msg_type: u16,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<(), IpcError> {
+        if self.faulted {
+            return Err(IpcError::BrokenPipe("writer is faulted or closed".into()));
+        }
+        if timeout.is_zero() {
+            self.faulted = true;
+            self.tx = None;
+            return Err(IpcError::TimedOut(Duration::ZERO));
+        }
+        let Some(tx) = self.tx.as_ref() else {
+            self.faulted = true;
+            return Err(IpcError::BrokenPipe("writer channel disconnected".into()));
+        };
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let job = WriteJob {
+            msg_type,
+            payload: payload.to_vec(),
+            done: done_tx,
+        };
+        match tx.try_send(job) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                self.faulted = true;
+                self.tx = None;
+                return Err(IpcError::TimedOut(timeout));
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.faulted = true;
+                self.tx = None;
+                return Err(IpcError::BrokenPipe("writer channel disconnected".into()));
+            }
+        }
+        match done_rx.recv_timeout(timeout) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                self.faulted = true;
+                self.tx = None;
+                Err(err)
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.faulted = true;
+                self.tx = None;
+                Err(IpcError::TimedOut(timeout))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.faulted = true;
+                self.tx = None;
+                Err(IpcError::BrokenPipe(
+                    "writer completion channel disconnected".into(),
+                ))
+            }
+        }
+    }
+}
+
 /// Hex-encode bytes as lowercase ASCII without external dependencies.
 pub fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -3337,5 +3443,71 @@ mod tests {
             }),
             Err(IpcError::InvalidStorageMessage(_))
         ));
+    }
+
+    #[test]
+    fn timed_frame_writer_succeeds_and_times_out_when_blocked() {
+        use std::sync::{Arc, Condvar, Mutex};
+
+        #[derive(Clone, Default)]
+        struct SharedSink {
+            bytes: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl Write for SharedSink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.bytes.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sink = SharedSink::default();
+        let mut writer = TimedFrameWriter::spawn(sink.clone());
+        writer
+            .write_frame_timeout(MSG_PING, b"12345678", Duration::from_secs(2))
+            .expect("normal write should succeed");
+        let written = sink.bytes.lock().unwrap().clone();
+        let frame = read_raw_frame(&mut written.as_slice()).unwrap();
+        assert_eq!(frame.msg_type, MSG_PING);
+        assert_eq!(frame.payload, b"12345678");
+
+        struct BlockingWriter {
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+
+        impl Write for BlockingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let (lock, cv) = &*self.release;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    done = cv.wait(done).unwrap();
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut blocked = TimedFrameWriter::spawn(BlockingWriter {
+            release: release.clone(),
+        });
+        let err = blocked
+            .write_frame_timeout(MSG_PING, b"12345678", Duration::from_millis(80))
+            .expect_err("blocked write must time out");
+        assert!(matches!(err, IpcError::TimedOut(_)));
+
+        let after_fault = blocked
+            .write_frame_timeout(MSG_PING, b"12345678", Duration::from_millis(80))
+            .expect_err("faulted writer must refuse subsequent writes");
+        assert!(matches!(after_fault, IpcError::BrokenPipe(_)));
+
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
     }
 }

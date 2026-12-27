@@ -142,10 +142,24 @@ impl BrokerRpcResourceLoader {
     }
 }
 
+trait StorageRoundtrip {
+    fn storage_roundtrip(&self, request: IpcStorageRequest)
+        -> Result<IpcStorageResponse, IpcError>;
+}
+
+impl StorageRoundtrip for BrokerRpcResourceLoader {
+    fn storage_roundtrip(
+        &self,
+        request: IpcStorageRequest,
+    ) -> Result<IpcStorageResponse, IpcError> {
+        BrokerRpcResourceLoader::storage_roundtrip(self, request)
+    }
+}
+
 /// Confined Renderer implementation of [`StorageBridge`] forwarding every
 /// `localStorage` and `sessionStorage` operation synchronously to the Broker.
 struct WorkerStorageBridge {
-    rpc: Rc<BrokerRpcResourceLoader>,
+    rpc: Rc<dyn StorageRoundtrip>,
     tab_id: u64,
     document_epoch: u64,
     next_request_id: AtomicU64,
@@ -156,7 +170,7 @@ struct WorkerStorageBridge {
 
 impl WorkerStorageBridge {
     fn new(
-        rpc: Rc<BrokerRpcResourceLoader>,
+        rpc: Rc<dyn StorageRoundtrip>,
         tab_id: u64,
         document_epoch: u64,
         ipc_broken: Rc<Cell<bool>>,
@@ -170,6 +184,14 @@ impl WorkerStorageBridge {
             session_access_ok: Cell::new(false),
             ipc_broken,
         }
+    }
+
+    /// Clear cached per-turn origin access checks at the start of every new
+    /// Broker→Worker turn so a stale `document_generation` always fails closed
+    /// on the very next bare getter or oversized pre-check call.
+    fn clear_access_cache(&self) {
+        self.local_access_ok.set(false);
+        self.session_access_ok.set(false);
     }
 
     fn area_wire(area: StorageArea) -> IpcStorageArea {
@@ -467,12 +489,13 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
                 // The previous document's pending fetches die with it.
                 session = None;
                 let ipc_broken = Rc::new(Cell::new(false));
-                let storage_bridge: Rc<dyn StorageBridge> = Rc::new(WorkerStorageBridge::new(
+                let worker_storage = Rc::new(WorkerStorageBridge::new(
                     rpc.clone(),
                     tab_id,
                     document_epoch,
                     ipc_broken.clone(),
                 ));
+                let storage_bridge: Rc<dyn StorageBridge> = worker_storage.clone();
                 match RendererSession::new_with_storage(
                     tab_id,
                     document_epoch,
@@ -482,6 +505,7 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
                     rpc.as_ref(),
                     Some(storage_bridge),
                     Some(ipc_broken),
+                    Some(worker_storage),
                 ) {
                     Ok(mut new_session) => {
                         if new_session.storage_ipc_broken() {
@@ -513,6 +537,7 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
             } => {
                 let reply = match session.as_mut() {
                     Some(current) if current.tab_id == tab_id => {
+                        current.begin_turn();
                         match current.dispatch_input(
                             &event,
                             rpc.as_ref(),
@@ -592,6 +617,7 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
                 let response = *response;
                 let reply = match session.as_mut() {
                     Some(current) if current.tab_id == response.tab_id => {
+                        current.begin_turn();
                         let reply = current.deliver_fetch_result(
                             response.document_epoch,
                             response.fetch_id,
@@ -637,6 +663,7 @@ pub fn run_production_renderer_worker() -> io::Result<()> {
             } => {
                 let reply = match session.as_mut() {
                     Some(current) if current.tab_id == tab_id => {
+                        current.begin_turn();
                         let reply = current.deliver_fetch_result(
                             response_epoch,
                             fetch_id,
@@ -708,6 +735,7 @@ struct RendererSession {
     pointer_dragged: bool,
     pointer_selection_target: Option<Vec<usize>>,
     storage_ipc_broken: Option<Rc<Cell<bool>>>,
+    worker_storage: Option<Rc<WorkerStorageBridge>>,
 }
 
 impl RendererSession {
@@ -720,7 +748,17 @@ impl RendererSession {
         css: &str,
         loader: &dyn ResourceLoader,
     ) -> Result<Self, String> {
-        Self::new_with_storage(tab_id, document_epoch, url, html, css, loader, None, None)
+        Self::new_with_storage(
+            tab_id,
+            document_epoch,
+            url,
+            html,
+            css,
+            loader,
+            None,
+            None,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -733,6 +771,7 @@ impl RendererSession {
         loader: &dyn ResourceLoader,
         storage_bridge: Option<Rc<dyn StorageBridge>>,
         storage_ipc_broken: Option<Rc<Cell<bool>>>,
+        worker_storage: Option<Rc<WorkerStorageBridge>>,
     ) -> Result<Self, String> {
         let document_url =
             Url::parse(url).map_err(|error| format!("invalid document URL: {error}"))?;
@@ -771,7 +810,14 @@ impl RendererSession {
             pointer_dragged: false,
             pointer_selection_target: None,
             storage_ipc_broken,
+            worker_storage,
         })
+    }
+
+    fn begin_turn(&self) {
+        if let Some(ref bridge) = self.worker_storage {
+            bridge.clear_access_cache();
+        }
     }
 
     fn storage_ipc_broken(&self) -> bool {
@@ -2751,5 +2797,137 @@ mod tests {
                 "session:SecurityError: Storage is disabled for this origin",
             ]
         );
+    }
+
+    #[test]
+    fn js_exception_unwinding_stops_immediately_on_storage_security_error() {
+        let page_url = Url::parse("http://127.0.0.1:8080/").unwrap();
+        let loader = RecordingLoader::default();
+        let opaque_bridge = Rc::new(MockStorageBridge::new(true, 2));
+        let html = r#"<html><body><script>
+            var log = [];
+            function sideEffect(tag) { log.push("BAD:" + tag); return 1; }
+            function cond() { log.push("BAD:cond"); return true; }
+            function a() { log.push("BAD:a"); return 1; }
+            function runCase(name, fn) {
+                try {
+                    fn();
+                    log.push(name + ":missed");
+                } catch (e) {
+                    log.push(name + ":" + (("" + e).indexOf("SecurityError") === 0 ? "ok" : e));
+                }
+            }
+            runCase("if", function() {
+                if (localStorage) { sideEffect("if-cons"); }
+                else { try { sideEffect("if-alt"); } catch (e) {} }
+            });
+            runCase("or", function() { localStorage || sideEffect("or"); });
+            runCase("and", function() { localStorage && sideEffect("and"); });
+            runCase("nullish", function() { localStorage ?? sideEffect("nullish"); });
+            runCase("cond", function() { localStorage ? a() : sideEffect("cond-alt"); });
+            runCase("for-init", function() {
+                for (var s = localStorage; cond(); ) { sideEffect("for-body"); }
+            });
+            runCase("for-update", function() {
+                var once = 0;
+                for (; once === 0; localStorage) { once = 1; }
+                sideEffect("after-for-update");
+            });
+            runCase("update", function() { localStorage.x++; });
+            runCase("unary", function() { var u = !localStorage; sideEffect("after-unary"); });
+            runCase("destruct", function() {
+                var { foo } = localStorage;
+                sideEffect("after-destruct");
+            });
+            console.log(log.join("|"));
+        </script></body></html>"#;
+        let doc = Document::from_html_for_confined_renderer_with_storage(
+            html,
+            &page_url,
+            &loader,
+            Some(&page_url),
+            opaque_bridge,
+        );
+        assert_eq!(
+            doc.runtime.console,
+            vec!["if:ok|or:ok|and:ok|nullish:ok|cond:ok|for-init:ok|for-update:ok|update:ok|unary:ok|destruct:ok"]
+        );
+    }
+
+    #[test]
+    fn worker_storage_bridge_clears_access_cache_per_turn() {
+        struct ToggleRoundtrip {
+            deny: Cell<bool>,
+            calls: Cell<usize>,
+        }
+        impl StorageRoundtrip for ToggleRoundtrip {
+            fn storage_roundtrip(
+                &self,
+                request: IpcStorageRequest,
+            ) -> Result<IpcStorageResponse, IpcError> {
+                self.calls.set(self.calls.get() + 1);
+                let (status, value) = if self.deny.get() {
+                    (IpcStorageStatus::SecurityError, IpcStorageValue::None)
+                } else {
+                    (IpcStorageStatus::Ok, IpcStorageValue::None)
+                };
+                Ok(IpcStorageResponse {
+                    tab_id: request.tab_id,
+                    document_epoch: request.document_epoch,
+                    request_id: request.request_id,
+                    status,
+                    value,
+                })
+            }
+        }
+
+        let rpc = Rc::new(ToggleRoundtrip {
+            deny: Cell::new(false),
+            calls: Cell::new(0),
+        });
+        let ipc_broken = Rc::new(Cell::new(false));
+        let bridge = WorkerStorageBridge::new(rpc.clone(), 1, 1, ipc_broken);
+
+        // Turn 1: prime local & session access caches.
+        assert_eq!(bridge.check_access(StorageArea::Local), Ok(()));
+        assert_eq!(bridge.check_access(StorageArea::Session), Ok(()));
+        assert_eq!(rpc.calls.get(), 2);
+
+        // While in the same turn, cache hits avoid extra IPC roundtrips.
+        assert_eq!(bridge.check_access(StorageArea::Local), Ok(()));
+        assert_eq!(rpc.calls.get(), 2);
+
+        // Turn 2: simulate Broker navigating document_generation (deny=true)
+        // and Worker clearing its cache at turn entry.
+        rpc.deny.set(true);
+        bridge.clear_access_cache();
+
+        // Bare getter check_access must re-query Broker and return SecurityError.
+        assert_eq!(
+            bridge.check_access(StorageArea::Local),
+            Err(StorageBridgeError::SecurityError)
+        );
+        assert_eq!(
+            bridge.check_access(StorageArea::Session),
+            Err(StorageBridgeError::SecurityError)
+        );
+        assert_eq!(rpc.calls.get(), 4);
+
+        // Oversized pre-checks must also return SecurityError rather than QuotaExceeded/Ok.
+        let huge_val = "x".repeat(MAX_IPC_STORAGE_VALUE_BYTES + 1);
+        let huge_key = "k".repeat(MAX_IPC_STORAGE_KEY_BYTES + 1);
+        assert_eq!(
+            bridge.set_item(StorageArea::Local, "k", &huge_val),
+            Err(StorageBridgeError::SecurityError)
+        );
+        assert_eq!(
+            bridge.get_item(StorageArea::Session, &huge_key),
+            Err(StorageBridgeError::SecurityError)
+        );
+        assert_eq!(
+            bridge.remove_item(StorageArea::Local, &huge_key),
+            Err(StorageBridgeError::SecurityError)
+        );
+        assert_eq!(rpc.calls.get(), 7);
     }
 }
