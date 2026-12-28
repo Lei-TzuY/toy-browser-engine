@@ -15,6 +15,9 @@
 //! - Byte/UTF-16-unit, single-item, key-count, and bucket-count quotas are
 //!   enforced strictly before mutating state; a failed overwrite leaves the
 //!   existing value intact.
+//! - No write ever evicts another origin's or another tab's bucket: once the
+//!   per-origin, per-tab, or global limit is reached the write fails with
+//!   `QuotaExceeded` and every existing bucket is left untouched.
 //! - Stale `document_generation` fails closed with `SecurityError` so a
 //!   request from an outgoing document never touches the new origin's data.
 //! - Wrong tab, wrong epoch, zero/non-increasing request id, or per-turn flood
@@ -22,7 +25,7 @@
 //!   the Broker to fail the hostile Worker closed.
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv6Addr;
 
 use crate::broker::TabSecurityContext;
 use crate::cross_origin_resource_policy::CrossOriginEmbedderPolicy;
@@ -43,8 +46,6 @@ pub const DEFAULT_MAX_STORAGE_VALUE_BYTES: usize = MAX_IPC_STORAGE_VALUE_BYTES;
 pub const DEFAULT_MAX_STORAGE_KEYS_PER_BUCKET: usize = 4096;
 /// Default maximum `localStorage` origin buckets kept in memory.
 pub const DEFAULT_MAX_LOCAL_BUCKETS: usize = 1024;
-/// Default maximum `localStorage` buckets kept per registrable site.
-pub const DEFAULT_MAX_LOCAL_BUCKETS_PER_SITE: usize = 16;
 /// Default maximum `sessionStorage` origin buckets kept per tab.
 pub const DEFAULT_MAX_SESSION_BUCKETS_PER_TAB: usize = 64;
 /// Default maximum `sessionStorage` buckets kept across all tabs.
@@ -65,7 +66,6 @@ pub struct StorageQuotaConfig {
     pub max_value_bytes: usize,
     pub max_keys_per_bucket: usize,
     pub max_local_buckets: usize,
-    pub max_local_buckets_per_site: usize,
     pub max_session_buckets_per_tab: usize,
     pub max_session_buckets: usize,
     pub max_total_bytes: usize,
@@ -79,7 +79,6 @@ impl Default for StorageQuotaConfig {
             max_value_bytes: DEFAULT_MAX_STORAGE_VALUE_BYTES,
             max_keys_per_bucket: DEFAULT_MAX_STORAGE_KEYS_PER_BUCKET,
             max_local_buckets: DEFAULT_MAX_LOCAL_BUCKETS,
-            max_local_buckets_per_site: DEFAULT_MAX_LOCAL_BUCKETS_PER_SITE,
             max_session_buckets_per_tab: DEFAULT_MAX_SESSION_BUCKETS_PER_TAB,
             max_session_buckets: DEFAULT_MAX_SESSION_BUCKETS,
             max_total_bytes: DEFAULT_MAX_TOTAL_STORAGE_BYTES,
@@ -114,22 +113,6 @@ fn canonicalize_storage_host(host: &str) -> Result<String, IpcStorageStatus> {
         return Err(IpcStorageStatus::SecurityError);
     }
     Ok(host.to_ascii_lowercase())
-}
-
-/// Coarse site grouping key used for per-site `localStorage` bucket caps so
-/// subdomain spraying from one site cannot evict unrelated origins.
-fn site_key(origin: &StorageOriginKey) -> String {
-    if origin.host.starts_with('[')
-        || origin.host.parse::<Ipv4Addr>().is_ok()
-        || !origin.host.contains('.')
-    {
-        return format!("{}://{}", origin.scheme, origin.host);
-    }
-    let mut labels = origin.host.rsplit('.').filter(|label| !label.is_empty());
-    match (labels.next(), labels.next()) {
-        (Some(tld), Some(sld)) => format!("{}://{sld}.{tld}", origin.scheme),
-        _ => format!("{}://{}", origin.scheme, origin.host),
-    }
 }
 
 /// Canonical tuple-origin partition key derived strictly by the Broker.
@@ -177,14 +160,9 @@ impl StorageOriginKey {
 struct StorageBucket {
     entries: Vec<(String, String)>,
     total_bytes: usize,
-    last_access: u64,
 }
 
 impl StorageBucket {
-    fn touch(&mut self, seq: u64) {
-        self.last_access = seq;
-    }
-
     fn get_item(&self, key: &str) -> Option<&str> {
         self.entries
             .iter()
@@ -227,7 +205,6 @@ impl StorageBucket {
         key: String,
         value: String,
         quota: &StorageQuotaConfig,
-        seq: u64,
     ) -> Result<(), IpcStorageStatus> {
         let (_, next_total) = self.preview_set_item(&key, &value, quota)?;
         if let Some(idx) = self.entries.iter().position(|(k, _)| k == &key) {
@@ -236,7 +213,6 @@ impl StorageBucket {
             self.entries.push((key, value));
         }
         self.total_bytes = next_total;
-        self.last_access = seq;
         Ok(())
     }
 
@@ -277,7 +253,6 @@ pub struct BrokerStorageStore {
     quota: StorageQuotaConfig,
     local: HashMap<StorageOriginKey, StorageBucket>,
     session: HashMap<(u64, StorageOriginKey), StorageBucket>,
-    access_seq: u64,
 }
 
 impl Default for BrokerStorageStore {
@@ -296,17 +271,11 @@ impl BrokerStorageStore {
             quota,
             local: HashMap::new(),
             session: HashMap::new(),
-            access_seq: 0,
         }
     }
 
     pub fn quota(&self) -> &StorageQuotaConfig {
         &self.quota
-    }
-
-    fn next_access_seq(&mut self) -> u64 {
-        self.access_seq = self.access_seq.wrapping_add(1);
-        self.access_seq
     }
 
     /// Aggregate accounted bytes held across all `localStorage` and
@@ -321,106 +290,6 @@ impl BrokerStorageStore {
             .values()
             .fold(0usize, |acc, b| acc.saturating_add(b.used_bytes()));
         local_bytes.saturating_add(session_bytes)
-    }
-
-    fn evict_lru_local_in_site(&mut self, site: &str) -> bool {
-        let victim = self
-            .local
-            .iter()
-            .filter(|(k, _)| site_key(k) == site)
-            .min_by_key(|(_, b)| b.last_access)
-            .map(|(k, _)| k.clone());
-        if let Some(key) = victim {
-            self.local.remove(&key);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn evict_lru_local(&mut self) -> bool {
-        let victim = self
-            .local
-            .iter()
-            .min_by_key(|(_, b)| b.last_access)
-            .map(|(k, _)| k.clone());
-        if let Some(key) = victim {
-            self.local.remove(&key);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn evict_lru_session_for_tab(&mut self, tab_id: u64) -> bool {
-        let victim = self
-            .session
-            .iter()
-            .filter(|((tid, _), _)| *tid == tab_id)
-            .min_by_key(|(_, b)| b.last_access)
-            .map(|(k, _)| k.clone());
-        if let Some(key) = victim {
-            self.session.remove(&key);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn evict_lru_session(&mut self) -> bool {
-        let victim = self
-            .session
-            .iter()
-            .min_by_key(|(_, b)| b.last_access)
-            .map(|(k, _)| k.clone());
-        if let Some(key) = victim {
-            self.session.remove(&key);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn evict_global_lru_excluding(
-        &mut self,
-        area: IpcStorageArea,
-        tab_id: u64,
-        origin: &StorageOriginKey,
-    ) -> bool {
-        let local_victim = self
-            .local
-            .iter()
-            .filter(|(k, _)| !(area == IpcStorageArea::Local && *k == origin))
-            .min_by_key(|(_, b)| b.last_access)
-            .map(|(k, b)| (b.last_access, k.clone()));
-        let session_victim = self
-            .session
-            .iter()
-            .filter(|((tid, k), _)| {
-                !(area == IpcStorageArea::Session && *tid == tab_id && k == origin)
-            })
-            .min_by_key(|(_, b)| b.last_access)
-            .map(|(k, b)| (b.last_access, k.clone()));
-
-        match (local_victim, session_victim) {
-            (Some((la, lk)), Some((sa, sk))) => {
-                if la <= sa {
-                    self.local.remove(&lk);
-                } else {
-                    self.session.remove(&sk);
-                }
-                true
-            }
-            (Some((_, lk)), None) => {
-                self.local.remove(&lk);
-                true
-            }
-            (None, Some((_, sk))) => {
-                self.session.remove(&sk);
-                true
-            }
-            (None, None) => false,
-        }
     }
 
     /// Execute one already-IPC-validated storage request strictly under the
@@ -440,51 +309,37 @@ impl BrokerStorageStore {
         match op {
             IpcStorageOp::CheckAccess => ok_response(request, IpcStorageValue::None),
             IpcStorageOp::GetItem { key } => {
-                let seq = self.next_access_seq();
                 let value = match self.get_bucket_mut(request.area, tab_id, &origin) {
-                    Some(bucket) => {
-                        bucket.touch(seq);
-                        match bucket.get_item(key) {
-                            Some(v) => IpcStorageValue::String(v.to_string()),
-                            None => IpcStorageValue::Missing,
-                        }
-                    }
+                    Some(bucket) => match bucket.get_item(key) {
+                        Some(v) => IpcStorageValue::String(v.to_string()),
+                        None => IpcStorageValue::Missing,
+                    },
                     None => IpcStorageValue::Missing,
                 };
                 ok_response(request, value)
             }
             IpcStorageOp::Key { index } => {
-                let seq = self.next_access_seq();
                 let value = match self.get_bucket_mut(request.area, tab_id, &origin) {
-                    Some(bucket) => {
-                        bucket.touch(seq);
-                        match bucket.key(*index) {
-                            Some(k) => IpcStorageValue::String(k.to_string()),
-                            None => IpcStorageValue::Missing,
-                        }
-                    }
+                    Some(bucket) => match bucket.key(*index) {
+                        Some(k) => IpcStorageValue::String(k.to_string()),
+                        None => IpcStorageValue::Missing,
+                    },
                     None => IpcStorageValue::Missing,
                 };
                 ok_response(request, value)
             }
             IpcStorageOp::Length => {
-                let seq = self.next_access_seq();
                 let len = match self.get_bucket_mut(request.area, tab_id, &origin) {
-                    Some(bucket) => {
-                        bucket.touch(seq);
-                        bucket.len()
-                    }
+                    Some(bucket) => bucket.len(),
                     None => 0,
                 };
                 ok_response(request, IpcStorageValue::Length(len))
             }
             IpcStorageOp::RemoveItem { key } => {
-                let seq = self.next_access_seq();
                 match request.area {
                     IpcStorageArea::Local => {
                         let empty = if let Some(bucket) = self.local.get_mut(&origin) {
                             bucket.remove_item(key);
-                            bucket.touch(seq);
                             bucket.is_empty()
                         } else {
                             false
@@ -497,7 +352,6 @@ impl BrokerStorageStore {
                         let session_key = (tab_id, origin);
                         let empty = if let Some(bucket) = self.session.get_mut(&session_key) {
                             bucket.remove_item(key);
-                            bucket.touch(seq);
                             bucket.is_empty()
                         } else {
                             false
@@ -529,7 +383,7 @@ impl BrokerStorageStore {
             }
             IpcStorageOp::SetItem { key, value } => {
                 // Pre-check feasibility against single-item, per-bucket, and
-                // global RAM caps before evicting or allocating any bucket.
+                // global RAM caps before allocating any bucket.
                 let (old_bytes, next_bytes) = match self.get_bucket(request.area, tab_id, &origin) {
                     Some(bucket) => match bucket.preview_set_item(key, value, &self.quota) {
                         Ok(pair) => pair,
@@ -545,78 +399,33 @@ impl BrokerStorageStore {
                 };
                 let delta_bytes = next_bytes.saturating_sub(old_bytes);
 
-                match request.area {
+                // Never evict another origin's or another tab's bucket to make
+                // room: once the origin, tab, or global limit is reached the
+                // write fails with QuotaExceeded and existing data stays intact.
+                let bucket_limit_reached = match request.area {
                     IpcStorageArea::Local => {
-                        if !self.local.contains_key(&origin) {
-                            if self.quota.max_local_buckets == 0
-                                || self.quota.max_local_buckets_per_site == 0
-                            {
-                                return error_response(request, IpcStorageStatus::QuotaExceeded);
-                            }
-                            let site = site_key(&origin);
-                            while self.local.keys().filter(|k| site_key(k) == site).count()
-                                >= self.quota.max_local_buckets_per_site
-                            {
-                                if !self.evict_lru_local_in_site(&site) {
-                                    return error_response(
-                                        request,
-                                        IpcStorageStatus::QuotaExceeded,
-                                    );
-                                }
-                            }
-                            while self.local.len() >= self.quota.max_local_buckets {
-                                if !self.evict_lru_local() {
-                                    return error_response(
-                                        request,
-                                        IpcStorageStatus::QuotaExceeded,
-                                    );
-                                }
-                            }
-                        }
+                        !self.local.contains_key(&origin)
+                            && self.local.len() >= self.quota.max_local_buckets
                     }
                     IpcStorageArea::Session => {
-                        let session_key = (tab_id, origin.clone());
-                        if !self.session.contains_key(&session_key) {
-                            if self.quota.max_session_buckets == 0
-                                || self.quota.max_session_buckets_per_tab == 0
-                            {
-                                return error_response(request, IpcStorageStatus::QuotaExceeded);
-                            }
-                            while self.tab_session_bucket_count(tab_id)
+                        !self.session.contains_key(&(tab_id, origin.clone()))
+                            && (self.tab_session_bucket_count(tab_id)
                                 >= self.quota.max_session_buckets_per_tab
-                            {
-                                if !self.evict_lru_session_for_tab(tab_id) {
-                                    return error_response(
-                                        request,
-                                        IpcStorageStatus::QuotaExceeded,
-                                    );
-                                }
-                            }
-                            while self.session.len() >= self.quota.max_session_buckets {
-                                if !self.evict_lru_session() {
-                                    return error_response(
-                                        request,
-                                        IpcStorageStatus::QuotaExceeded,
-                                    );
-                                }
-                            }
-                        }
+                                || self.session.len() >= self.quota.max_session_buckets)
                     }
+                };
+                if bucket_limit_reached {
+                    return error_response(request, IpcStorageStatus::QuotaExceeded);
                 }
-
-                while self.total_used_bytes().saturating_add(delta_bytes)
-                    > self.quota.max_total_bytes
+                if self.total_used_bytes().saturating_add(delta_bytes) > self.quota.max_total_bytes
                 {
-                    if !self.evict_global_lru_excluding(request.area, tab_id, &origin) {
-                        return error_response(request, IpcStorageStatus::QuotaExceeded);
-                    }
+                    return error_response(request, IpcStorageStatus::QuotaExceeded);
                 }
 
-                let seq = self.next_access_seq();
                 let result = match request.area {
                     IpcStorageArea::Local => {
                         let bucket = self.local.entry(origin.clone()).or_default();
-                        let res = bucket.set_item(key.clone(), value.clone(), &self.quota, seq);
+                        let res = bucket.set_item(key.clone(), value.clone(), &self.quota);
                         if res.is_err() && bucket.is_empty() {
                             self.local.remove(&origin);
                         }
@@ -625,7 +434,7 @@ impl BrokerStorageStore {
                     IpcStorageArea::Session => {
                         let session_key = (tab_id, origin);
                         let bucket = self.session.entry(session_key.clone()).or_default();
-                        let res = bucket.set_item(key.clone(), value.clone(), &self.quota, seq);
+                        let res = bucket.set_item(key.clone(), value.clone(), &self.quota);
                         if res.is_err() && bucket.is_empty() {
                             self.session.remove(&session_key);
                         }
@@ -1144,7 +953,6 @@ mod tests {
             max_value_bytes: 8,
             max_keys_per_bucket: 2,
             max_local_buckets: 1,
-            max_local_buckets_per_site: 1,
             ..StorageQuotaConfig::default()
         });
         let ctx_a = ctx_for(1, "http://a.example/", 1);
@@ -1252,7 +1060,8 @@ mod tests {
                 .status,
             IpcStorageStatus::QuotaExceeded
         );
-        // Bucket count cap evicts LRU bucket rather than starving new origins.
+        // Bucket count cap refuses a new origin instead of evicting another
+        // origin's saved data.
         let origin_b = StorageOriginKey::from_security_context(&ctx_b).unwrap();
         assert_eq!(
             store
@@ -1271,11 +1080,11 @@ mod tests {
                     ),
                 )
                 .status,
-            IpcStorageStatus::Ok
+            IpcStorageStatus::QuotaExceeded
         );
         assert_eq!(store.local_bucket_count(), 1);
-        assert_eq!(store.local_get(&origin_a, "a"), None);
-        assert_eq!(store.local_get(&origin_b, "x"), Some("y"));
+        assert_eq!(store.local_get(&origin_a, "a"), Some("123"));
+        assert_eq!(store.local_get(&origin_b, "x"), None);
 
         // Default 5 MiB quota check: 5 * 900 KiB fits, 6th overflows.
         let mut default_store = BrokerStorageStore::new();
@@ -1491,115 +1300,91 @@ mod tests {
         );
     }
 
-    #[test]
-    fn spray_1024_origins_empty_entries_cannot_starve_unrelated_origin() {
-        // 1. Subdomain spray of 1024 hosts under one registrable site with ("", "").
-        let mut store = BrokerStorageStore::new();
-        let victim = ctx_for(1, "https://victim.example/", 1);
-        let victim_key = StorageOriginKey::from_security_context(&victim).unwrap();
-        assert_eq!(
-            store
-                .execute(
-                    1,
-                    &victim,
-                    &make_req(
-                        1,
-                        1,
-                        1,
-                        IpcStorageArea::Local,
-                        IpcStorageOp::SetItem {
-                            key: "keep".into(),
-                            value: "safe".into(),
-                        },
-                    ),
-                )
-                .status,
-            IpcStorageStatus::Ok
-        );
-        for i in 0..1024usize {
-            let attacker = ctx_for(2, &format!("https://s{i}.attacker.test/"), 1);
-            assert_eq!(
-                store
-                    .execute(
-                        2,
-                        &attacker,
-                        &make_req(
-                            2,
-                            1,
-                            i as u64 + 1,
-                            IpcStorageArea::Local,
-                            IpcStorageOp::SetItem {
-                                key: String::new(),
-                                value: String::new(),
-                            },
-                        ),
-                    )
-                    .status,
-                IpcStorageStatus::Ok
-            );
-        }
-        // Per-site cap keeps attacker bounded and victim intact!
-        assert_eq!(store.local_get(&victim_key, "keep"), Some("safe"));
-        assert!(store.local_bucket_count() <= 1 + DEFAULT_MAX_LOCAL_BUCKETS_PER_SITE);
-        // Empty entry still charges the non-zero overhead floor.
-        assert_eq!(storage_entry_bytes("", ""), MIN_STORAGE_ENTRY_BYTES);
-        assert!(store.total_used_bytes() >= MIN_STORAGE_ENTRY_BYTES);
+    fn set_status(
+        store: &mut BrokerStorageStore,
+        ctx: &TabSecurityContext,
+        request_id: u64,
+        area: IpcStorageArea,
+        key: &str,
+        value: &str,
+    ) -> IpcStorageStatus {
+        store
+            .execute(
+                ctx.tab_id,
+                ctx,
+                &make_req(
+                    ctx.tab_id,
+                    ctx.document_generation,
+                    request_id,
+                    area,
+                    IpcStorageOp::SetItem {
+                        key: key.into(),
+                        value: value.into(),
+                    },
+                ),
+            )
+            .status
+    }
 
-        // 2. 1024 distinct origins calling setItem("", ""): an unrelated new origin
-        // still succeeds via LRU eviction.
-        let mut store2 = BrokerStorageStore::new();
-        for i in 0..1024usize {
-            let attacker = ctx_for(1, &format!("https://evil{i}.test/"), 1);
-            assert_eq!(
-                store2
-                    .execute(
-                        1,
-                        &attacker,
-                        &make_req(
-                            1,
-                            1,
-                            i as u64 + 1,
-                            IpcStorageArea::Local,
-                            IpcStorageOp::SetItem {
-                                key: String::new(),
-                                value: String::new(),
-                            },
-                        ),
-                    )
-                    .status,
-                IpcStorageStatus::Ok
-            );
-        }
-        let fresh_victim = ctx_for(3, "https://fresh.victim/", 1);
-        let fresh_key = StorageOriginKey::from_security_context(&fresh_victim).unwrap();
-        assert_eq!(
-            store2
-                .execute(
-                    3,
-                    &fresh_victim,
-                    &make_req(
-                        3,
-                        1,
-                        1,
-                        IpcStorageArea::Local,
-                        IpcStorageOp::SetItem {
-                            key: "hello".into(),
-                            value: "world".into(),
-                        },
-                    ),
-                )
-                .status,
-            IpcStorageStatus::Ok
-        );
-        assert_eq!(store2.local_bucket_count(), DEFAULT_MAX_LOCAL_BUCKETS);
-        assert_eq!(store2.local_get(&fresh_key, "hello"), Some("world"));
+    fn key_of(ctx: &TabSecurityContext) -> StorageOriginKey {
+        StorageOriginKey::from_security_context(ctx).unwrap()
     }
 
     #[test]
-    fn local_and_session_pools_isolated_and_per_tab_session_lru_evicts() {
+    fn spray_1024_origins_empty_entries_never_evicts_saved_data() {
+        let mut store = BrokerStorageStore::new();
+        let victim = ctx_for(1, "https://victim.example/", 1);
+        assert_eq!(
+            set_status(
+                &mut store,
+                &victim,
+                1,
+                IpcStorageArea::Local,
+                "keep",
+                "safe"
+            ),
+            IpcStorageStatus::Ok
+        );
+        let mut accepted = 0usize;
+        let mut refused = 0usize;
+        for i in 0..1100usize {
+            let attacker = ctx_for(2, &format!("https://s{i}.attacker.test/"), 1);
+            match set_status(&mut store, &attacker, 1, IpcStorageArea::Local, "", "") {
+                IpcStorageStatus::Ok => accepted += 1,
+                IpcStorageStatus::QuotaExceeded => refused += 1,
+                other => panic!("unexpected status {other:?}"),
+            }
+        }
+        // The global bucket limit fails closed with QuotaExceeded once reached;
+        // the victim's saved data is never evicted to make room.
+        assert_eq!(accepted, DEFAULT_MAX_LOCAL_BUCKETS - 1);
+        assert_eq!(refused, 1100 - accepted);
+        assert_eq!(store.local_bucket_count(), DEFAULT_MAX_LOCAL_BUCKETS);
+        assert_eq!(store.local_get(&key_of(&victim), "keep"), Some("safe"));
+        // Empty entries still charge the non-zero overhead floor.
+        assert_eq!(storage_entry_bytes("", ""), MIN_STORAGE_ENTRY_BYTES);
+        assert_eq!(
+            store.total_used_bytes(),
+            storage_entry_bytes("keep", "safe") + accepted * MIN_STORAGE_ENTRY_BYTES
+        );
+        // The victim origin can still update its existing bucket.
+        assert_eq!(
+            set_status(
+                &mut store,
+                &victim,
+                2,
+                IpcStorageArea::Local,
+                "keep",
+                "still-safe"
+            ),
+            IpcStorageStatus::Ok
+        );
+    }
+
+    #[test]
+    fn local_and_session_pools_isolated_and_per_tab_session_cap_refuses() {
         let mut store = BrokerStorageStore::with_quota(StorageQuotaConfig {
             max_local_buckets: 2,
-            max_local_buckets_per_site: 2,
             max_session_buckets_per_tab: 2,
             max_session_buckets: 4,
             ..StorageQuotaConfig::default()
@@ -1609,178 +1394,218 @@ mod tests {
         for host in ["http://l1.test/", "http://l2.test/"] {
             let ctx = ctx_for(1, host, 1);
             assert_eq!(
-                store
-                    .execute(
-                        1,
-                        &ctx,
-                        &make_req(
-                            1,
-                            1,
-                            1,
-                            IpcStorageArea::Local,
-                            IpcStorageOp::SetItem {
-                                key: "k".into(),
-                                value: "v".into(),
-                            },
-                        ),
-                    )
-                    .status,
+                set_status(&mut store, &ctx, 1, IpcStorageArea::Local, "k", "v"),
                 IpcStorageStatus::Ok
             );
         }
         assert_eq!(store.local_bucket_count(), 2);
 
-        // sessionStorage pool is independent and bounds cross-origin navigation per tab via LRU.
+        // sessionStorage pool is independent of the full localStorage pool.
         let s1 = ctx_for(1, "http://s1.test/", 1);
         let s2 = ctx_for(1, "http://s2.test/", 2);
         let s3 = ctx_for(1, "http://s3.test/", 3);
-        for (i, ctx) in [&s1, &s2].iter().enumerate() {
+        for ctx in [&s1, &s2] {
             assert_eq!(
-                store
-                    .execute(
-                        1,
-                        ctx,
-                        &make_req(
-                            1,
-                            i as u64 + 1,
-                            1,
-                            IpcStorageArea::Session,
-                            IpcStorageOp::SetItem {
-                                key: "k".into(),
-                                value: "v".into(),
-                            },
-                        ),
-                    )
-                    .status,
+                set_status(&mut store, ctx, 1, IpcStorageArea::Session, "k", "v"),
                 IpcStorageStatus::Ok
             );
         }
-        // Touch s1 so s2 becomes the LRU bucket.
-        store.execute(
-            1,
-            &s1,
-            &make_req(
-                1,
-                1,
-                2,
-                IpcStorageArea::Session,
-                IpcStorageOp::GetItem { key: "k".into() },
-            ),
-        );
+        // The per-tab limit refuses a third origin instead of evicting one.
         assert_eq!(
-            store
-                .execute(
-                    1,
-                    &s3,
-                    &make_req(
-                        1,
-                        3,
-                        1,
-                        IpcStorageArea::Session,
-                        IpcStorageOp::SetItem {
-                            key: "k".into(),
-                            value: "v".into(),
-                        },
-                    ),
-                )
-                .status,
-            IpcStorageStatus::Ok
+            set_status(&mut store, &s3, 1, IpcStorageArea::Session, "k", "v"),
+            IpcStorageStatus::QuotaExceeded
         );
         assert_eq!(store.tab_session_bucket_count(1), 2);
+        assert_eq!(store.session_get(1, &key_of(&s1), "k"), Some("v"));
+        assert_eq!(store.session_get(1, &key_of(&s2), "k"), Some("v"));
+        assert_eq!(store.session_get(1, &key_of(&s3), "k"), None);
+
+        // Another tab still has its own per-tab allowance, up to the global limit.
+        for (i, host) in ["http://t1.test/", "http://t2.test/"].iter().enumerate() {
+            let ctx = ctx_for(2, host, i as u64 + 1);
+            assert_eq!(
+                set_status(&mut store, &ctx, 1, IpcStorageArea::Session, "k", "v"),
+                IpcStorageStatus::Ok
+            );
+        }
+        // Global session limit (4) reached: a third tab is refused, nothing evicted.
+        let t3 = ctx_for(3, "http://u1.test/", 1);
+        assert_eq!(
+            set_status(&mut store, &t3, 1, IpcStorageArea::Session, "k", "v"),
+            IpcStorageStatus::QuotaExceeded
+        );
+        assert_eq!(store.session_bucket_count(), 4);
         assert_eq!(store.local_bucket_count(), 2);
-        assert_eq!(
-            store.session_get(
-                1,
-                &StorageOriginKey::from_security_context(&s1).unwrap(),
-                "k"
-            ),
-            Some("v")
-        );
-        assert_eq!(
-            store.session_get(
-                1,
-                &StorageOriginKey::from_security_context(&s2).unwrap(),
-                "k"
-            ),
-            None
-        );
-        assert_eq!(
-            store.session_get(
-                1,
-                &StorageOriginKey::from_security_context(&s3).unwrap(),
-                "k"
-            ),
-            Some("v")
-        );
     }
 
     #[test]
-    fn global_ram_cap_evicts_lru_and_enforces_entry_floor() {
+    fn global_ram_cap_refuses_without_evicting_and_enforces_entry_floor() {
         let mut store = BrokerStorageStore::with_quota(StorageQuotaConfig {
             max_bucket_bytes: 32,
             max_key_bytes: 16,
             max_value_bytes: 16,
             max_keys_per_bucket: 4,
             max_local_buckets: 10,
-            max_local_buckets_per_site: 10,
             max_session_buckets_per_tab: 10,
             max_session_buckets: 10,
             max_total_bytes: 24,
         });
         let a = ctx_for(1, "http://a.test/", 1);
-        let b = ctx_for(1, "http://b.test/", 2);
-        let c = ctx_for(1, "http://c.test/", 3);
-        let ka = StorageOriginKey::from_security_context(&a).unwrap();
-        let kb = StorageOriginKey::from_security_context(&b).unwrap();
-        let kc = StorageOriginKey::from_security_context(&c).unwrap();
-
-        for (id, ctx) in [(1u64, &a), (2, &b), (3, &c)] {
-            assert_eq!(
-                store
-                    .execute(
-                        1,
-                        ctx,
-                        &make_req(
-                            1,
-                            id,
-                            1,
-                            IpcStorageArea::Local,
-                            IpcStorageOp::SetItem {
-                                key: "k".into(),
-                                value: "123456".into(), // 2 + 12 = 14 bytes
-                            },
-                        ),
-                    )
-                    .status,
-                IpcStorageStatus::Ok
-            );
-        }
-        assert!(store.total_used_bytes() <= 24);
-        assert_eq!(store.local_get(&ka, "k"), None);
-        assert_eq!(store.local_get(&kb, "k"), None);
-        assert_eq!(store.local_get(&kc, "k"), Some("123456"));
-
-        // Over-global-cap single write fails without evicting existing data.
-        let d = ctx_for(1, "http://d.test/", 4);
+        let b = ctx_for(2, "http://b.test/", 1);
+        // 2 + 12 = 14 bytes.
         assert_eq!(
-            store
-                .execute(
-                    1,
-                    &d,
-                    &make_req(
-                        1,
-                        4,
-                        1,
-                        IpcStorageArea::Local,
-                        IpcStorageOp::SetItem {
-                            key: "k".into(),
-                            value: "123456789012".into(), // 2 + 24 = 26 > 24
-                        },
-                    ),
-                )
-                .status,
+            set_status(&mut store, &a, 1, IpcStorageArea::Local, "k", "123456"),
+            IpcStorageStatus::Ok
+        );
+        // Another origin (local) and another tab (session) are refused at the
+        // global cap; the first origin's data is never evicted.
+        assert_eq!(
+            set_status(&mut store, &b, 1, IpcStorageArea::Local, "k", "123456"),
             IpcStorageStatus::QuotaExceeded
         );
-        assert_eq!(store.local_get(&kc, "k"), Some("123456"));
+        assert_eq!(
+            set_status(&mut store, &b, 2, IpcStorageArea::Session, "k", "123456"),
+            IpcStorageStatus::QuotaExceeded
+        );
+        assert_eq!(store.local_get(&key_of(&a), "k"), Some("123456"));
+        assert_eq!(store.local_get(&key_of(&b), "k"), None);
+        assert_eq!(store.session_bucket_count(), 0);
+        // A small write that fits the remaining 10 bytes still succeeds.
+        assert_eq!(
+            set_status(&mut store, &b, 3, IpcStorageArea::Local, "k", "1234"),
+            IpcStorageStatus::Ok
+        );
+        assert_eq!(store.total_used_bytes(), 14 + 10);
+        // Empty entries are charged the floor: the store is now full.
+        assert_eq!(
+            set_status(&mut store, &a, 2, IpcStorageArea::Local, "", ""),
+            IpcStorageStatus::QuotaExceeded
+        );
+        assert_eq!(store.local_get(&key_of(&a), "k"), Some("123456"));
+        assert_eq!(store.local_get(&key_of(&b), "k"), Some("1234"));
+    }
+
+    #[test]
+    fn multi_label_suffix_neighbours_cannot_evict_saved_data() {
+        // Regression: a naive last-two-label grouping put every *.co.uk and
+        // *.github.io site in one eviction pool, so 16 tiny writes from
+        // unrelated sites evicted victim.co.uk's saved data.
+        for suffix in ["co.uk", "github.io", "com.au"] {
+            let mut store = BrokerStorageStore::new();
+            let victim = ctx_for(1, &format!("https://victim.{suffix}/"), 1);
+            assert_eq!(
+                set_status(
+                    &mut store,
+                    &victim,
+                    1,
+                    IpcStorageArea::Local,
+                    "token",
+                    "keep-me"
+                ),
+                IpcStorageStatus::Ok
+            );
+            for i in 0..64u64 {
+                let attacker = ctx_for(2, &format!("https://attacker{i}.{suffix}/"), 1);
+                assert_eq!(
+                    set_status(&mut store, &attacker, 1, IpcStorageArea::Local, "x", "1"),
+                    IpcStorageStatus::Ok,
+                    "unrelated {suffix} sites are not grouped into one pool"
+                );
+            }
+            assert_eq!(
+                store.local_get(&key_of(&victim), "token"),
+                Some("keep-me"),
+                "victim.{suffix} data must survive neighbouring sites' writes"
+            );
+            assert_eq!(store.local_bucket_count(), 65);
+        }
+    }
+
+    #[test]
+    fn subdomain_spray_cannot_wipe_other_site_local_or_other_tab_session() {
+        // Regression: one site spraying ~13-16 subdomains past the 64 MiB
+        // global cap evicted another site's localStorage and another tab's
+        // sessionStorage through a global LRU.
+        let mut store = BrokerStorageStore::new();
+        let bank = ctx_for(1, "https://bank.victim.test/", 1);
+        let mail = ctx_for(2, "https://mail.victim2.test/", 1);
+        assert_eq!(
+            set_status(
+                &mut store,
+                &bank,
+                1,
+                IpcStorageArea::Local,
+                "token",
+                "keep-me"
+            ),
+            IpcStorageStatus::Ok
+        );
+        assert_eq!(
+            set_status(
+                &mut store,
+                &mail,
+                1,
+                IpcStorageArea::Session,
+                "draft",
+                "keep-me-too"
+            ),
+            IpcStorageStatus::Ok
+        );
+        let victims_bytes = store.total_used_bytes();
+
+        // ~1 MiB of ASCII is accounted as ~2 MiB (UTF-16 units x 2).
+        let chunk = "A".repeat(1024 * 1024 - 64);
+        let half = "B".repeat(512 * 1024 - 64);
+        let mut refused = 0usize;
+        // localStorage spray from one site in tab 3.
+        for i in 0..16u64 {
+            let attacker = ctx_for(3, &format!("https://s{i}.attacker.test/"), i + 1);
+            for (id, (key, value)) in [("a", &chunk), ("b", &chunk), ("c", &half)]
+                .into_iter()
+                .enumerate()
+            {
+                match set_status(
+                    &mut store,
+                    &attacker,
+                    id as u64 + 1,
+                    IpcStorageArea::Local,
+                    key,
+                    value,
+                ) {
+                    IpcStorageStatus::Ok => {}
+                    IpcStorageStatus::QuotaExceeded => refused += 1,
+                    other => panic!("unexpected status {other:?}"),
+                }
+            }
+        }
+        // sessionStorage spray from the same site in tab 4.
+        for i in 0..17u64 {
+            let attacker = ctx_for(4, &format!("https://x{i}.attacker.test/"), i + 1);
+            for (id, key) in ["a", "b"].into_iter().enumerate() {
+                match set_status(
+                    &mut store,
+                    &attacker,
+                    id as u64 + 1,
+                    IpcStorageArea::Session,
+                    key,
+                    &chunk,
+                ) {
+                    IpcStorageStatus::Ok => {}
+                    IpcStorageStatus::QuotaExceeded => refused += 1,
+                    other => panic!("unexpected status {other:?}"),
+                }
+            }
+        }
+        assert!(
+            refused > 0,
+            "the spray must hit the global limit and be refused"
+        );
+        assert!(store.total_used_bytes() <= DEFAULT_MAX_TOTAL_STORAGE_BYTES);
+        assert!(store.total_used_bytes() > victims_bytes);
+        assert_eq!(store.local_get(&key_of(&bank), "token"), Some("keep-me"));
+        assert_eq!(
+            store.session_get(2, &key_of(&mail), "draft"),
+            Some("keep-me-too")
+        );
     }
 }
