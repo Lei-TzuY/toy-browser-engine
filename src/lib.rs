@@ -12,6 +12,7 @@ pub mod async_nav;
 pub mod audio;
 pub mod broker;
 pub mod broker_fetch;
+pub mod broker_storage;
 #[path = "browser_cookie_session_final.rs"]
 pub mod browser;
 #[allow(dead_code)]

@@ -102,6 +102,7 @@ struct CommittedDocumentPolicies {
     coep: DocumentPolicyContainer,
     integrity: IntegrityPolicyContainer,
     reporting_endpoints: ReportingEndpoints,
+    storage_opaque: bool,
 }
 
 impl CommittedDocumentPolicies {
@@ -110,8 +111,66 @@ impl CommittedDocumentPolicies {
             coep: DocumentPolicyContainer::from_response_headers(&response.headers),
             integrity: IntegrityPolicyContainer::from_response(response),
             reporting_endpoints: ReportingEndpoints::from_response(response),
+            storage_opaque: parse_csp_sandbox_storage_opaque(&response.headers),
         }
     }
+}
+
+/// Return `true` when any enforced `Content-Security-Policy` header imposes a
+/// sandbox without `allow-same-origin`, or contains a duplicate/malformed
+/// `sandbox` directive (failing closed to an opaque storage origin).
+pub fn parse_csp_sandbox_storage_opaque(headers: &HeaderMap) -> bool {
+    for (name, value) in headers.iter() {
+        if !name.eq_ignore_ascii_case("content-security-policy") {
+            continue;
+        }
+        for policy in value.split(',') {
+            let mut seen_sandbox = false;
+            for raw_directive in policy.split(';') {
+                let directive = raw_directive.trim_matches(|c: char| c.is_ascii_whitespace());
+                if directive.is_empty() {
+                    continue;
+                }
+                let has_invalid_bytes = directive
+                    .bytes()
+                    .any(|b| !b.is_ascii() || (b < 0x20 && b != b'\t') || b == 0x7f);
+                if has_invalid_bytes {
+                    if directive.to_ascii_lowercase().contains("sandbox") {
+                        return true;
+                    }
+                    continue;
+                }
+                let mut parts = directive.split_ascii_whitespace();
+                let Some(directive_name) = parts.next() else {
+                    continue;
+                };
+                if directive_name.eq_ignore_ascii_case("sandbox") {
+                    if seen_sandbox {
+                        return true;
+                    }
+                    seen_sandbox = true;
+                    let mut tokens = HashSet::new();
+                    for token in parts {
+                        let lower = token.to_ascii_lowercase();
+                        let valid_token = !lower.is_empty()
+                            && lower.starts_with("allow-")
+                            && lower
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+                        if !valid_token || !tokens.insert(lower) {
+                            return true;
+                        }
+                    }
+                    if !tokens.contains("allow-same-origin") {
+                        return true;
+                    }
+                } else if directive_name.to_ascii_lowercase().starts_with("sandbox") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// A CORS preflight that must complete before a browser-owned report POST.
@@ -967,6 +1026,12 @@ impl Browser {
     /// Integrity-Policy state parsed from the final response that committed this document.
     pub fn integrity_policy_container(&self) -> &IntegrityPolicyContainer {
         &self.committed_policies.integrity
+    }
+
+    /// True when the committed document's enforced `Content-Security-Policy`
+    /// `sandbox` directive requires an opaque storage origin.
+    pub fn storage_opaque(&self) -> bool {
+        self.committed_policies.storage_opaque
     }
 
     /// Shared active-document Reporting API coordinator for Broker-mediated
@@ -2561,5 +2626,87 @@ mod r3_1_contract_tests {
         assert_eq!(got.into_iter().collect::<BTreeSet<_>>(), buffered);
         assert!(net.poll().is_empty());
         assert!(!net.is_busy());
+    }
+
+    #[test]
+    fn csp_sandbox_storage_opaque_parsing() {
+        let headers_with = |pairs: &[(&str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.append_raw(k, v);
+            }
+            h
+        };
+
+        // No CSP or unrelated directives do not force opaque storage.
+        assert!(!parse_csp_sandbox_storage_opaque(&HeaderMap::new()));
+        assert!(!parse_csp_sandbox_storage_opaque(&headers_with(&[(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'none'",
+        )])));
+
+        // Report-only CSP does not enforce sandbox opacity.
+        assert!(!parse_csp_sandbox_storage_opaque(&headers_with(&[(
+            "Content-Security-Policy-Report-Only",
+            "sandbox",
+        )])));
+
+        // Valid sandbox with allow-same-origin permits tuple-origin storage.
+        assert!(!parse_csp_sandbox_storage_opaque(&headers_with(&[(
+            "Content-Security-Policy",
+            "sandbox allow-same-origin",
+        )])));
+        assert!(!parse_csp_sandbox_storage_opaque(&headers_with(&[(
+            "Content-Security-Policy",
+            "default-src 'self'; SANDBOX ALLOW-SCRIPTS ALLOW-SAME-ORIGIN",
+        )])));
+
+        // Missing allow-same-origin forces opaque storage.
+        assert!(parse_csp_sandbox_storage_opaque(&headers_with(&[(
+            "Content-Security-Policy",
+            "sandbox",
+        )])));
+        assert!(parse_csp_sandbox_storage_opaque(&headers_with(&[(
+            "Content-Security-Policy",
+            "sandbox allow-scripts allow-forms",
+        )])));
+
+        // Duplicate sandbox directives or duplicate tokens fail closed.
+        assert!(parse_csp_sandbox_storage_opaque(&headers_with(&[(
+            "Content-Security-Policy",
+            "sandbox allow-same-origin; sandbox allow-same-origin",
+        )])));
+        assert!(parse_csp_sandbox_storage_opaque(&headers_with(&[(
+            "Content-Security-Policy",
+            "sandbox allow-same-origin allow-same-origin",
+        )])));
+
+        // Malformed sandbox directives or tokens fail closed.
+        assert!(parse_csp_sandbox_storage_opaque(&headers_with(&[(
+            "Content-Security-Policy",
+            "sandbox 'allow-same-origin'",
+        )])));
+        assert!(parse_csp_sandbox_storage_opaque(&headers_with(&[(
+            "Content-Security-Policy",
+            "sandbox allow-same-origin bad!tok",
+        )])));
+        assert!(parse_csp_sandbox_storage_opaque(&headers_with(&[(
+            "Content-Security-Policy",
+            "sandbox=allow-same-origin",
+        )])));
+        assert!(parse_csp_sandbox_storage_opaque(&headers_with(&[(
+            "Content-Security-Policy",
+            "sandbox allow-same-origin\x00",
+        )])));
+
+        // Multiple comma-separated policies or multiple header lines intersect (strictest wins).
+        assert!(parse_csp_sandbox_storage_opaque(&headers_with(&[(
+            "Content-Security-Policy",
+            "sandbox allow-same-origin, sandbox",
+        )])));
+        assert!(parse_csp_sandbox_storage_opaque(&headers_with(&[
+            ("Content-Security-Policy", "sandbox allow-same-origin"),
+            ("Content-Security-Policy", "sandbox allow-scripts"),
+        ])));
     }
 }

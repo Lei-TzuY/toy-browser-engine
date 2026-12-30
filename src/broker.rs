@@ -16,9 +16,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::broker_fetch::{RendererFetchHost, RendererFetchOutcome};
+use crate::broker_storage::{BrokerStorageStore, RendererStorageHost, StorageQuotaConfig};
 use crate::cookie_network::CookieJarRef;
 use crate::cookie_same_site::SameSiteRequestContext;
 use crate::cross_origin_resource_policy::{CorpOriginRelation, CrossOriginEmbedderPolicy};
@@ -111,8 +112,13 @@ pub struct TabSecurityContext {
     pub integrity_policy: IntegrityPolicyContainer,
     pub now_ms: u64,
     /// Broker document generation this context was built for. Renderer
-    /// `fetch()` requests run only while it still names the committed document.
+    /// `fetch()` and storage requests run only while it still names the
+    /// committed document.
     pub document_generation: u64,
+    /// When `true`, the Broker treats this document as having an opaque storage
+    /// origin (e.g. sandboxed iframe/document) and rejects storage with
+    /// `SecurityError`.
+    pub storage_opaque: bool,
 }
 
 impl TabSecurityContext {
@@ -144,12 +150,19 @@ impl TabSecurityContext {
             integrity_policy: IntegrityPolicyContainer::default(),
             now_ms,
             document_generation: 0,
+            storage_opaque: false,
         }
     }
 
     /// Record which committed Broker document this context describes.
     pub fn with_document_generation(mut self, document_generation: u64) -> Self {
         self.document_generation = document_generation;
+        self
+    }
+
+    /// Mark this document as having an opaque origin for Web Storage.
+    pub fn with_storage_opaque(mut self, opaque: bool) -> Self {
+        self.storage_opaque = opaque;
         self
     }
 
@@ -760,6 +773,8 @@ struct ManagedTabRenderer {
     document_epoch: u64,
     /// Broker-mediated `fetch()` state for this Worker.
     fetch: RendererFetchHost,
+    /// Broker-mediated Web Storage validator for this Worker.
+    storage: RendererStorageHost,
 }
 
 impl ManagedTabRenderer {
@@ -776,6 +791,7 @@ impl ManagedTabRenderer {
             confinement,
             document_epoch: 0,
             fetch: RendererFetchHost::new(),
+            storage: RendererStorageHost::new(),
         }
     }
 }
@@ -820,6 +836,7 @@ pub struct TabRendererPool {
     max_renderers: usize,
     base_timeout: Duration,
     renderers: HashMap<u64, ManagedTabRenderer>,
+    storage: BrokerStorageStore,
     nonce_seq: u64,
 }
 
@@ -830,6 +847,7 @@ impl TabRendererPool {
             max_renderers: max_renderers.max(1),
             base_timeout: Duration::from_secs(5),
             renderers: HashMap::new(),
+            storage: BrokerStorageStore::new(),
             nonce_seq: 1,
         }
     }
@@ -837,6 +855,27 @@ impl TabRendererPool {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.base_timeout = timeout;
         self
+    }
+
+    /// Update the per-turn IPC timeout for subsequent turns.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.base_timeout = timeout;
+    }
+
+    /// Override the Broker-enforced Web Storage quota configuration.
+    pub fn with_storage_quota(mut self, quota: StorageQuotaConfig) -> Self {
+        self.storage = BrokerStorageStore::with_quota(quota);
+        self
+    }
+
+    /// Inspect the Broker-owned Web Storage store.
+    pub fn storage(&self) -> &BrokerStorageStore {
+        &self.storage
+    }
+
+    /// Mutably access the Broker-owned Web Storage store.
+    pub fn storage_mut(&mut self) -> &mut BrokerStorageStore {
+        &mut self.storage
     }
 
     /// Locate `renderer_worker` / `renderer_worker.exe` beside the running binary
@@ -985,7 +1024,8 @@ impl TabRendererPool {
         let _ = checked_rgba_len(width, height).map_err(|e| e.to_string())?;
         self.ensure_ready(tab_id)?;
 
-        let timeout = self.base_timeout;
+        let turn_timeout = self.base_timeout;
+        let turn_deadline = Instant::now() + turn_timeout;
         let entry = self.renderers.get_mut(&tab_id).unwrap();
         let pid = entry.child.as_ref().map(ConfinedChild::pid).unwrap_or(0);
         // A new Renderer document: every outstanding fetch of the previous
@@ -994,22 +1034,37 @@ impl TabRendererPool {
         entry
             .fetch
             .begin_document(entry.document_epoch, ctx.document_generation);
+        entry
+            .storage
+            .begin_document(entry.document_epoch, ctx.document_generation);
+        entry.storage.begin_turn();
         let child = entry.child.as_mut().expect("ready entry must have child");
 
-        if let Err(err) = child.send(&BrokerToRenderer::RenderDocument {
-            tab_id,
-            url: ctx.committed_url.to_string(),
-            html: html.to_string(),
-            css: css.to_string(),
-            width,
-            height,
-            return_pixels,
-        }) {
+        let remaining = match remaining_turn_budget(turn_deadline, turn_timeout) {
+            Ok(d) => d,
+            Err(err) => return Err(Self::fail_entry(entry, err)),
+        };
+        if let Err(err) = child.send_with_timeout(
+            &BrokerToRenderer::RenderDocument {
+                tab_id,
+                url: ctx.committed_url.to_string(),
+                html: html.to_string(),
+                css: css.to_string(),
+                width,
+                height,
+                return_pixels,
+            },
+            remaining,
+        ) {
             return Err(Self::fail_entry(entry, err));
         }
 
         loop {
-            match child.recv_timeout(timeout) {
+            let remaining = match remaining_turn_budget(turn_deadline, turn_timeout) {
+                Ok(d) => d,
+                Err(err) => return Err(Self::fail_entry(entry, err)),
+            };
+            match child.recv_timeout(remaining) {
                 Ok(RendererToBroker::RenderResult {
                     tab_id: got_tab,
                     width: rw,
@@ -1044,7 +1099,11 @@ impl TabRendererPool {
                             reason: "no BrokerResourceMediator wired".into(),
                         },
                     };
-                    if let Err(err) = child.send(&reply) {
+                    let remaining = match remaining_turn_budget(turn_deadline, turn_timeout) {
+                        Ok(d) => d,
+                        Err(err) => return Err(Self::fail_entry(entry, err)),
+                    };
+                    if let Err(err) = child.send_with_timeout(&reply, remaining) {
                         return Err(Self::fail_entry(entry, err));
                     }
                 }
@@ -1076,6 +1135,27 @@ impl TabRendererPool {
                         tab_id,
                         ctx,
                         message,
+                    ) {
+                        return Err(Self::fail_entry(entry, err));
+                    }
+                }
+                Ok(RendererToBroker::StorageRequest(request)) => {
+                    let response = match entry.storage.validate_and_handle(
+                        tab_id,
+                        ctx,
+                        &mut self.storage,
+                        &request,
+                    ) {
+                        Ok(response) => response,
+                        Err(err) => return Err(Self::fail_entry(entry, err)),
+                    };
+                    let remaining = match remaining_turn_budget(turn_deadline, turn_timeout) {
+                        Ok(d) => d,
+                        Err(err) => return Err(Self::fail_entry(entry, err)),
+                    };
+                    if let Err(err) = child.send_with_timeout(
+                        &BrokerToRenderer::StorageResponse(Box::new(response)),
+                        remaining,
                     ) {
                         return Err(Self::fail_entry(entry, err));
                     }
@@ -1254,24 +1334,37 @@ impl TabRendererPool {
         } else {
             None
         };
-        let timeout = self.base_timeout;
+        let turn_timeout = self.base_timeout;
+        let turn_deadline = Instant::now() + turn_timeout;
         let entry = self.renderers.get_mut(&tab_id).unwrap();
+        entry.storage.begin_turn();
         let pid = entry.child.as_ref().map(ConfinedChild::pid).unwrap_or(0);
         let child = entry.child.as_mut().expect("ready entry must have child");
 
-        if let Err(err) = child.send(&BrokerToRenderer::DispatchInput {
-            tab_id,
-            event,
-            width,
-            height,
-            return_pixels,
-            gesture_token: dispatch_gesture_token,
-        }) {
+        let remaining = match remaining_turn_budget(turn_deadline, turn_timeout) {
+            Ok(d) => d,
+            Err(err) => return Err(Self::fail_entry(entry, err)),
+        };
+        if let Err(err) = child.send_with_timeout(
+            &BrokerToRenderer::DispatchInput {
+                tab_id,
+                event,
+                width,
+                height,
+                return_pixels,
+                gesture_token: dispatch_gesture_token,
+            },
+            remaining,
+        ) {
             return Err(Self::fail_entry(entry, err));
         }
 
         loop {
-            match child.recv_timeout(timeout) {
+            let remaining = match remaining_turn_budget(turn_deadline, turn_timeout) {
+                Ok(d) => d,
+                Err(err) => return Err(Self::fail_entry(entry, err)),
+            };
+            match child.recv_timeout(remaining) {
                 Ok(RendererToBroker::RenderResult {
                     tab_id: got_tab,
                     width: rw,
@@ -1400,7 +1493,11 @@ impl TabRendererPool {
                         accepted,
                         text: response_text,
                     };
-                    if let Err(err) = child.send(&response) {
+                    let remaining = match remaining_turn_budget(turn_deadline, turn_timeout) {
+                        Ok(d) => d,
+                        Err(err) => return Err(Self::fail_entry(entry, err)),
+                    };
+                    if let Err(err) = child.send_with_timeout(&response, remaining) {
                         return Err(Self::fail_entry(entry, err));
                     }
                 }
@@ -1412,7 +1509,11 @@ impl TabRendererPool {
                             reason: "no BrokerResourceMediator wired".into(),
                         },
                     };
-                    if let Err(err) = child.send(&reply) {
+                    let remaining = match remaining_turn_budget(turn_deadline, turn_timeout) {
+                        Ok(d) => d,
+                        Err(err) => return Err(Self::fail_entry(entry, err)),
+                    };
+                    if let Err(err) = child.send_with_timeout(&reply, remaining) {
                         return Err(Self::fail_entry(entry, err));
                     }
                 }
@@ -1426,6 +1527,27 @@ impl TabRendererPool {
                         tab_id,
                         ctx,
                         message,
+                    ) {
+                        return Err(Self::fail_entry(entry, err));
+                    }
+                }
+                Ok(RendererToBroker::StorageRequest(request)) => {
+                    let response = match entry.storage.validate_and_handle(
+                        tab_id,
+                        ctx,
+                        &mut self.storage,
+                        &request,
+                    ) {
+                        Ok(response) => response,
+                        Err(err) => return Err(Self::fail_entry(entry, err)),
+                    };
+                    let remaining = match remaining_turn_budget(turn_deadline, turn_timeout) {
+                        Ok(d) => d,
+                        Err(err) => return Err(Self::fail_entry(entry, err)),
+                    };
+                    if let Err(err) = child.send_with_timeout(
+                        &BrokerToRenderer::StorageResponse(Box::new(response)),
+                        remaining,
                     ) {
                         return Err(Self::fail_entry(entry, err));
                     }
@@ -1487,7 +1609,8 @@ impl TabRendererPool {
         return_pixels: bool,
     ) -> Result<Option<TabRenderOutcome>, String> {
         let _ = checked_rgba_len(width, height).map_err(|e| e.to_string())?;
-        let timeout = self.base_timeout;
+        let turn_timeout = self.base_timeout;
+        let turn_deadline = Instant::now() + turn_timeout;
         let Some(entry) = self.renderers.get_mut(&tab_id) else {
             return Ok(None);
         };
@@ -1535,11 +1658,20 @@ impl TabRendererPool {
         let Some(child) = entry.child.as_mut() else {
             return Ok(None);
         };
-        if let Err(err) = child.send(&message) {
+        entry.storage.begin_turn();
+        let remaining = match remaining_turn_budget(turn_deadline, turn_timeout) {
+            Ok(d) => d,
+            Err(err) => return Err(Self::fail_entry(entry, err)),
+        };
+        if let Err(err) = child.send_with_timeout(&message, remaining) {
             return Err(Self::fail_entry(entry, err));
         }
         loop {
-            match child.recv_timeout(timeout) {
+            let remaining = match remaining_turn_budget(turn_deadline, turn_timeout) {
+                Ok(d) => d,
+                Err(err) => return Err(Self::fail_entry(entry, err)),
+            };
+            match child.recv_timeout(remaining) {
                 Ok(RendererToBroker::RenderResult {
                     tab_id: got_tab,
                     width: rw,
@@ -1574,7 +1706,11 @@ impl TabRendererPool {
                             reason: "no BrokerResourceMediator wired".into(),
                         },
                     };
-                    if let Err(err) = child.send(&reply) {
+                    let remaining = match remaining_turn_budget(turn_deadline, turn_timeout) {
+                        Ok(d) => d,
+                        Err(err) => return Err(Self::fail_entry(entry, err)),
+                    };
+                    if let Err(err) = child.send_with_timeout(&reply, remaining) {
                         return Err(Self::fail_entry(entry, err));
                     }
                 }
@@ -1588,6 +1724,27 @@ impl TabRendererPool {
                         tab_id,
                         ctx,
                         message,
+                    ) {
+                        return Err(Self::fail_entry(entry, err));
+                    }
+                }
+                Ok(RendererToBroker::StorageRequest(request)) => {
+                    let response = match entry.storage.validate_and_handle(
+                        tab_id,
+                        ctx,
+                        &mut self.storage,
+                        &request,
+                    ) {
+                        Ok(response) => response,
+                        Err(err) => return Err(Self::fail_entry(entry, err)),
+                    };
+                    let remaining = match remaining_turn_budget(turn_deadline, turn_timeout) {
+                        Ok(d) => d,
+                        Err(err) => return Err(Self::fail_entry(entry, err)),
+                    };
+                    if let Err(err) = child.send_with_timeout(
+                        &BrokerToRenderer::StorageResponse(Box::new(response)),
+                        remaining,
                     ) {
                         return Err(Self::fail_entry(entry, err));
                     }
@@ -1643,12 +1800,15 @@ impl TabRendererPool {
         self.ensure_ready(tab_id)
     }
 
-    /// Cleanly shut down and remove one tab's confined Renderer.
+    /// Cleanly shut down and remove one tab's confined Renderer and clear its
+    /// `sessionStorage` partitions.
     pub fn close_tab(&mut self, tab_id: u64) {
+        self.storage.clear_tab_session_storage(tab_id);
         if let Some(mut entry) = self.renderers.remove(&tab_id) {
             entry.state = RendererLifecycleState::Closed;
             if let Some(mut child) = entry.child.take() {
-                let _ = child.send(&BrokerToRenderer::Shutdown);
+                let _ = child
+                    .send_with_timeout(&BrokerToRenderer::Shutdown, Duration::from_millis(250));
                 let _ = child.recv_timeout(Duration::from_millis(250));
                 child.terminate_now();
             }
@@ -1686,6 +1846,14 @@ impl TabRendererPool {
         }
         format!("tab {} renderer faulted: {msg}", entry.tab_id)
     }
+}
+
+fn remaining_turn_budget(deadline: Instant, total: Duration) -> Result<Duration, IpcError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(IpcError::TimedOut(total));
+    }
+    Ok(deadline.saturating_duration_since(now))
 }
 
 impl Drop for TabRendererPool {

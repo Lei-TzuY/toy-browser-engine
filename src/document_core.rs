@@ -297,7 +297,7 @@ impl Document {
         site: Option<&Url>,
         quiet_console: bool,
     ) -> Document {
-        Self::from_html_in_site_inner(html, url, loader, storage, site, quiet_console, false)
+        Self::from_html_in_site_inner(html, url, loader, storage, site, quiet_console, false, None)
     }
 
     /// Build a Document for the confined Renderer worker: console output is
@@ -309,9 +309,32 @@ impl Document {
         loader: &dyn ResourceLoader,
         site: Option<&Url>,
     ) -> Document {
-        Self::from_html_in_site_inner(html, url, loader, None, site, true, true)
+        Self::from_html_in_site_inner(html, url, loader, None, site, true, true, None)
     }
 
+    /// Build a Document for the confined Renderer worker with both the Broker
+    /// `fetch()` bridge and a Broker-mediated Web Storage bridge installed
+    /// before the first script runs.
+    pub fn from_html_for_confined_renderer_with_storage(
+        html: &str,
+        url: &Url,
+        loader: &dyn ResourceLoader,
+        site: Option<&Url>,
+        storage_bridge: Rc<dyn crate::script::storage_bridge::StorageBridge>,
+    ) -> Document {
+        Self::from_html_in_site_inner(
+            html,
+            url,
+            loader,
+            None,
+            site,
+            true,
+            true,
+            Some(storage_bridge),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn from_html_in_site_inner(
         html: &str,
         url: &Url,
@@ -320,6 +343,7 @@ impl Document {
         site: Option<&Url>,
         quiet_console: bool,
         broker_fetch: bool,
+        storage_bridge: Option<Rc<dyn crate::script::storage_bridge::StorageBridge>>,
     ) -> Document {
         let mut dom = crate::html::parse_html(html);
         let base_url = base_url_of(&dom, url);
@@ -345,6 +369,7 @@ impl Document {
             storage,
             quiet_console,
             broker_fetch,
+            storage_bridge,
         );
 
         let mut document = Document {
@@ -716,6 +741,14 @@ impl Document {
     /// Point this page's `localStorage` at a persistent origin-scoped storage pool.
     pub fn set_local_storage(&mut self, storage: crate::script::interp::StorageRef) {
         self.runtime.local_storage = storage;
+    }
+
+    /// Install a Broker-mediated Web Storage bridge on this document runtime.
+    pub fn set_storage_bridge(
+        &mut self,
+        bridge: Rc<dyn crate::script::storage_bridge::StorageBridge>,
+    ) {
+        self.runtime.storage_bridge = Some(bridge);
     }
 
     /// Hand the requests scripts asked for to the network.
@@ -1624,6 +1657,7 @@ fn style_sources(dom: &Node) -> Vec<StyleSource> {
 ///
 /// The runtime is the document at `document_url`; `base_url` only resolves
 /// references.
+#[allow(clippy::too_many_arguments)]
 fn run_scripts(
     dom: &mut Node,
     base_url: &Url,
@@ -1634,6 +1668,7 @@ fn run_scripts(
     storage: Option<crate::script::interp::StorageRef>,
     quiet_console: bool,
     broker_fetch: bool,
+    storage_bridge: Option<Rc<dyn crate::script::storage_bridge::StorageBridge>>,
 ) -> JsRuntime {
     // Sources are collected before execution: a script may restructure the DOM
     // underneath us, and the document-order list is fixed at parse time.
@@ -1643,6 +1678,7 @@ fn run_scripts(
     if broker_fetch {
         runtime.fetch_bridge = Some(crate::script::fetch_bridge::RendererFetchBridge::new());
     }
+    runtime.storage_bridge = storage_bridge;
     runtime.referrer_source = Some(document_url.clone());
     runtime.referrer_policy = referrer_policy;
     if let Some(s) = storage {

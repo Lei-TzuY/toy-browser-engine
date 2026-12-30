@@ -12,13 +12,55 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::Duration;
 
+use browser_engine::broker_storage::MAX_STORAGE_REQUESTS_PER_TURN;
 use browser_engine::forms::SubmissionMethod;
 use browser_engine::ipc::{
     decode_broker_message, encode_hex, read_raw_frame, send_renderer_message, write_raw_frame,
     BrokerToRenderer, ClipboardOperation, IpcError, IpcFetchCredentials, IpcFetchMode,
-    IpcFetchRedirect, IpcFetchRequest, RendererInputEvent, RendererToBroker, MSG_PING,
-    MSG_PRIVILEGED_MIN,
+    IpcFetchRedirect, IpcFetchRequest, IpcStorageArea, IpcStorageOp, IpcStorageRequest,
+    RendererInputEvent, RendererToBroker, MAX_IPC_STORAGE_KEY_BYTES, MAX_IPC_STORAGE_VALUE_BYTES,
+    MSG_PING, MSG_PRIVILEGED_MIN, MSG_STORAGE_REQUEST,
 };
+
+fn probe_storage_request(
+    tab_id: u64,
+    document_epoch: u64,
+    request_id: u64,
+    op: IpcStorageOp,
+) -> RendererToBroker {
+    RendererToBroker::StorageRequest(Box::new(IpcStorageRequest {
+        tab_id,
+        document_epoch,
+        request_id,
+        area: IpcStorageArea::Local,
+        op,
+    }))
+}
+
+fn write_raw_storage_set(
+    writer: &mut impl Write,
+    tab_id: u64,
+    document_epoch: u64,
+    request_id: u64,
+    key: &str,
+    value_len_override: Option<u32>,
+    key_len_override: Option<u32>,
+) {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&tab_id.to_le_bytes());
+    payload.extend_from_slice(&document_epoch.to_le_bytes());
+    payload.extend_from_slice(&request_id.to_le_bytes());
+    payload.push(0); // Local
+    payload.push(2); // SetItem
+    let klen = key_len_override.unwrap_or(key.len() as u32);
+    payload.extend_from_slice(&klen.to_le_bytes());
+    if key_len_override.is_none() {
+        payload.extend_from_slice(key.as_bytes());
+        let vlen = value_len_override.unwrap_or(0);
+        payload.extend_from_slice(&vlen.to_le_bytes());
+    }
+    let _ = write_raw_frame(writer, MSG_STORAGE_REQUEST, &payload);
+}
 
 /// A syntactically valid Renderer fetch request for the hostile fetch probes.
 fn probe_fetch_request(tab_id: u64, document_epoch: u64, fetch_id: u64) -> RendererToBroker {
@@ -42,6 +84,7 @@ use browser_engine::sandbox::{apply_worker_lockdown_at_startup, ConfinementRepor
 
 fn main() {
     let unconfined_flag = std::env::args().any(|a| a == "--unconfined");
+    let storage_on_ping = std::env::args().any(|a| a == "--probe-storage-on-ping");
 
     #[cfg(target_os = "linux")]
     let enable_lockdown = {
@@ -104,6 +147,13 @@ fn main() {
 
         match msg {
             BrokerToRenderer::Ping { nonce } => {
+                if storage_on_ping {
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &probe_storage_request(1, 0, 1, IpcStorageOp::Length),
+                    );
+                    continue;
+                }
                 let _ = send_renderer_message(
                     &mut writer,
                     &RendererToBroker::Pong {
@@ -117,6 +167,194 @@ fn main() {
                 tab_id, url, html, ..
             } => {
                 fetch_document_epoch += 1;
+                let storage_handled = match html.as_str() {
+                    "PROBE_STORAGE_WRONG_TAB" => {
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &probe_storage_request(
+                                tab_id + 1,
+                                fetch_document_epoch,
+                                1,
+                                IpcStorageOp::SetItem {
+                                    key: "spoof".into(),
+                                    value: "bad".into(),
+                                },
+                            ),
+                        );
+                        true
+                    }
+                    "PROBE_STORAGE_WRONG_EPOCH" => {
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &probe_storage_request(
+                                tab_id,
+                                fetch_document_epoch + 5,
+                                1,
+                                IpcStorageOp::SetItem {
+                                    key: "spoof".into(),
+                                    value: "bad".into(),
+                                },
+                            ),
+                        );
+                        true
+                    }
+                    "PROBE_STORAGE_STALE_EPOCH" => {
+                        if fetch_document_epoch >= 2 {
+                            let _ = send_renderer_message(
+                                &mut writer,
+                                &probe_storage_request(
+                                    tab_id,
+                                    fetch_document_epoch - 1,
+                                    1,
+                                    IpcStorageOp::SetItem {
+                                        key: "stale".into(),
+                                        value: "bad".into(),
+                                    },
+                                ),
+                            );
+                        }
+                        true
+                    }
+                    "PROBE_STORAGE_DUPLICATE_ID" => {
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &probe_storage_request(
+                                tab_id,
+                                fetch_document_epoch,
+                                1,
+                                IpcStorageOp::Length,
+                            ),
+                        );
+                        let _ = read_raw_frame(&mut reader);
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &probe_storage_request(
+                                tab_id,
+                                fetch_document_epoch,
+                                1,
+                                IpcStorageOp::SetItem {
+                                    key: "dup".into(),
+                                    value: "bad".into(),
+                                },
+                            ),
+                        );
+                        true
+                    }
+                    "PROBE_STORAGE_ZERO_ID" => {
+                        write_raw_storage_set(
+                            &mut writer,
+                            tab_id,
+                            fetch_document_epoch,
+                            0,
+                            "zero",
+                            None,
+                            None,
+                        );
+                        true
+                    }
+                    "PROBE_STORAGE_OVERSIZED_KEY" => {
+                        write_raw_storage_set(
+                            &mut writer,
+                            tab_id,
+                            fetch_document_epoch,
+                            1,
+                            "k",
+                            None,
+                            Some(MAX_IPC_STORAGE_KEY_BYTES as u32 + 1),
+                        );
+                        true
+                    }
+                    "PROBE_STORAGE_OVERSIZED_VALUE" => {
+                        write_raw_storage_set(
+                            &mut writer,
+                            tab_id,
+                            fetch_document_epoch,
+                            1,
+                            "k",
+                            Some(MAX_IPC_STORAGE_VALUE_BYTES as u32 + 1),
+                            None,
+                        );
+                        true
+                    }
+                    "PROBE_STORAGE_FLOOD" => {
+                        for id in 1..=(MAX_STORAGE_REQUESTS_PER_TURN as u64 + 1) {
+                            let _ = send_renderer_message(
+                                &mut writer,
+                                &probe_storage_request(
+                                    tab_id,
+                                    fetch_document_epoch,
+                                    id,
+                                    IpcStorageOp::Length,
+                                ),
+                            );
+                            if read_raw_frame(&mut reader).is_err() {
+                                break;
+                            }
+                        }
+                        true
+                    }
+                    "PROBE_STORAGE_BACKPRESSURE" => {
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &probe_storage_request(
+                                tab_id,
+                                fetch_document_epoch,
+                                1,
+                                IpcStorageOp::SetItem {
+                                    key: "big".into(),
+                                    value: "A".repeat(MAX_IPC_STORAGE_VALUE_BYTES),
+                                },
+                            ),
+                        );
+                        let _ = read_raw_frame(&mut reader);
+                        let _ = send_renderer_message(
+                            &mut writer,
+                            &probe_storage_request(
+                                tab_id,
+                                fetch_document_epoch,
+                                2,
+                                IpcStorageOp::GetItem { key: "big".into() },
+                            ),
+                        );
+                        // Stop reading stdin so the Broker's 1 MiB reply fills the OS pipe.
+                        std::thread::sleep(Duration::from_secs(30));
+                        true
+                    }
+                    "PROBE_STORAGE_DRIP_FEED" => {
+                        for id in 1..=200u64 {
+                            std::thread::sleep(Duration::from_millis(120));
+                            let _ = send_renderer_message(
+                                &mut writer,
+                                &probe_storage_request(
+                                    tab_id,
+                                    fetch_document_epoch,
+                                    id,
+                                    IpcStorageOp::Length,
+                                ),
+                            );
+                            if read_raw_frame(&mut reader).is_err() {
+                                break;
+                            }
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+                if storage_handled {
+                    let _ = send_renderer_message(
+                        &mut writer,
+                        &RendererToBroker::RenderResult {
+                            tab_id,
+                            width: 64,
+                            height: 64,
+                            non_white_pixels: 1,
+                            next_wakeup_ms: None,
+                            sha256_hex: encode_hex(&[0x42u8; 32]),
+                            rgba_pixels: vec![0x11u8; 64 * 64 * 4],
+                        },
+                    );
+                    continue;
+                }
                 let fetch_probe: Option<Vec<RendererToBroker>> = match html.as_str() {
                     "PROBE_FETCH_VALID" => {
                         Some(vec![probe_fetch_request(tab_id, fetch_document_epoch, 1)])
@@ -734,7 +972,8 @@ fn main() {
             }
             BrokerToRenderer::ClipboardResponse { .. }
             | BrokerToRenderer::SubresourceResponse { .. }
-            | BrokerToRenderer::SubresourceDenied { .. } => {}
+            | BrokerToRenderer::SubresourceDenied { .. }
+            | BrokerToRenderer::StorageResponse(_) => {}
         }
     }
 }

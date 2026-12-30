@@ -12,15 +12,16 @@
 
 use std::ffi::c_void;
 use std::fs::{self, File};
-use std::io::{self, BufWriter};
+use std::io;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use crate::ipc::{write_raw_frame, IpcError, TimedFrameReader};
+use crate::ipc::{IpcError, TimedFrameReader, TimedFrameWriter};
 use crate::sandbox::{ConfinementConfig, ConfinementReport};
 
 type Handle = *mut c_void;
@@ -883,7 +884,7 @@ fn cleanup_spawn_handles(
 pub struct WindowsConfinedProcess {
     h_job: Handle,
     h_process: Handle,
-    stdin_writer: BufWriter<File>,
+    writer: TimedFrameWriter,
     reader: TimedFrameReader,
     ac_profile_name: Option<String>,
     ac_sid: *mut c_void,
@@ -1321,7 +1322,7 @@ impl WindowsConfinedProcess {
         let proc_handle = Self {
             h_job,
             h_process: pi.h_process,
-            stdin_writer: BufWriter::new(stdin_file),
+            writer: TimedFrameWriter::spawn(stdin_file),
             reader: TimedFrameReader::spawn(stdout_file),
             ac_profile_name,
             ac_sid,
@@ -1330,8 +1331,13 @@ impl WindowsConfinedProcess {
         Ok((proc_handle, pi.dw_process_id, report))
     }
 
-    pub fn write_frame(&mut self, msg_type: u16, payload: &[u8]) -> Result<(), IpcError> {
-        write_raw_frame(&mut self.stdin_writer, msg_type, payload)
+    pub fn write_frame_timeout(
+        &mut self,
+        msg_type: u16,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<(), IpcError> {
+        self.writer.write_frame_timeout(msg_type, payload, timeout)
     }
 
     pub fn reader(&self) -> &TimedFrameReader {
