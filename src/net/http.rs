@@ -149,10 +149,7 @@ pub fn send(request: &FetchRequest, config: &HttpConfig) -> Result<FetchResponse
 /// process. This is the transport primitive needed to move redirect
 /// orchestration above HSTS/cookie policy without changing today's public
 /// redirect-following API yet.
-pub fn send_once(
-    request: &FetchRequest,
-    config: &HttpConfig,
-) -> Result<FetchResponse, FetchError> {
+pub fn send_once(request: &FetchRequest, config: &HttpConfig) -> Result<FetchResponse, FetchError> {
     let raw = exchange(
         &request.url,
         request.method,
@@ -249,24 +246,28 @@ fn tls_config(config: &HttpConfig) -> Result<Arc<ClientConfig>, FetchError> {
     if config.extra_tls_roots.is_empty() {
         return Ok(DEFAULT
             .get_or_init(|| {
-                let roots = RootCertStore::from_iter(
-                    webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-                );
-                Arc::new(ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth())
+                let roots =
+                    RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                Arc::new(
+                    ClientConfig::builder()
+                        .with_root_certificates(roots)
+                        .with_no_client_auth(),
+                )
             })
             .clone());
     }
 
     let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     for der in &config.extra_tls_roots {
-        roots.add(CertificateDer::from(der.clone()))
+        roots
+            .add(CertificateDer::from(der.clone()))
             .map_err(|e| FetchError::Io(format!("invalid additional TLS CA root: {e}")))?;
     }
-    Ok(Arc::new(ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth()))
+    Ok(Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
 }
 
 /// True only when a response with explicit HTTP/1.1 framing has arrived
@@ -341,7 +342,11 @@ struct ChunkScanner {
 }
 impl ChunkScanner {
     fn new(start: usize) -> Self {
-        Self { cursor: start, line_start: start, state: ChunkState::Size }
+        Self {
+            cursor: start,
+            line_start: start,
+            state: ChunkState::Size,
+        }
     }
 
     fn advance(&mut self, raw: &[u8]) -> Result<bool, ()> {
@@ -370,8 +375,10 @@ impl ChunkScanner {
                     } else {
                         let header = std::str::from_utf8(line).map_err(|_| ())?;
                         let size = usize::from_str_radix(
-                            header.split(';').next().unwrap_or("").trim(), 16,
-                        ).map_err(|_| ())?;
+                            header.split(';').next().unwrap_or("").trim(),
+                            16,
+                        )
+                        .map_err(|_| ())?;
                         self.state = if size == 0 {
                             ChunkState::Trailers
                         } else {
@@ -458,7 +465,9 @@ fn read_http_message(
             }
             Ok(n) => {
                 if raw.len().saturating_add(n) > MAX_WIRE_BYTES {
-                    return Err(FetchError::Io(format!("{url}: response exceeds size limit")));
+                    return Err(FetchError::Io(format!(
+                        "{url}: response exceeds size limit"
+                    )));
                 }
                 raw.extend_from_slice(&buf[..n]);
                 if framing.is_none() {
@@ -478,10 +487,14 @@ fn read_http_message(
                     }
                 }
             }
-            Err(e) if matches!(
-                e.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ) => return Err(FetchError::Timeout(url.to_string())),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(FetchError::Timeout(url.to_string()))
+            }
             // UnexpectedEof from rustls is an unclean transport close. It must
             // never finish a body without explicit length/chunk framing.
             Err(e) => return Err(FetchError::Io(format!("{url}: {e}"))),
@@ -515,12 +528,19 @@ fn exchange(
     let mut tcp = None;
     for address in addresses {
         match TcpStream::connect_timeout(&address, config.timeout) {
-            Ok(stream) => { tcp = Some(stream); break; }
+            Ok(stream) => {
+                tcp = Some(stream);
+                break;
+            }
             Err(e) => last_error = Some(e),
         }
     }
-    let tcp = tcp.ok_or_else(|| FetchError::Io(format!("{url}: {}", last_error
-        .map_or_else(|| "no address resolved".to_string(), |e| e.to_string()))))?;
+    let tcp = tcp.ok_or_else(|| {
+        FetchError::Io(format!(
+            "{url}: {}",
+            last_error.map_or_else(|| "no address resolved".to_string(), |e| e.to_string())
+        ))
+    })?;
     tcp.set_read_timeout(Some(config.timeout)).ok();
     tcp.set_write_timeout(Some(config.timeout)).ok();
 
@@ -536,13 +556,16 @@ fn exchange(
     };
 
     let head = request_head(url, method, headers, body, config);
-    stream.write_all(head.as_bytes())
+    stream
+        .write_all(head.as_bytes())
         .map_err(|e| FetchError::Io(format!("{url}: {e}")))?;
     if let Some(body) = body {
-        stream.write_all(body)
+        stream
+            .write_all(body)
             .map_err(|e| FetchError::Io(format!("{url}: {e}")))?;
     }
-    stream.flush()
+    stream
+        .flush()
         .map_err(|e| FetchError::Io(format!("{url}: {e}")))?;
 
     let raw = read_http_message(&mut *stream, url, method, is_tls)?;
@@ -652,9 +675,15 @@ fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
         if size == 0 {
             break;
         }
-        let Some(start) = line_end.checked_add(2) else { break };
-        let Some(end) = start.checked_add(size) else { break };
-        let Some(after_chunk) = end.checked_add(2) else { break };
+        let Some(start) = line_end.checked_add(2) else {
+            break;
+        };
+        let Some(end) = start.checked_add(size) else {
+            break;
+        };
+        let Some(after_chunk) = end.checked_add(2) else {
+            break;
+        };
         if after_chunk > input.len() || input.get(end..after_chunk) != Some(b"\r\n") {
             break;
         }
@@ -684,13 +713,8 @@ mod tests {
         let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
         wire.extend_from_slice(&body);
         let url = Url::parse("http://localhost/stream").unwrap();
-        let raw = read_http_message(
-            &mut std::io::Cursor::new(wire),
-            &url,
-            Method::Get,
-            false,
-        )
-        .expect("many tiny chunks must be linear and valid");
+        let raw = read_http_message(&mut std::io::Cursor::new(wire), &url, Method::Get, false)
+            .expect("many tiny chunks must be linear and valid");
         let response = parse_response(&raw).expect("decode complete chunked body");
         assert_eq!(response.body.len(), 131_072);
         assert!(response.body.iter().all(|byte| *byte == b'x'));
@@ -710,16 +734,14 @@ mod tests {
             &url,
             Method::Get,
             false,
-        ).expect("legacy plaintext EOF is tolerated");
+        )
+        .expect("legacy plaintext EOF is tolerated");
         assert!(parse_response(&plain).unwrap().body.is_empty());
 
         // Under TLS, an incomplete explicitly framed body must not be trusted.
-        assert!(read_http_message(
-            &mut std::io::Cursor::new(wire),
-            &url,
-            Method::Get,
-            true,
-        ).is_err());
+        assert!(
+            read_http_message(&mut std::io::Cursor::new(wire), &url, Method::Get, true,).is_err()
+        );
     }
 
     #[test]
