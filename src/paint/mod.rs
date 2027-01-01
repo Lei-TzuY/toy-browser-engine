@@ -83,6 +83,7 @@ impl DisplayCommand {
             DisplayCommand::Text(frag) => {
                 frag.rect.x += dx;
                 frag.rect.y += dy;
+                frag.baseline += dy;
             }
             DisplayCommand::PushClip(rect) => {
                 rect.x += dx;
