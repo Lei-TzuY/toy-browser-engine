@@ -13,7 +13,10 @@
 
 use std::rc::Rc;
 
-use crate::css::parser::{BlendMode, ClipPath, Color, ColorStop, ConicGradient, FilterFunction, LinearGradient, RadialGradient, Unit, Value};
+use crate::css::parser::{
+    BlendMode, ClipPath, Color, ColorStop, ConicGradient, FilterFunction, LinearGradient,
+    RadialGradient, Unit, Value,
+};
 use crate::dom::NodeType;
 use crate::image::RasterImage;
 use crate::layout::{BoxType, LayoutBox, ObjectFit, Rect, TextFragment};
@@ -182,10 +185,15 @@ fn render_stacking_context_with_opacity(list: &mut DisplayList, root: &LayoutBox
 
     let clip_path = styled_node(root).and_then(|s| s.clip_path());
     if let Some(ref cp) = clip_path {
-        list.push(DisplayCommand::PushClipPath(cp.clone(), root.dimensions.border_box()));
+        list.push(DisplayCommand::PushClipPath(
+            cp.clone(),
+            root.dimensions.border_box(),
+        ));
     }
 
-    let blend_mode = styled_node(root).map(|s| s.mix_blend_mode()).unwrap_or(BlendMode::Normal);
+    let blend_mode = styled_node(root)
+        .map(|s| s.mix_blend_mode())
+        .unwrap_or(BlendMode::Normal);
     let has_blend = blend_mode != BlendMode::Normal;
     if has_blend {
         list.push(DisplayCommand::PushBlendMode(blend_mode));
@@ -284,10 +292,15 @@ fn render_in_flow_subtree_with_opacity(list: &mut DisplayList, lb: &LayoutBox, o
 
     let clip_path = styled_node(lb).and_then(|s| s.clip_path());
     if let Some(ref cp) = clip_path {
-        list.push(DisplayCommand::PushClipPath(cp.clone(), lb.dimensions.border_box()));
+        list.push(DisplayCommand::PushClipPath(
+            cp.clone(),
+            lb.dimensions.border_box(),
+        ));
     }
 
-    let blend_mode = styled_node(lb).map(|s| s.mix_blend_mode()).unwrap_or(BlendMode::Normal);
+    let blend_mode = styled_node(lb)
+        .map(|s| s.mix_blend_mode())
+        .unwrap_or(BlendMode::Normal);
     let has_blend = blend_mode != BlendMode::Normal;
     if has_blend {
         list.push(DisplayCommand::PushBlendMode(blend_mode));
@@ -392,10 +405,15 @@ fn render_subtree_without_contexts_with_opacity(
 
     let clip_path = styled_node(lb).and_then(|s| s.clip_path());
     if let Some(ref cp) = clip_path {
-        list.push(DisplayCommand::PushClipPath(cp.clone(), lb.dimensions.border_box()));
+        list.push(DisplayCommand::PushClipPath(
+            cp.clone(),
+            lb.dimensions.border_box(),
+        ));
     }
 
-    let blend_mode = styled_node(lb).map(|s| s.mix_blend_mode()).unwrap_or(BlendMode::Normal);
+    let blend_mode = styled_node(lb)
+        .map(|s| s.mix_blend_mode())
+        .unwrap_or(BlendMode::Normal);
     let has_blend = blend_mode != BlendMode::Normal;
     if has_blend {
         list.push(DisplayCommand::PushBlendMode(blend_mode));
@@ -648,11 +666,16 @@ fn render_form_control(list: &mut DisplayList, lb: &LayoutBox, opacity: f32) {
                 for (index, raw_line) in value.split('\n').enumerate() {
                     let line_len = raw_line.chars().count();
                     let line_char_end = line_char_start + line_len;
-                    let start_col = sel_start.max(line_char_start).min(line_char_end) - line_char_start;
+                    let start_col =
+                        sel_start.max(line_char_start).min(line_char_end) - line_char_start;
                     let end_col = sel_end.max(line_char_start).min(line_char_end) - line_char_start;
                     if start_col < end_col {
                         let before: String = raw_line.chars().take(start_col).collect();
-                        let mid: String = raw_line.chars().skip(start_col).take(end_col - start_col).collect();
+                        let mid: String = raw_line
+                            .chars()
+                            .skip(start_col)
+                            .take(end_col - start_col)
+                            .collect();
                         let x0 = content.x + measure_text(&before, font_size);
                         let w = measure_text(&mid, font_size).max(2.0);
                         let top = content.y + index as f32 * metrics.new_line_size;
@@ -699,7 +722,9 @@ fn render_form_control(list: &mut DisplayList, lb: &LayoutBox, opacity: f32) {
 
     for (index, line) in lines.iter().enumerate() {
         let top = content.y + index as f32 * metrics.new_line_size;
-        if let Some((preedit_text, _)) = preedit.filter(|_| index == caret_line && !showing_placeholder) {
+        if let Some((preedit_text, _)) =
+            preedit.filter(|_| index == caret_line && !showing_placeholder)
+        {
             let prefix: String = line.chars().take(caret_col).collect();
             let suffix: String = line.chars().skip(caret_col).collect();
             let prefix_w = measure_text(&prefix, font_size);
@@ -820,12 +845,35 @@ fn render_select(list: &mut DisplayList, lb: &LayoutBox, node: &crate::dom::Node
     let focused = lb.is_focused();
     let disabled = element.is_disabled();
     render_framed_box(
-        list, rect, get_border_radius(lb).max(3.0),
-        apply_opacity(if disabled { CONTROL_DISABLED } else { CONTROL_BACKGROUND }, opacity),
-        apply_opacity(if focused { CONTROL_FOCUS } else { CONTROL_BORDER }, opacity),
+        list,
+        rect,
+        get_border_radius(lb).max(3.0),
+        apply_opacity(
+            if disabled {
+                CONTROL_DISABLED
+            } else {
+                CONTROL_BACKGROUND
+            },
+            opacity,
+        ),
+        apply_opacity(
+            if focused {
+                CONTROL_FOCUS
+            } else {
+                CONTROL_BORDER
+            },
+            opacity,
+        ),
         if focused { 2.0 } else { 1.0 },
     );
-    let color = apply_opacity(if disabled { PLACEHOLDER_TEXT } else { CONTROL_TEXT }, opacity);
+    let color = apply_opacity(
+        if disabled {
+            PLACEHOLDER_TEXT
+        } else {
+            CONTROL_TEXT
+        },
+        opacity,
+    );
     let font_size = lb.font_size();
     let metrics = line_metrics(font_size);
     let text_rect = Rect {
@@ -840,7 +888,8 @@ fn render_select(list: &mut DisplayList, lb: &LayoutBox, node: &crate::dom::Node
         text: crate::select_state::display_label(node, &[]).unwrap_or_default(),
         rect: text_rect,
         baseline: text_rect.y + metrics.ascent,
-        color, font_size,
+        color,
+        font_size,
         underline: false,
         strikethrough: false,
         text_shadow: None,
@@ -849,12 +898,15 @@ fn render_select(list: &mut DisplayList, lb: &LayoutBox, node: &crate::dom::Node
     // A visible down arrow identifies the control. Keyboard defaults change
     // selection; opening a popup is outside this collapsed widget's scope.
     for row in 0..4 {
-        list.push(DisplayCommand::SolidColor(color, Rect {
-            x: rect.x + rect.width - 16.0 + row as f32,
-            y: rect.y + rect.height / 2.0 - 2.0 + row as f32,
-            width: 8.0 - row as f32 * 2.0,
-            height: 1.0,
-        }));
+        list.push(DisplayCommand::SolidColor(
+            color,
+            Rect {
+                x: rect.x + rect.width - 16.0 + row as f32,
+                y: rect.y + rect.height / 2.0 - 2.0 + row as f32,
+                width: 8.0 - row as f32 * 2.0,
+                height: 1.0,
+            },
+        ));
     }
     list.push(DisplayCommand::PopClip);
 }
@@ -1114,7 +1166,10 @@ fn get_border_radius(lb: &LayoutBox) -> f32 {
 fn render_background_with_opacity(list: &mut DisplayList, lb: &LayoutBox, opacity: f32) {
     // Backdrop filter (filters pixels behind this element's border-box)
     if let Some(Value::Filter(filters)) = styled_node(lb).and_then(|s| s.value("backdrop-filter")) {
-        list.push(DisplayCommand::BackdropFilter(filters.clone(), lb.dimensions.border_box()));
+        list.push(DisplayCommand::BackdropFilter(
+            filters.clone(),
+            lb.dimensions.border_box(),
+        ));
     }
 
     // Box shadow rendered first underneath background
@@ -1533,7 +1588,9 @@ impl Canvas {
 
         let cx = rect.x + rect.width / 2.0;
         let cy = rect.y + rect.height / 2.0;
-        let max_r = ((rect.width / 2.0).powi(2) + (rect.height / 2.0).powi(2)).sqrt().max(1.0);
+        let max_r = ((rect.width / 2.0).powi(2) + (rect.height / 2.0).powi(2))
+            .sqrt()
+            .max(1.0);
 
         let stops = resolve_gradient_stops(&grad.stops);
 
@@ -1622,9 +1679,12 @@ impl Canvas {
                             let g = self.pixels[idx + 1] as f32;
                             let b = self.pixels[idx + 2] as f32;
                             let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                            self.pixels[idx] = (r + (lum - r) * amt).round().clamp(0.0, 255.0) as u8;
-                            self.pixels[idx + 1] = (g + (lum - g) * amt).round().clamp(0.0, 255.0) as u8;
-                            self.pixels[idx + 2] = (b + (lum - b) * amt).round().clamp(0.0, 255.0) as u8;
+                            self.pixels[idx] =
+                                (r + (lum - r) * amt).round().clamp(0.0, 255.0) as u8;
+                            self.pixels[idx + 1] =
+                                (g + (lum - g) * amt).round().clamp(0.0, 255.0) as u8;
+                            self.pixels[idx + 2] =
+                                (b + (lum - b) * amt).round().clamp(0.0, 255.0) as u8;
                         }
                     }
                 }
@@ -1633,9 +1693,16 @@ impl Canvas {
                     for y in y0..y1 {
                         for x in x0..x1 {
                             let idx = (y as usize * self.width + x as usize) * 3;
-                            self.pixels[idx] = (self.pixels[idx] as f32 * amt).round().clamp(0.0, 255.0) as u8;
-                            self.pixels[idx + 1] = (self.pixels[idx + 1] as f32 * amt).round().clamp(0.0, 255.0) as u8;
-                            self.pixels[idx + 2] = (self.pixels[idx + 2] as f32 * amt).round().clamp(0.0, 255.0) as u8;
+                            self.pixels[idx] =
+                                (self.pixels[idx] as f32 * amt).round().clamp(0.0, 255.0) as u8;
+                            self.pixels[idx + 1] = (self.pixels[idx + 1] as f32 * amt)
+                                .round()
+                                .clamp(0.0, 255.0)
+                                as u8;
+                            self.pixels[idx + 2] = (self.pixels[idx + 2] as f32 * amt)
+                                .round()
+                                .clamp(0.0, 255.0)
+                                as u8;
                         }
                     }
                 }
@@ -1647,9 +1714,12 @@ impl Canvas {
                             let r = self.pixels[idx] as f32;
                             let g = self.pixels[idx + 1] as f32;
                             let b = self.pixels[idx + 2] as f32;
-                            self.pixels[idx] = ((r - 128.0) * amt + 128.0).round().clamp(0.0, 255.0) as u8;
-                            self.pixels[idx + 1] = ((g - 128.0) * amt + 128.0).round().clamp(0.0, 255.0) as u8;
-                            self.pixels[idx + 2] = ((b - 128.0) * amt + 128.0).round().clamp(0.0, 255.0) as u8;
+                            self.pixels[idx] =
+                                ((r - 128.0) * amt + 128.0).round().clamp(0.0, 255.0) as u8;
+                            self.pixels[idx + 1] =
+                                ((g - 128.0) * amt + 128.0).round().clamp(0.0, 255.0) as u8;
+                            self.pixels[idx + 2] =
+                                ((b - 128.0) * amt + 128.0).round().clamp(0.0, 255.0) as u8;
                         }
                     }
                 }
@@ -1661,9 +1731,12 @@ impl Canvas {
                             let r = self.pixels[idx] as f32;
                             let g = self.pixels[idx + 1] as f32;
                             let b = self.pixels[idx + 2] as f32;
-                            self.pixels[idx] = (r + (255.0 - 2.0 * r) * amt).round().clamp(0.0, 255.0) as u8;
-                            self.pixels[idx + 1] = (g + (255.0 - 2.0 * g) * amt).round().clamp(0.0, 255.0) as u8;
-                            self.pixels[idx + 2] = (b + (255.0 - 2.0 * b) * amt).round().clamp(0.0, 255.0) as u8;
+                            self.pixels[idx] =
+                                (r + (255.0 - 2.0 * r) * amt).round().clamp(0.0, 255.0) as u8;
+                            self.pixels[idx + 1] =
+                                (g + (255.0 - 2.0 * g) * amt).round().clamp(0.0, 255.0) as u8;
+                            self.pixels[idx + 2] =
+                                (b + (255.0 - 2.0 * b) * amt).round().clamp(0.0, 255.0) as u8;
                         }
                     }
                 }
@@ -1775,14 +1848,24 @@ impl Canvas {
         let alpha = color.a as f32 / 255.0 * coverage as f32 / 255.0;
         let ia = 1.0 - alpha;
 
-        let mode = self.blend_mode_stack.last().copied().unwrap_or(BlendMode::Normal);
+        let mode = self
+            .blend_mode_stack
+            .last()
+            .copied()
+            .unwrap_or(BlendMode::Normal);
         let blended_r = blend_channel(mode, color.r as f32, self.pixels[idx] as f32);
         let blended_g = blend_channel(mode, color.g as f32, self.pixels[idx + 1] as f32);
         let blended_b = blend_channel(mode, color.b as f32, self.pixels[idx + 2] as f32);
 
-        self.pixels[idx] = (blended_r * alpha + self.pixels[idx] as f32 * ia).round().clamp(0.0, 255.0) as u8;
-        self.pixels[idx + 1] = (blended_g * alpha + self.pixels[idx + 1] as f32 * ia).round().clamp(0.0, 255.0) as u8;
-        self.pixels[idx + 2] = (blended_b * alpha + self.pixels[idx + 2] as f32 * ia).round().clamp(0.0, 255.0) as u8;
+        self.pixels[idx] = (blended_r * alpha + self.pixels[idx] as f32 * ia)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        self.pixels[idx + 1] = (blended_g * alpha + self.pixels[idx + 1] as f32 * ia)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        self.pixels[idx + 2] = (blended_b * alpha + self.pixels[idx + 2] as f32 * ia)
+            .round()
+            .clamp(0.0, 255.0) as u8;
     }
 }
 
@@ -1834,7 +1917,12 @@ pub fn point_in_clip_path(cp: &ClipPath, rect: Rect, px: f32, py: f32) -> bool {
             let dy = py - center_y;
             (dx * dx + dy * dy) <= r * r
         }
-        ClipPath::Inset { top, right, bottom, left } => {
+        ClipPath::Inset {
+            top,
+            right,
+            bottom,
+            left,
+        } => {
             px >= rect.x + left
                 && px <= rect.x + rect.width - right
                 && py >= rect.y + top
@@ -2024,14 +2112,21 @@ mod tests {
     fn collapsed_select_paints_only_the_selected_label_inside_a_control_frame() {
         let list = display_list_for(
             r#"<select><option>Alpha</option><option selected label="Shown Beta">Hidden text</option></select>"#,
-            "select{display:block;width:240px;height:52px}", 300,
+            "select{display:block;width:240px;height:52px}",
+            300,
         );
-        let text: Vec<_> = list.iter().filter_map(|command| match command {
-            DisplayCommand::Text(fragment) => Some(fragment.text.as_str()), _ => None,
-        }).collect();
+        let text: Vec<_> = list
+            .iter()
+            .filter_map(|command| match command {
+                DisplayCommand::Text(fragment) => Some(fragment.text.as_str()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(text, ["Shown Beta"]);
-        assert!(list.iter().any(|command| matches!(command,
-            DisplayCommand::RoundedRect(_, rect, _) if rect.width == 240.0 && rect.height == 52.0)));
+        assert!(
+            list.iter().any(|command| matches!(command,
+            DisplayCommand::RoundedRect(_, rect, _) if rect.width == 240.0 && rect.height == 52.0))
+        );
     }
 
     #[test]
