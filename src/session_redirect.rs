@@ -59,6 +59,9 @@ struct RedirectChain {
     /// Post-HSTS effective URL of the current hop's preflight grant.
     /// Keep the exact cache key so an error can revoke the exact permission tuple.
     current_preflight_target: Option<Url>,
+    /// Per-request HTTP response body ceiling preserved across redirect hops
+    /// and redirect-triggered CORS preflights.
+    max_response_body_bytes: Option<usize>,
     planner: RedirectPlanner,
 }
 
@@ -324,6 +327,7 @@ impl NetworkBackend for SessionRedirectNetwork {
             _ => (false, String::new()),
         };
 
+        let max_response_body_bytes = request.max_response_body_bytes;
         self.chains.borrow_mut().insert(
             id,
             RedirectChain {
@@ -337,6 +341,7 @@ impl NetworkBackend for SessionRedirectNetwork {
                 referrer,
                 pending_preflight: None,
                 current_preflight_target: None,
+                max_response_body_bytes,
                 planner: RedirectPlanner::default(),
             },
         );
@@ -418,6 +423,7 @@ impl NetworkBackend for SessionRedirectNetwork {
                         preflight.requested_method,
                         &preflight.requested_headers,
                     );
+                    preflight_request.max_response_body_bytes = chain.max_response_body_bytes;
                     Self::prepare_referrer_for_effective_target(
                         &chain.referrer,
                         &mut preflight_request,
@@ -711,6 +717,7 @@ impl NetworkBackend for SessionRedirectNetwork {
                         &effective_next,
                     );
                     next_request.url = effective_next.clone();
+                    next_request.max_response_body_bytes = chain.max_response_body_bytes;
 
                     let redirect_requires_preflight = redirect_preflight.is_some();
                     if let Some(requested_headers) = redirect_preflight {
@@ -740,6 +747,8 @@ impl NetworkBackend for SessionRedirectNetwork {
                                 requested_method,
                                 &requested_headers,
                             );
+                            preflight_request.max_response_body_bytes =
+                                chain.max_response_body_bytes;
                             // Fetch preflight inherits the actual request's
                             // referrer source/policy but its response must not
                             // mutate that redirect-chain policy.

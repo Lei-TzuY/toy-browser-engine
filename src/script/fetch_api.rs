@@ -794,10 +794,16 @@ impl JsRuntime {
 
     fn queue_fetch(
         &mut self,
-        request: FetchRequest,
+        mut request: FetchRequest,
         pending: PendingFetch,
         cookie_policy: CookieRequestPolicy,
     ) -> Result<(), FetchError> {
+        let fetch_body_cap = crate::ipc::MAX_IPC_FETCH_RESPONSE_BODY_BYTES;
+        request.max_response_body_bytes = Some(
+            request
+                .max_response_body_bytes
+                .map_or(fetch_body_cap, |existing| existing.min(fetch_body_cap)),
+        );
         let redirect = pending.redirect;
         let redirect_context = pending.redirect_context.clone();
         if let Some(counter) =

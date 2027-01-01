@@ -524,6 +524,10 @@ pub fn start_admitted_renderer_fetches(
     runtime: &mut JsRuntime,
     policy: &Rc<BrokerFetchPolicy>,
 ) -> usize {
+    // Retire any shadow-runtime fetches whose Broker-owned AbortState was
+    // aborted (via RendererFetchHost::abort or begin_document) before admitting
+    // new requests, so aborted slots never spuriously trip the C3 capacity cap.
+    runtime.abort_requests();
     let admitted = host.take_admitted();
     let count = admitted.len();
     for request in admitted {

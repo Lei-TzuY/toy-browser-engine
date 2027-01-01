@@ -446,6 +446,10 @@ pub struct FetchRequest {
     /// asked for its target directly. `None` for navigation, which may be
     /// redirected anywhere.
     pub initiator: Option<Origin>,
+    /// Optional per-request ceiling on the HTTP response body read from the
+    /// wire. `None` uses the HTTP transport default (`net::http::MAX_BODY_BYTES`).
+    /// Values above `MAX_BODY_BYTES` are clamped by the HTTP client.
+    pub max_response_body_bytes: Option<usize>,
 }
 
 impl FetchRequest {
@@ -456,6 +460,7 @@ impl FetchRequest {
             headers: HeaderMap::new(),
             body: None,
             initiator: None,
+            max_response_body_bytes: None,
         }
     }
 
@@ -471,7 +476,14 @@ impl FetchRequest {
             headers,
             body,
             initiator: None,
+            max_response_body_bytes: None,
         }
+    }
+
+    /// Cap the HTTP response body bytes read from the wire for this request.
+    pub fn with_max_response_body_bytes(mut self, limit: usize) -> FetchRequest {
+        self.max_response_body_bytes = Some(limit);
+        self
     }
 }
 

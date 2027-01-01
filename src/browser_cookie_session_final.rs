@@ -1150,6 +1150,14 @@ impl Browser {
             host.fail_unanswered("TypeError: Failed to fetch: the committed document changed");
             return 0;
         }
+        // Synchronize shadow FetchRegistry with any Broker-side aborts
+        // (including when all live fetches were aborted and live_count == 0)
+        // and propagate cancellations to the network backend immediately.
+        self.document.runtime.now_ms = self.now_ms();
+        self.document.runtime.abort_requests();
+        for id in self.document.runtime.fetches.take_cancellations() {
+            self.network.cancel(id);
+        }
         if host.admitted_count() > 0 {
             let policy = Rc::new(crate::broker_fetch::BrokerFetchPolicy {
                 committed_url: self.document.url.clone(),
