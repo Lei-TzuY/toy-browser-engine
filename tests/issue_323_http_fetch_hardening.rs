@@ -2,14 +2,15 @@
 //! 1. Strict `Content-Length` framing & truncation (exact 8,134-byte repro,
 //!    malformed/overflowing/conflicting headers, `Transfer-Encoding: chunked` precedence).
 //! 2. Streaming response body cap (`fetch()` 2 MiB cap enforced while reading,
-//!    including redirects, while non-fetch `http::get` preserves >2 MiB limit).
+//!    including redirects, while non-fetch `http::get` preserves >2 MiB limit),
+//!    plus a wire-byte limit so chunk extensions cannot stream past the body cap.
 //! 3. F3: Aborting 1 of 6 in-flight fetches releases the slot cleanly so a 7th
 //!    fetch succeeds while late completions for aborted slots are dropped (C3 invariant).
 //! 4. Legacy redirect loader error message redacts redirect target URL/query.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -351,6 +352,49 @@ fn broker_fetch_streaming_2mib_cap_enforced_for_honest_lying_chunked_eof_and_red
         }
         other => panic!("expected 10-byte response, got {other:?}"),
     }
+}
+
+#[test]
+fn broker_fetch_rejects_chunk_extension_flood_before_it_finishes() {
+    let offered = 64 * 1024 * 1024;
+    let sent = Arc::new(AtomicUsize::new(0));
+    let sent_by_server = sent.clone();
+    let server = LoopbackServer::spawn(Arc::new(move |path, stream| {
+        if path == "/page" {
+            send_http(
+                stream,
+                "200 OK",
+                &[("Content-Type", "text/html")],
+                b"<p>ok</p>",
+            );
+            return;
+        }
+        write_best_effort(
+            stream,
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        );
+        // One body byte per ~64 KiB chunk: about 1 KiB of body in 64 MiB.
+        let chunk = format!("1;{}\r\nX\r\n", "e".repeat(65_000));
+        while sent_by_server.load(Ordering::SeqCst) < offered {
+            if stream.write_all(chunk.as_bytes()).is_err() {
+                return;
+            }
+            sent_by_server.fetch_add(chunk.len(), Ordering::SeqCst);
+        }
+        write_best_effort(stream, b"0\r\n\r\n");
+    }));
+
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let mut browser = open_sandboxed(&format!("{base}/page"));
+    let outcome = run_one(&mut browser, ipc_request(1, &format!("{base}/flood")));
+    drop(server); // Joins the handler, so `sent` is final.
+    let sent = sent.load(Ordering::SeqCst);
+    match outcome {
+        RendererFetchOutcome::Error(msg) => assert!(msg.contains("size limit"), "got: {msg}"),
+        other => panic!("expected size-limit rejection, got {other:?} after {sent} bytes sent"),
+    }
+    // The client stops at 4.25 MiB; the rest is allowance for socket buffers.
+    assert!(sent < offered / 2, "server sent {sent} of {offered} bytes");
 }
 
 #[test]

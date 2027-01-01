@@ -33,6 +33,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Ceiling on the header block, for the same reason.
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Ceiling on everything one chunked response may send: head, body and framing.
+const MAX_WIRE_BYTES: usize = MAX_BODY_BYTES + MAX_HEADER_BYTES * 4;
 
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
@@ -540,6 +542,21 @@ impl ChunkDecoder {
     }
 }
 
+/// How many bytes one chunked response may take off the connection, head
+/// included (counted after TLS decryption).
+///
+/// `max_body_bytes` does not bound this by itself: a chunk carrying one body
+/// byte may have a size line with up to `MAX_HEADER_BYTES` of extensions. Below
+/// the `MAX_WIRE_BYTES` ceiling, framing may use as much as the body itself
+/// (enough for a full body sent in five-byte chunks), plus a fixed allowance
+/// for the head and trailers.
+fn max_chunked_wire_bytes(max_body_bytes: usize) -> usize {
+    max_body_bytes
+        .saturating_mul(2)
+        .saturating_add(MAX_HEADER_BYTES * 4)
+        .min(MAX_WIRE_BYTES)
+}
+
 fn size_limit_error(url: &Url) -> FetchError {
     FetchError::Io(format!("{url}: response exceeds size limit"))
 }
@@ -629,13 +646,19 @@ fn read_http_response(
             body
         }
         BodyFraming::Chunked => {
+            let wire_limit = max_chunked_wire_bytes(max_body_bytes);
+            let mut wire_bytes = raw.len();
             let mut decoder = ChunkDecoder::new(max_body_bytes);
             let mut done = decoder.feed(initial_body).map_err(|err| match err {
                 ChunkError::TooLarge => size_limit_error(url),
                 ChunkError::Malformed => FetchError::MalformedResponse(url.to_string()),
             })?;
             while !done {
-                match stream.read(&mut buf) {
+                let to_read = buf.len().min(wire_limit.saturating_sub(wire_bytes));
+                if to_read == 0 {
+                    return Err(size_limit_error(url));
+                }
+                match stream.read(&mut buf[..to_read]) {
                     Ok(0) => {
                         return if tls {
                             Err(FetchError::Io(format!(
@@ -646,6 +669,7 @@ fn read_http_response(
                         };
                     }
                     Ok(n) => {
+                        wire_bytes += n;
                         done = decoder.feed(&buf[..n]).map_err(|err| match err {
                             ChunkError::TooLarge => size_limit_error(url),
                             ChunkError::Malformed => FetchError::MalformedResponse(url.to_string()),
@@ -1338,5 +1362,129 @@ mod tests {
         let response =
             read_http_response(&mut reader, &url, Method::Get, false, MAX_BODY_BYTES).unwrap();
         assert_eq!(response.body, b"hello world");
+    }
+
+    /// Chunked response made of one-byte chunks with long extensions. It sends
+    /// `offered` bytes and then ends validly, generating data as it is read and
+    /// counting every byte taken.
+    struct ChunkExtensionFlood {
+        pending: Vec<u8>,
+        pos: usize,
+        unit: Vec<u8>,
+        offered: usize,
+        terminated: bool,
+        bytes_read: usize,
+    }
+
+    impl ChunkExtensionFlood {
+        fn new(extension_len: usize, offered: usize) -> Self {
+            let chunk = format!("1;{}\r\nX\r\n", "e".repeat(extension_len));
+            Self {
+                pending: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(),
+                pos: 0,
+                unit: chunk
+                    .repeat((64 * 1024usize).div_ceil(chunk.len()))
+                    .into_bytes(),
+                offered,
+                terminated: false,
+                bytes_read: 0,
+            }
+        }
+    }
+
+    impl Read for ChunkExtensionFlood {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos == self.pending.len() && !self.terminated {
+                self.pos = 0;
+                if self.bytes_read < self.offered {
+                    self.pending.clone_from(&self.unit);
+                } else {
+                    self.pending = b"0\r\n\r\n".to_vec();
+                    self.terminated = true;
+                }
+            }
+            let n = buf.len().min(self.pending.len() - self.pos);
+            buf[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
+            self.pos += n;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for ChunkExtensionFlood {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// One-byte chunks with long extensions barely touch the body cap, so the
+    /// bytes read from the connection need their own limit.
+    #[test]
+    fn chunk_extension_flood_is_cut_off_by_a_wire_byte_limit() {
+        let url = Url::parse("http://localhost/flood").unwrap();
+        let fetch_cap = 2 * 1024 * 1024;
+        for (cap, wire_limit) in [
+            (fetch_cap, 2 * fetch_cap + 4 * MAX_HEADER_BYTES),
+            (MAX_BODY_BYTES, MAX_BODY_BYTES + 4 * MAX_HEADER_BYTES),
+        ] {
+            for extension_len in [100, 65_000] {
+                let mut flood = ChunkExtensionFlood::new(extension_len, 64 * 1024 * 1024);
+                let result = read_http_response(&mut flood, &url, Method::Get, false, cap)
+                    .map(|response| response.body.len())
+                    .map_err(|error| error.to_string());
+                assert!(
+                    matches!(&result, Err(message) if message.contains("exceeds size limit")),
+                    "cap {cap}, {extension_len}-byte extensions: got {result:?} after reading {} wire bytes",
+                    flood.bytes_read
+                );
+                assert!(
+                    flood.bytes_read <= wire_limit,
+                    "cap {cap}, {extension_len}-byte extensions: read {} wire bytes, limit {wire_limit}",
+                    flood.bytes_read
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chunked_wire_byte_limit_is_exact_and_allows_full_bodies_in_small_chunks() {
+        let url = Url::parse("http://localhost/framing").unwrap();
+
+        // A body that fills its cap still fits with ordinary framing.
+        let fetch_cap = 2 * 1024 * 1024;
+        for (cap, chunk_size) in [(fetch_cap, 5), (MAX_BODY_BYTES, 16 * 1024)] {
+            let mut reader = CountingReader::new(make_chunked_wire(&vec![b'F'; cap], chunk_size));
+            let response = read_http_response(&mut reader, &url, Method::Get, false, cap)
+                .unwrap_or_else(|e| panic!("{cap} bytes in {chunk_size}-byte chunks: {e}"));
+            assert_eq!(response.body.len(), cap);
+        }
+
+        // A message of exactly the limit is accepted; one more byte is refused
+        // without being read.
+        let cap = 1024;
+        let wire_limit = 2 * cap + 4 * MAX_HEADER_BYTES;
+        let message_of = |total: usize| {
+            let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            for _ in 0..4 {
+                wire.extend_from_slice(format!("1;{}\r\nX\r\n", "e".repeat(60_000)).as_bytes());
+            }
+            let padding = total - wire.len() - b"0;\r\n\r\n".len();
+            wire.extend_from_slice(format!("0;{}\r\n\r\n", "e".repeat(padding)).as_bytes());
+            assert_eq!(wire.len(), total);
+            CountingReader::new(wire)
+        };
+        let mut reader = message_of(wire_limit);
+        let response = read_http_response(&mut reader, &url, Method::Get, false, cap).unwrap();
+        assert_eq!(response.body, b"XXXX");
+
+        let mut reader = message_of(wire_limit + 1);
+        assert!(matches!(
+            read_http_response(&mut reader, &url, Method::Get, false, cap),
+            Err(FetchError::Io(_))
+        ));
+        assert_eq!(reader.bytes_read, wire_limit);
     }
 }
