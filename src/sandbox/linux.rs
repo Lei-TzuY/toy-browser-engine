@@ -7,7 +7,8 @@
 //! - Worker startup strict `seccomp-bpf` allowlist (`PR_SET_SECCOMP`
 //!   `SECCOMP_MODE_FILTER`) returning `EPERM` (`0x0005_0001`) on forbidden
 //!   syscalls (`open`, `openat`, `openat2`, `socket`, `connect`, `execve`,
-//!   `fork`, `vfork`, `clone`, `ptrace`, `process_vm_readv`, `io_uring_setup`).
+//!   `fork`, `vfork`, `clone`, `ptrace`, `process_vm_readv`, `io_uring_setup`)
+//!   and on `tgkill` / `prlimit64` aimed at any other process.
 
 use std::fs;
 use std::io;
@@ -139,10 +140,19 @@ fn format_id_map(id: u32, buf: &mut [u8; 64]) -> usize {
 /// `clone`, `clone3`, `ptrace`, `process_vm_readv`, and `io_uring_setup` are
 /// ALL excluded and return `-EPERM`. `prctl` is allowed ONLY for read-only
 /// `PR_GET_SECCOMP` / `PR_GET_NO_NEW_PRIVS` queries (validated below in BPF).
+/// `tgkill` and `prlimit64` are argument-checked by [`self_only_rules`].
 #[cfg(target_arch = "x86_64")]
 const NR_PRCTL: u32 = 157;
 #[cfg(target_arch = "aarch64")]
 const NR_PRCTL: u32 = 167;
+#[cfg(target_arch = "x86_64")]
+const NR_TGKILL: u32 = 234;
+#[cfg(target_arch = "aarch64")]
+const NR_TGKILL: u32 = 131;
+#[cfg(target_arch = "x86_64")]
+const NR_PRLIMIT64: u32 = 302;
+#[cfg(target_arch = "aarch64")]
+const NR_PRLIMIT64: u32 = 261;
 
 #[cfg(target_arch = "x86_64")]
 const ALLOWED_SYSCALLS: &[u32] = &[
@@ -177,9 +187,7 @@ const ALLOWED_SYSCALLS: &[u32] = &[
     228, // clock_gettime
     230, // clock_nanosleep
     231, // exit_group
-    234, // tgkill
     273, // set_robust_list
-    302, // prlimit64
     318, // getrandom
     334, // rseq
 ];
@@ -217,17 +225,50 @@ const ALLOWED_SYSCALLS: &[u32] = &[
     113, // clock_gettime
     115, // clock_nanosleep
     94,  // exit_group
-    131, // tgkill
     99,  // set_robust_list
-    261, // prlimit64
     278, // getrandom
     293, // rseq
 ];
 
+/// `tgkill` and `prlimit64` select their target by PID. The worker shares the
+/// Broker's UID and PID namespace, so unrestricted they would let a compromised
+/// Renderer kill, or rewrite the limits of, the Broker, sibling Renderers and
+/// any other process of the same user. Permit only:
+/// - `tgkill(own_pid, ..)`, which `abort()` needs;
+/// - `prlimit64(0, _, NULL, _)`, i.e. reading the worker's own limits.
+///
+/// Expects the syscall number in the accumulator, and leaves it there when
+/// neither rule matches. PIDs are compared as 32 bits because the kernel takes
+/// them as `pid_t` and ignores the upper half of the register.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn self_only_rules(own_pid: u32) -> [SockFilter; 14] {
+    const LOAD: u16 = BPF_LD | BPF_W | BPF_ABS;
+    const JEQ: u16 = BPF_JMP | BPF_JEQ | BPF_K;
+    const RET: u16 = BPF_RET | BPF_K;
+    let op = |code, jt, jf, k| SockFilter { code, jt, jf, k };
+    [
+        op(JEQ, 0, 4, NR_TGKILL),
+        op(LOAD, 0, 0, 16), // args[0]: tgid
+        op(JEQ, 0, 1, own_pid),
+        op(RET, 0, 0, SECCOMP_RET_ALLOW),
+        op(RET, 0, 0, SECCOMP_RET_ERRNO_EPERM),
+        op(JEQ, 0, 8, NR_PRLIMIT64),
+        op(LOAD, 0, 0, 16), // args[0]: pid, 0 = self
+        op(JEQ, 0, 5, 0),
+        op(LOAD, 0, 0, 32), // args[2]: new_limit, low half
+        op(JEQ, 0, 3, 0),
+        op(LOAD, 0, 0, 36), // args[2]: new_limit, high half
+        op(JEQ, 0, 1, 0),
+        op(RET, 0, 0, SECCOMP_RET_ALLOW),
+        op(RET, 0, 0, SECCOMP_RET_ERRNO_EPERM),
+    ]
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn install_seccomp_bpf() -> Result<(), String> {
     let n = ALLOWED_SYSCALLS.len();
-    let mut filter = Vec::with_capacity(n + 12);
+    let self_only = self_only_rules(std::process::id());
+    let mut filter = Vec::with_capacity(n + self_only.len() + 12);
     // 1. Validate seccomp_data.arch (offset 4) == EXPECTED_AUDIT_ARCH
     filter.push(SockFilter {
         code: BPF_LD | BPF_W | BPF_ABS,
@@ -256,9 +297,10 @@ fn install_seccomp_bpf() -> Result<(), String> {
         k: 0,
     });
 
-    // 3. Match unconditional allowed syscalls -> jump directly to RET_ALLOW (at +7 after loop)
+    // 3. Match unconditional allowed syscalls -> jump directly to RET_ALLOW
+    // (at +7 after the self-only rules that follow this loop)
     for (idx, &nr) in ALLOWED_SYSCALLS.iter().enumerate() {
-        let jump_to_allow = (n - idx + 6) as u8;
+        let jump_to_allow = (n - idx + self_only.len() + 6) as u8;
         filter.push(SockFilter {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: jump_to_allow,
@@ -267,7 +309,10 @@ fn install_seccomp_bpf() -> Result<(), String> {
         });
     }
 
-    // 4. Specialize `prctl`: permit ONLY `PR_GET_SECCOMP` (21) and `PR_GET_NO_NEW_PRIVS` (39).
+    // 4. Specialize `tgkill` and `prlimit64`: this process only.
+    filter.extend_from_slice(&self_only);
+
+    // 5. Specialize `prctl`: permit ONLY `PR_GET_SECCOMP` (21) and `PR_GET_NO_NEW_PRIVS` (39).
     // +0: JEQ NR_PRCTL
     filter.push(SockFilter {
         code: BPF_JMP | BPF_JEQ | BPF_K,

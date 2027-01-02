@@ -159,6 +159,38 @@ jobs:
       - run: cargo build --locked
       - run: cargo test --locked
       - run: cargo build --release --locked
+      # `cargo test` above already gates these tests. This step records what the
+      # runner's kernel enforced, which the captured test output does not show.
+      - name: G10 Linux sandbox kernel evidence
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=g10-linux-sandbox
+          mkdir -p "$out"
+          {
+            git rev-parse HEAD
+            uname -a
+            grep PRETTY_NAME /etc/os-release
+            id -u
+            grep -E 'NoNewPrivs|Seccomp' /proc/self/status
+            for knob in user/max_user_namespaces kernel/apparmor_restrict_unprivileged_userns; do
+              echo "$knob=$(cat "/proc/sys/$knob" 2>/dev/null || echo unavailable)"
+            done
+          } | tee "$out/host.txt"
+          cargo test --locked --test m3_sandbox_adversarial -- --nocapture --test-threads=1 \
+            2>&1 | tee "$out/adversarial.txt"
+          page=examples/site/index.html
+          target/release/browser_engine --quiet "$page" --screenshot "$out/in-process.ppm"
+          target/release/browser_engine --quiet --sandboxed-renderer "$page" --screenshot "$out/sandboxed.ppm"
+          sha256sum "$out"/*.ppm | tee "$out/render.txt"
+          cmp "$out/in-process.ppm" "$out/sandboxed.ppm"
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'Linux'
+        with:
+          name: g10-linux-sandbox-evidence
+          retention-days: 14
+          path: g10-linux-sandbox/
       - name: Package, extract, hash-check and run native CLI fixtures
         shell: bash
         run: |
