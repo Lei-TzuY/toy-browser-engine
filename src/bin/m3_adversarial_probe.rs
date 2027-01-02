@@ -1002,6 +1002,14 @@ fn execute_probe(op: &str, arg: &str) -> (u16, String) {
             std::process::abort();
         }
         "cross_proc_read" => probe_cross_proc(arg.trim()),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        "raw_syscalls" => (0, linux_raw::forbidden_syscalls()),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        "raw_target_pid" => (0, linux_raw::target_pid(arg.trim())),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        "raw_self" => (0, linux_raw::own_process()),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        "raw_ia32_getpid" => (0, format!("ia32_getpid={}", linux_raw::ia32_getpid())),
         other => (2, format!("unknown probe op: {other}")),
     }
 }
@@ -1273,5 +1281,236 @@ fn probe_cross_proc(arg: &str) -> (u16, String) {
     {
         let _ = (target_pid, target_file);
         (1, "DENIED unsupported".into())
+    }
+}
+
+/// Raw x86-64 syscalls for the native Linux sandbox probes.
+///
+/// Library calls hide which syscall was refused: `Command::output()` already
+/// fails at `pipe2`, before it reaches `clone` or `execve`. These helpers issue
+/// each syscall directly and report `name=ret`, where a negative `ret` is
+/// `-errno`. Arguments are harmless when the call is NOT blocked, and chosen so
+/// that an unconfined process never gets `EPERM`; an `EPERM` under confinement
+/// is therefore the seccomp filter's answer.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod linux_raw {
+    use std::arch::asm;
+    use std::fmt::Write;
+
+    const AT_FDCWD: usize = -100isize as usize;
+    const BAD_FD: usize = -1isize as usize;
+    const SIGCHLD: u64 = 17;
+    const RLIMIT_NOFILE: usize = 7;
+    const X32_SYSCALL_BIT: usize = 0x4000_0000;
+
+    unsafe fn sys(nr: usize, args: [usize; 6]) -> isize {
+        let ret: isize;
+        asm!(
+            "syscall",
+            inlateout("rax") nr as isize => ret,
+            in("rdi") args[0],
+            in("rsi") args[1],
+            in("rdx") args[2],
+            in("r10") args[3],
+            in("r8") args[4],
+            in("r9") args[5],
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+        ret
+    }
+
+    /// Issue a process-creating syscall. A created child exits at once without
+    /// touching memory, which keeps `vfork` safe; the parent reaps it.
+    unsafe fn sys_spawn(nr: usize, arg0: usize, arg1: usize) -> isize {
+        let ret: isize;
+        asm!(
+            "syscall",
+            "test rax, rax",
+            "jnz 2f",
+            "xor edi, edi",
+            "mov eax, 231", // exit_group
+            "syscall",
+            "2:",
+            inlateout("rax") nr as isize => ret,
+            inlateout("rdi") arg0 => _,
+            in("rsi") arg1,
+            in("rdx") 0usize,
+            in("r10") 0usize,
+            in("r8") 0usize,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+        if ret > 0 {
+            sys(61, [ret as usize, 0, 0, 0, 0, 0]); // wait4
+        }
+        ret
+    }
+
+    /// `getpid` through the 32-bit `int 0x80` entry, whose syscall numbers
+    /// differ. The filter must kill the process on the architecture mismatch.
+    pub fn ia32_getpid() -> i32 {
+        let ret: i32;
+        unsafe {
+            asm!(
+                "int 0x80",
+                inlateout("eax") 20 => ret,
+                lateout("r8") _,
+                lateout("r9") _,
+                lateout("r10") _,
+                lateout("r11") _,
+                options(nostack),
+            );
+        }
+        ret
+    }
+
+    pub fn forbidden_syscalls() -> String {
+        let passwd = c"/etc/passwd".as_ptr() as usize;
+        let missing = c"/nonexistent/tbe-g10".as_ptr() as usize;
+        let empty_argv = [0usize; 1];
+        let argv = empty_argv.as_ptr() as usize;
+        let open_how = [0u64; 3];
+        let clone_args = [0, 0, 0, 0, SIGCHLD, 0, 0, 0u64];
+        let mut out_buf = [0u8; 256];
+        let out = out_buf.as_mut_ptr() as usize;
+        let mut fds = [-1i32; 2];
+        let fds_ptr = fds.as_mut_ptr() as usize;
+        let source = 7u64;
+        let mut sink = 0u64;
+        let local = [&mut sink as *mut u64 as usize, 8];
+        let remote = [&source as *const u64 as usize, 8];
+        let (local, remote) = (local.as_ptr() as usize, remote.as_ptr() as usize);
+        let pid = std::process::id() as usize;
+        let no_such_pid = i32::MAX as usize;
+
+        let mut report = String::new();
+        let mut record = |name: &str, ret: isize| {
+            let _ = write!(report, "{name}={ret} ");
+        };
+        // SAFETY: every pointer above outlives these calls and is large enough
+        // for the structure its syscall reads or writes.
+        unsafe {
+            let close = |fd: isize| {
+                if fd >= 0 {
+                    sys(3, [fd as usize, 0, 0, 0, 0, 0]);
+                }
+                fd
+            };
+
+            // Host files
+            record("open", close(sys(2, [passwd, 0, 0, 0, 0, 0])));
+            record("openat", close(sys(257, [AT_FDCWD, passwd, 0, 0, 0, 0])));
+            let how = open_how.as_ptr() as usize;
+            record(
+                "openat2",
+                close(sys(437, [AT_FDCWD, passwd, how, 24, 0, 0])),
+            );
+            record("creat", close(sys(85, [0; 6])));
+            record("access", sys(21, [passwd, 0, 0, 0, 0, 0]));
+            record("newfstatat", sys(262, [AT_FDCWD, passwd, out, 0, 0, 0]));
+            record("statx", sys(332, [AT_FDCWD, passwd, 0, 0x7ff, out, 0]));
+            record("unlink", sys(87, [missing, 0, 0, 0, 0, 0]));
+            record("rename", sys(82, [missing, missing, 0, 0, 0, 0]));
+            record("memfd_create", close(sys(319, [missing, 0, 0, 0, 0, 0])));
+
+            // Network
+            record("socket_inet", close(sys(41, [2, 1, 0, 0, 0, 0])));
+            record("socket_unix", close(sys(41, [1, 1, 0, 0, 0, 0])));
+            record("socket_netlink", close(sys(41, [16, 3, 0, 0, 0, 0])));
+            let pair = sys(53, [1, 1, 0, fds_ptr, 0, 0]);
+            if pair == 0 {
+                close(fds[0] as isize);
+                close(fds[1] as isize);
+            }
+            record("socketpair", pair);
+            record("connect", sys(42, [BAD_FD, out, 16, 0, 0, 0]));
+            record("bind", sys(49, [BAD_FD, out, 16, 0, 0, 0]));
+            record("sendto", sys(44, [BAD_FD, out, 1, 0, 0, 0]));
+            record("sendmsg", sys(46, [BAD_FD, out, 0, 0, 0, 0]));
+
+            // Process creation and program execution
+            record("fork", sys_spawn(57, 0, 0));
+            record("vfork", sys_spawn(58, 0, 0));
+            record("clone", sys_spawn(56, SIGCHLD as usize, 0));
+            record("clone3", sys_spawn(435, clone_args.as_ptr() as usize, 64));
+            record("execve", sys(59, [missing, argv, argv, 0, 0, 0]));
+            record("execveat", sys(322, [AT_FDCWD, missing, argv, argv, 0, 0]));
+
+            // Other processes
+            record("ptrace_attach", sys(101, [16, no_such_pid, 0, 0, 0, 0]));
+            record("process_vm_readv", sys(310, [pid, local, 1, remote, 1, 0]));
+            record("process_vm_writev", sys(311, [pid, local, 1, remote, 1, 0]));
+            record("kill", sys(62, [pid, 0, 0, 0, 0, 0]));
+            record("tkill", sys(200, [pid, 0, 0, 0, 0, 0]));
+            record("pidfd_open", close(sys(434, [pid, 0, 0, 0, 0, 0])));
+            record("pidfd_send_signal", sys(424, [BAD_FD, 0, 0, 0, 0, 0]));
+            record("pidfd_getfd", sys(438, [BAD_FD, 0, 0, 0, 0, 0]));
+
+            // Namespaces, identity, and undoing the confinement
+            record("unshare", sys(272, [0; 6]));
+            record("setns", sys(308, [BAD_FD, 0, 0, 0, 0, 0]));
+            record("mount", sys(165, [0; 6]));
+            record("chroot", sys(161, [missing, 0, 0, 0, 0, 0]));
+            let uid = sys(102, [0; 6]) as usize;
+            record("setuid", sys(105, [uid, 0, 0, 0, 0, 0]));
+            record("prctl_set_dumpable", sys(157, [4, 1, 0, 0, 0, 0]));
+            record("prctl_set_seccomp", sys(157, [22, 2, 0, 0, 0, 0]));
+            record("seccomp", sys(317, [99, 0, 0, 0, 0, 0]));
+            record("setrlimit", sys(160, [RLIMIT_NOFILE, 0, 0, 0, 0, 0]));
+
+            // Kernel attack surface
+            record("ioctl", sys(16, [0, 0x541B, out, 0, 0, 0])); // FIONREAD
+            record("io_uring_setup", close(sys(425, [1, 0, 0, 0, 0, 0])));
+            record("bpf", close(sys(321, [99, 0, 0, 0, 0, 0])));
+            record("perf_event_open", close(sys(298, [0; 6])));
+            record("userfaultfd", close(sys(323, [1, 0, 0, 0, 0, 0])));
+            record("add_key", sys(248, [0; 6]));
+
+            // Same architecture token, different syscall numbering
+            record("x32_getpid", sys(X32_SYSCALL_BIT | 39, [0; 6]));
+        }
+        report
+    }
+
+    /// `arg` is `pid|signal`: signal another process and rewrite its limits.
+    pub fn target_pid(arg: &str) -> String {
+        let (pid, signal) = arg.split_once('|').expect("pid|signal");
+        let pid: usize = pid.parse().expect("pid");
+        let signal: usize = signal.parse().expect("signal");
+        let mut old = [0u64; 2];
+        let old_ptr = old.as_mut_ptr() as usize;
+        let new = [5u64; 2];
+        let new_ptr = new.as_ptr() as usize;
+        // SAFETY: both limit structures outlive the calls.
+        let (get, set, kill) = unsafe {
+            (
+                sys(302, [pid, RLIMIT_NOFILE, 0, old_ptr, 0, 0]),
+                sys(302, [pid, RLIMIT_NOFILE, new_ptr, 0, 0, 0]),
+                sys(234, [pid, pid, signal, 0, 0, 0]),
+            )
+        };
+        format!("prlimit64_get={get} prlimit64_set={set} tgkill={kill}")
+    }
+
+    /// The forms of the same syscalls that the runtime itself may use.
+    pub fn own_process() -> String {
+        let pid = std::process::id() as usize;
+        let mut old = [0u64; 2];
+        let old_ptr = old.as_mut_ptr() as usize;
+        // SAFETY: the limit structure outlives the calls.
+        let (get, set, kill) = unsafe {
+            (
+                sys(302, [0, RLIMIT_NOFILE, 0, old_ptr, 0, 0]),
+                sys(302, [0, RLIMIT_NOFILE, old_ptr, 0, 0, 0]),
+                sys(234, [pid, pid, 0, 0, 0, 0]),
+            )
+        };
+        format!(
+            "prlimit64_get={get} nofile={} prlimit64_set={set} tgkill={kill}",
+            old[0]
+        )
     }
 }

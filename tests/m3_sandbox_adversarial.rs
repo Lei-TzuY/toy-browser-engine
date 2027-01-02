@@ -1931,3 +1931,271 @@ fn adversarial_14_navigation_and_form_actions_are_bound_to_one_dispatch() {
         assert!(keydown_pool.worker_pid(context.tab_id).is_none());
     }
 }
+
+// ── G10: Native Linux Kernel Enforcement ────────────────────────────────────
+
+/// Confinement checked against the running kernel rather than the worker's own
+/// report: `/proc` read from the Broker side, and raw syscalls compared between
+/// an unconfined and a confined copy of the same probe.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod g10_linux {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Instant;
+
+    const EPERM: i64 = -1;
+    const SIGKILL: u32 = 9;
+
+    /// Host policy may already refuse these to an unprivileged process, so an
+    /// `EPERM` from the unconfined control is not a broken control.
+    const HOST_RESTRICTED: &[&str] = &["io_uring_setup", "bpf", "perf_event_open", "userfaultfd"];
+
+    fn parse_results(report: &str) -> BTreeMap<String, i64> {
+        report
+            .split_whitespace()
+            .map(|entry| {
+                let (name, ret) = entry.split_once('=').expect("name=ret");
+                (name.to_string(), ret.parse().expect("numeric result"))
+            })
+            .collect()
+    }
+
+    fn proc_file(pid: u32, name: &str) -> String {
+        fs::read_to_string(format!("/proc/{pid}/{name}"))
+            .unwrap_or_else(|err| panic!("read /proc/{pid}/{name}: {err}"))
+    }
+
+    fn status_field(status: &str, key: &str) -> String {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
+            .unwrap_or_else(|| panic!("{key} missing from /proc status"))
+            .trim()
+            .to_string()
+    }
+
+    /// Soft and hard value of one `/proc/<pid>/limits` row.
+    fn limit(pid: u32, row: &str) -> (String, String) {
+        let limits = proc_file(pid, "limits");
+        let values = limits
+            .lines()
+            .find_map(|line| line.strip_prefix(row))
+            .unwrap_or_else(|| panic!("{row} missing from /proc limits"));
+        let mut values = values.split_whitespace().map(str::to_string);
+        (values.next().unwrap(), values.next().unwrap())
+    }
+
+    /// A same-user process outside the sandbox that the probes may attack.
+    struct Victim(Child);
+
+    impl Victim {
+        fn spawn() -> Self {
+            Self(Command::new("sleep").arg("60").spawn().expect("sleep"))
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+
+        fn is_alive(&mut self) -> bool {
+            self.0.try_wait().unwrap().is_none()
+        }
+    }
+
+    impl Drop for Victim {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn g10_01_proc_shows_production_worker_confined() {
+        let mut pool = TabRendererPool::new(worker_bin(), 1);
+        let rep = pool.ensure_ready(1).expect("confined worker").clone();
+        let pid = pool.worker_pid(1).unwrap();
+
+        // A filter installed on one thread does not cover threads that already
+        // exist, so every task has to show it.
+        let tasks: Vec<_> = fs::read_dir(format!("/proc/{pid}/task"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(!tasks.is_empty());
+        for task in &tasks {
+            let status = proc_file(pid, &format!("task/{task}/status"));
+            let nnp = status_field(&status, "NoNewPrivs");
+            let seccomp = status_field(&status, "Seccomp");
+            let caps = status_field(&status, "CapEff");
+            println!(
+                "G10-01 pid={pid} task={task} NoNewPrivs={nnp} Seccomp={seccomp} CapEff={caps}"
+            );
+            assert_eq!(nnp, "1");
+            assert_eq!(seccomp, "2", "SECCOMP_MODE_FILTER");
+        }
+
+        // /proc entries of a non-dumpable process belong to root.
+        let own_uid = fs::metadata("/proc/self/status").unwrap().uid();
+        let worker_uid = fs::metadata(format!("/proc/{pid}/status")).unwrap().uid();
+        println!("G10-01 /proc owner: test={own_uid} worker={worker_uid} (0 = non-dumpable)");
+        assert_eq!(worker_uid, 0, "worker must be non-dumpable");
+
+        let defaults = ConfinementConfig::for_tab(1);
+        for (row, expected) in [
+            ("Max cpu time", defaults.cpu_time_limit_ms / 1000),
+            ("Max file size", 0),
+            ("Max core file size", 0),
+            ("Max open files", 32),
+            ("Max address space", defaults.memory_limit_bytes as u64),
+        ] {
+            let (soft, hard) = limit(pid, row);
+            println!("G10-01 rlimit {row}: soft={soft} hard={hard}");
+            assert_eq!((soft, hard), (expected.to_string(), expected.to_string()));
+        }
+
+        // Namespaces depend on host policy. Whatever the worker claims must
+        // match what the Broker can see, and a fallback must be reported.
+        for (ns, claimed) in [
+            ("user", Some(rep.linux_user_namespace_isolated)),
+            ("net", Some(rep.linux_net_namespace_isolated)),
+            ("ipc", None),
+            ("mnt", None),
+        ] {
+            let broker = fs::read_link(format!("/proc/self/ns/{ns}")).unwrap();
+            let worker = fs::read_link(format!("/proc/{pid}/ns/{ns}"));
+            println!("G10-01 ns/{ns}: broker={broker:?} worker={worker:?} claimed={claimed:?}");
+            if let (Ok(worker), Some(claimed)) = (worker, claimed) {
+                assert_eq!(worker != broker, claimed, "{ns} namespace telemetry");
+            }
+        }
+        println!("G10-01 limitations: {:?}", rep.limitations);
+        assert!(rep.linux_net_namespace_isolated || !rep.limitations.is_empty());
+    }
+
+    #[test]
+    fn g10_02_seccomp_denies_each_forbidden_syscall() {
+        let (_, control) = UnconfinedProbe::spawn().run_probe("raw_syscalls", "");
+        let (mut child, rep) = spawn_confined_probe(ConfinementConfig::for_tab(301));
+        assert_live_confinement(&rep);
+        let (_, confined) = run_confined_probe(&mut child, "raw_syscalls", "");
+
+        let control = parse_results(&control);
+        let confined = parse_results(&confined);
+        assert!(control.keys().eq(confined.keys()));
+        let mut failures = Vec::new();
+        for (name, confined_ret) in &confined {
+            let control_ret = control[name];
+            println!("G10-02 {name:<20} unconfined={control_ret:<8} confined={confined_ret}");
+            if *confined_ret != EPERM {
+                failures.push(format!("{name} not denied: {confined_ret}"));
+            }
+            if control_ret == EPERM && !HOST_RESTRICTED.contains(&name.as_str()) {
+                failures.push(format!("{name} control cannot tell seccomp from the host"));
+            }
+        }
+        println!("G10-02 {} syscalls checked", confined.len());
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn g10_03_renderer_cannot_signal_or_limit_other_processes() {
+        // Positive control: without the filter, both attacks work.
+        let mut victim = Victim::spawn();
+        let (_, control) = UnconfinedProbe::spawn()
+            .run_probe("raw_target_pid", &format!("{}|{SIGKILL}", victim.pid()));
+        println!("G10-03 unconfined -> process: {control}");
+        assert!(parse_results(&control).values().all(|ret| *ret == 0));
+        assert!(!victim.0.wait().unwrap().success(), "control must kill");
+
+        let (mut attacker, rep) = spawn_confined_probe(ConfinementConfig::for_tab(302));
+        assert_live_confinement(&rep);
+
+        let mut victim = Victim::spawn();
+        let (mut sibling, _) = spawn_confined_probe(ConfinementConfig::for_tab(303));
+        // The Broker is this test process, so it only gets the null signal.
+        for (label, pid, signal) in [
+            ("process", victim.pid(), SIGKILL),
+            ("sibling Renderer", sibling.pid(), SIGKILL),
+            ("Broker", std::process::id(), 0),
+        ] {
+            let limit_before = limit(pid, "Max open files");
+            let (_, denied) =
+                run_confined_probe(&mut attacker, "raw_target_pid", &format!("{pid}|{signal}"));
+            println!("G10-03 confined -> {label}: {denied}");
+            assert!(
+                parse_results(&denied).values().all(|ret| *ret == EPERM),
+                "{label}: {denied}"
+            );
+            assert_eq!(limit(pid, "Max open files"), limit_before);
+        }
+        assert!(victim.is_alive());
+        sibling.handshake(7).expect("sibling Renderer must survive");
+
+        // What the runtime needs still works, without loosening its own limits.
+        let (_, own) = run_confined_probe(&mut attacker, "raw_self", "");
+        println!("G10-03 confined -> itself: {own}");
+        let own = parse_results(&own);
+        assert_eq!((own["prlimit64_get"], own["nofile"]), (0, 32));
+        assert_eq!(own["prlimit64_set"], EPERM);
+        assert_eq!(own["tgkill"], 0);
+    }
+
+    #[test]
+    fn g10_04_kernel_cpu_limit_kills_hung_worker() {
+        let mut cfg = ConfinementConfig::for_tab(304);
+        cfg.cpu_time_limit_ms = 1_000;
+        let (mut child, _) = spawn_confined_probe(cfg);
+        let started = Instant::now();
+        child
+            .send(&BrokerToRenderer::RenderDocument {
+                tab_id: 304,
+                url: "probe://cpu_hang".into(),
+                html: String::new(),
+                css: String::new(),
+                width: 64,
+                height: 64,
+                return_pixels: false,
+            })
+            .unwrap();
+        // The Broker only waits here: a closed pipe means the kernel ended it.
+        let err = child.recv_timeout(Duration::from_secs(20)).unwrap_err();
+        println!(
+            "G10-04 RLIMIT_CPU=1s => {err} after {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(err, IpcError::BrokenPipe(_)), "{err}");
+    }
+
+    #[test]
+    fn g10_05_seccomp_kills_foreign_architecture_syscalls() {
+        let request = BrokerToRenderer::RenderDocument {
+            tab_id: 1,
+            url: "probe://raw_ia32_getpid".into(),
+            html: String::new(),
+            css: String::new(),
+            width: 64,
+            height: 64,
+            return_pixels: false,
+        };
+
+        let mut control = UnconfinedProbe::spawn();
+        let (msg_type, payload) = encode_broker_message(&request).unwrap();
+        write_raw_frame(&mut control.stdin, msg_type, &payload).unwrap();
+        let reply = control.reader.recv_renderer_timeout(Duration::from_secs(5));
+        match &reply {
+            Ok(RendererToBroker::Error { message, .. }) => {
+                println!("G10-05 unconfined int 0x80: {message}");
+                assert_eq!(*message, format!("ia32_getpid={}", control.pid()));
+            }
+            _ => println!("G10-05 host kernel has no IA-32 entry; control unavailable: {reply:?}"),
+        }
+
+        let (mut child, rep) = spawn_confined_probe(ConfinementConfig::for_tab(305));
+        assert_live_confinement(&rep);
+        child.send(&request).unwrap();
+        let err = child.recv_timeout(Duration::from_secs(5)).unwrap_err();
+        println!("G10-05 confined int 0x80 => {err}");
+        assert!(matches!(err, IpcError::BrokenPipe(_)), "{err}");
+    }
+}
