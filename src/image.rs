@@ -167,34 +167,47 @@ fn decode_png(bytes: &[u8]) -> Result<RasterImage, ImageError> {
 }
 
 fn decode_jpeg(bytes: &[u8]) -> Result<RasterImage, ImageError> {
-    let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
-    let samples = decoder
-        .decode()
+    use zune_jpeg::zune_core::bytestream::ZCursor;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+    use zune_jpeg::JpegDecoder;
+
+    let mut decoder = JpegDecoder::new(ZCursor::new(bytes));
+    decoder
+        .decode_headers()
         .map_err(|e| ImageError::Decode(e.to_string()))?;
     let info = decoder
         .info()
         .ok_or_else(|| ImageError::Decode("missing JPEG frame header".into()))?;
+    let input_colorspace = decoder.input_colorspace();
+    let out_colorspace = match input_colorspace {
+        Some(ColorSpace::RGB) => ColorSpace::RGB,
+        _ => ColorSpace::RGBA,
+    };
+    decoder.set_options(DecoderOptions::default().jpeg_set_out_colorspace(out_colorspace));
+    let samples = decoder
+        .decode()
+        .map_err(|e| ImageError::Decode(e.to_string()))?;
 
-    let pixels = match info.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => expand(&samples, 3, |p| [p[0], p[1], p[2], 255]),
-        jpeg_decoder::PixelFormat::L8 => expand(&samples, 1, |p| [p[0], p[0], p[0], 255]),
-        jpeg_decoder::PixelFormat::L16 => {
-            // 16-bit greyscale arrives little-endian; keep the high byte.
-            expand(&samples, 2, |p| [p[1], p[1], p[1], 255])
-        }
-        jpeg_decoder::PixelFormat::CMYK32 => expand(&samples, 4, |p| {
-            // Adobe JPEGs store CMYK inverted.
-            let k = p[3] as u32;
-            let to_rgb = |c: u8| ((c as u32 * k) / 255) as u8;
-            [to_rgb(p[0]), to_rgb(p[1]), to_rgb(p[2]), 255]
-        }),
+    let pixels = match out_colorspace {
+        ColorSpace::RGB => expand(&samples, 3, |p| [p[0], p[1], p[2], 255]),
+        _ => samples,
     };
 
-    Ok(RasterImage::new(
-        info.width as u32,
-        info.height as u32,
-        pixels,
-    ))
+    let width = info.width as u32;
+    let height = info.height as u32;
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| ImageError::Decode("JPEG dimensions overflow pixel buffer size".into()))?;
+    if pixels.len() != expected_len {
+        return Err(ImageError::Decode(format!(
+            "JPEG pixel buffer length mismatch: expected {expected_len}, got {}",
+            pixels.len()
+        )));
+    }
+
+    Ok(RasterImage::new(width, height, pixels))
 }
 
 /// Expand packed samples into RGBA using `to_rgba` per source pixel.
@@ -454,13 +467,19 @@ mod tests {
     #[test]
     fn decodes_jpeg() {
         let image = decode(&fixture("photo.jpg")).expect("decoded jpeg");
-        assert!(image.width > 0 && image.height > 0);
+        assert_eq!((image.width, image.height), (240, 160));
         assert_eq!(
             image.pixels.len(),
             (image.width * image.height * 4) as usize
         );
         // JPEG has no alpha channel.
         assert!(image.pixels.chunks(4).all(|p| p[3] == 255));
+        // Decoded pixels must not be a flat placeholder.
+        let first_rgb = &image.pixels[..3];
+        assert!(
+            image.pixels.chunks(4).any(|p| &p[..3] != first_rgb),
+            "expected non-uniform RGB pixels in photo.jpg"
+        );
     }
 
     #[test]
@@ -475,6 +494,8 @@ mod tests {
         ));
         let truncated_png = &fixture("logo.png")[..40];
         assert!(matches!(decode(truncated_png), Err(ImageError::Decode(_))));
+        let truncated_jpeg = &fixture("photo.jpg")[..40];
+        assert!(matches!(decode(truncated_jpeg), Err(ImageError::Decode(_))));
     }
 
     #[test]

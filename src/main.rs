@@ -118,7 +118,9 @@ fn main() {
         Some(target) => url_from_argument(target),
         None => Url::parse(demo::ENTRY_URL).expect("valid demo URL"),
     };
-    let demo_site = options.target.is_none();
+    // Mount the built-in read-only demo site only for the default demo run or
+    // an explicit `demo://` CLI target; never expose it to `file://` or web targets.
+    let demo_site = options.target.is_none() || url.scheme() == "demo";
 
     let mut browser = match if options.sandboxed_renderer {
         Browser::open_sandboxed(Box::new(loader(demo_site)), &url)

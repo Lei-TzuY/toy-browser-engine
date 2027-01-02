@@ -31,9 +31,10 @@ fontdue = "0.9.3"
 getrandom = "0.2.17"
 minifb = "0.28.0"
 png = "0.18.1"
-# Default features pull in rayon; a toy engine decodes one small image at a
-# time, so the single-threaded build keeps the dependency tree small.
-jpeg-decoder = { version = "0.3.2", default-features = false }
+# Strictly single-threaded no_std JPEG decoder (no thread spawning or
+# runtime CPU-feature file probes, so Linux seccomp-bpf workers can decode
+# JPEGs without relaxing clone/clone3 or openat restrictions).
+zune-jpeg = { version = "0.5", default-features = false }
 sha2 = "0.10.9"
 # Keep certificate/hostname verification mandatory. ring works on Linux/macOS/Windows.
 rustls = { version = "0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
