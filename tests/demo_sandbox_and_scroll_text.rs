@@ -263,6 +263,37 @@ fn count_dark_pixels(pixels: &[u8], width: usize, height: usize, rect: Rect) -> 
     count
 }
 
+fn assert_pixels_eq(actual: &[u8], expected: &[u8], width: usize, bpp: usize, label: &str) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{label}: buffer length mismatch (actual={}, expected={})",
+        actual.len(),
+        expected.len()
+    );
+    if actual == expected {
+        return;
+    }
+    let mut diff_pixels = 0usize;
+    let mut first: Option<(usize, usize, Vec<u8>, Vec<u8>)> = None;
+    for (idx, (a, e)) in actual
+        .chunks_exact(bpp)
+        .zip(expected.chunks_exact(bpp))
+        .enumerate()
+    {
+        if a != e {
+            diff_pixels += 1;
+            if first.is_none() {
+                first = Some((idx % width, idx / width, a.to_vec(), e.to_vec()));
+            }
+        }
+    }
+    let (x, y, a_px, e_px) = first.unwrap();
+    panic!(
+        "{label}: {diff_pixels} pixel(s) differ; first at ({x}, {y}) actual={a_px:?} expected={e_px:?}"
+    );
+}
+
 fn is_red(px: [u8; 3]) -> bool {
     px[0] > 180 && px[1] < 80 && px[2] < 80
 }
@@ -342,13 +373,19 @@ fn sandboxed_demo_index_renders_css_images_js_and_missing_fallback() {
     assert_eq!((w, h), (1280, 800));
     assert_eq!((sw, sh), (1280, 800));
     assert_eq!((ew, eh), (1280, 800));
-    assert_eq!(
-        sbx_px, inproc_px,
-        "sandboxed default demo:// render must match in-process pixels"
+    assert_pixels_eq(
+        sbx_px,
+        inproc_px,
+        w,
+        3,
+        "sandboxed default demo:// render must match in-process pixels",
     );
-    assert_eq!(
-        explicit_px, inproc_px,
-        "sandboxed explicit demo:///index.html render must match in-process pixels"
+    assert_pixels_eq(
+        explicit_px,
+        inproc_px,
+        w,
+        3,
+        "sandboxed explicit demo:///index.html render must match in-process pixels",
     );
 
     // Dark navy masthead gradient from external css/site.css (#1a2a3a -> #2c3e50).
@@ -669,10 +706,12 @@ fn scrolled_viewport_moves_text_in_lockstep_and_clips_cleanly() {
     let sbx0 = pool
         .render_tab(1, &ctx, Some(&mediator), source, "", 400, 300, true)
         .expect("sandboxed scroll initial render");
-    assert_eq!(
-        sbx0.rgba_pixels,
-        canvas_to_rgba(&c0),
-        "sandboxed initial scroll frame must match in-process"
+    assert_pixels_eq(
+        &sbx0.rgba_pixels,
+        &canvas_to_rgba(&c0),
+        400,
+        4,
+        "sandboxed initial scroll frame must match in-process",
     );
     let sbx_scrolled = pool
         .dispatch_input_event(
@@ -685,10 +724,12 @@ fn scrolled_viewport_moves_text_in_lockstep_and_clips_cleanly() {
             true,
         )
         .expect("sandboxed scroll event");
-    assert_eq!(
-        sbx_scrolled.rgba_pixels,
-        canvas_to_rgba(&c_scrolled),
-        "sandboxed scrolled frame must match in-process"
+    assert_pixels_eq(
+        &sbx_scrolled.rgba_pixels,
+        &canvas_to_rgba(&c_scrolled),
+        400,
+        4,
+        "sandboxed scrolled frame must match in-process",
     );
     let sbx_scrolled_rgb = rgba_to_rgb(&sbx_scrolled.rgba_pixels);
     let (sbx_red, sbx_blue) = count_red_blue(&sbx_scrolled_rgb);
@@ -731,10 +772,12 @@ fn scrolled_viewport_moves_text_in_lockstep_and_clips_cleanly() {
             true,
         )
         .expect("sandboxed demo scroll render");
-    assert_eq!(
-        demo_sbx_scrolled.rgba_pixels,
-        canvas_to_rgba(&demo_scrolled),
-        "sandboxed scrolled demo:///index.html must match in-process"
+    assert_pixels_eq(
+        &demo_sbx_scrolled.rgba_pixels,
+        &canvas_to_rgba(&demo_scrolled),
+        1280,
+        4,
+        "sandboxed scrolled demo:///index.html must match in-process",
     );
 
     let demo_styled = demo_ref
